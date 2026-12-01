@@ -1,5 +1,14 @@
 # Changelog — `affinidi-tdk`
 
+## [0.52.0] - 2026-12-01
+
+affinidi-messaging-sdk 0.53 (trust-tasks-rs 0.44)
+
+**Breaking:** the `messaging` feature (on by default) re-exports
+affinidi-messaging-sdk, which moves to 0.53 for trust-tasks-rs 0.44 and
+trust-tasks-build 0.3.1. Every other re-exported crate is unchanged. No source
+change.
+
 ## [0.51.0] - 2026-11-27
 
 affinidi-messaging-sdk 0.52 (trust-tasks-rs 0.43)
