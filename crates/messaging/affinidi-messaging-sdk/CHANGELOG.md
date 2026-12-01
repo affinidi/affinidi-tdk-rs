@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.53.0] - 2026-12-01
+
+trust-tasks-rs and trust-tasks-proof 0.44, trust-tasks-build 0.3.1
+
+**Breaking.** trust-tasks-rs and trust-tasks-proof 0.43 -> 0.44, trust-tasks-build
+0.3.0 -> 0.3.1. Trust Task types (`TrustTask`, `Payload`, the generated
+`crate::tasks`) are in this crate's public API, so a consumer has to be on
+trust-tasks-rs 0.44 too. No source change: every task this crate pins
+generates the same types.
+
+- trust-tasks-rs 0.44 lets a handler keep its response out of the SPEC §7.2
+  item 11 replay record (`Delivery::current()`, trust-tasks-tf #1423), what
+  `hcp/grants/request` needs downstream, and drops the prebuilt `vtc` / `vta`
+  spec modules, which this crate never used.
+- trust-tasks-build 0.3.1 reads each branch of an `anyOf` of objects from its
+  own copy of the value (trust-tasks-tf #1421); none of the `messaging/*`,
+  `audit/*` or `config/*` tasks pinned here has that shape.
+
 ## [0.52.0] - 2026-11-27
 
 trust-tasks-rs and trust-tasks-proof 0.43, trust-tasks-build 0.3.0
