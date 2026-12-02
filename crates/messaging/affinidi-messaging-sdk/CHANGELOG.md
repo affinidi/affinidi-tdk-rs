@@ -19,6 +19,9 @@ the deprecated `Protocols` facade and unused leftovers are gone (#1202, #1203)
 
 - Requires `didwebvh-rs` 0.8.5, the release that accepts affinidi-did-common
   0.6, affinidi-data-integrity 0.10 and affinidi-secrets-resolver 0.7.
+- Requires `trust-tasks-proof` 0.44.5, the release that accepts affinidi-crypto
+  0.5, affinidi-data-integrity 0.10, affinidi-did-common 0.6 and
+  affinidi-did-resolver-cache-sdk 0.10.
 
 ## [0.53.0] - 2026-12-01
 
