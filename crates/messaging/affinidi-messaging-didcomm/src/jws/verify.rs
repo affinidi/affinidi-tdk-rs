@@ -15,140 +15,6 @@ pub struct VerifiedJws {
     pub signer_kid: Option<String>,
 }
 
-/// Shared JWS verification skeleton (General JSON Serialization): parse the
-/// envelope, enforce the expected `alg` on the first signature's protected
-/// header, reconstruct the signing input, and delegate the signature check to
-/// `verify`. Only the first signature is verified (DIDComm envelopes are
-/// single-signer). `alg_expected` names the accepted alg(s) in error messages.
-fn verify_jws(
-    jws_str: &str,
-    alg_accepted: impl Fn(&str) -> bool,
-    alg_expected: &str,
-    verify: impl FnOnce(&[u8], &[u8; 64]) -> Result<(), DIDCommError>,
-) -> Result<VerifiedJws, DIDCommError> {
-    let jws: Jws = serde_json::from_str(jws_str)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWS JSON: {e}")))?;
-
-    if jws.signatures.is_empty() {
-        return Err(DIDCommError::InvalidMessage("no signatures in JWS".into()));
-    }
-
-    // Verify the first signature
-    let sig_entry = &jws.signatures[0];
-
-    // Parse protected header
-    let header_bytes = Base64UrlUnpadded::decode_vec(&sig_entry.protected)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid protected header: {e}")))?;
-    let header: JwsProtectedHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid header JSON: {e}")))?;
-
-    if !alg_accepted(&header.alg) {
-        return Err(DIDCommError::UnsupportedAlgorithm(format!(
-            "expected {alg_expected}, got {}",
-            header.alg
-        )));
-    }
-
-    // Decode signature (raw r || s for ECDSA, R || S for Ed25519 — 64 bytes
-    // either way)
-    let sig_bytes = Base64UrlUnpadded::decode_vec(&sig_entry.signature)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid signature base64: {e}")))?;
-    let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-        DIDCommError::InvalidMessage(format!("{alg_expected} signature must be 64 bytes"))
-    })?;
-
-    // Reconstruct signing input
-    let signing_input = format!("{}.{}", sig_entry.protected, jws.payload);
-    verify(signing_input.as_bytes(), &sig)?;
-
-    // Decode payload
-    let payload = Base64UrlUnpadded::decode_vec(&jws.payload)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid payload base64: {e}")))?;
-
-    // Signer kid: prefer the protected header, fall back to the
-    // per-signature unprotected header (where DIDComm / credo-ts /
-    // didcomm-python place it). Verification itself doesn't depend on
-    // kid — the caller supplies the key — but attribution does.
-    //
-    // SECURITY: an unprotected-header kid is not integrity-protected; here it
-    // only attributes an *already-verified* signature (the key was supplied by
-    // the caller), so it can't steer verification. The riskier case — a kid read
-    // *before* verification, to choose which DID to resolve — is in `parse_jws`;
-    // see its `SECURITY` note.
-    let signer_kid = header
-        .kid
-        .or_else(|| sig_entry.header.as_ref().and_then(|h| h.kid.clone()));
-
-    Ok(VerifiedJws {
-        payload,
-        signer_kid,
-    })
-}
-
-/// Verify a JWS string using an Ed25519 public key.
-///
-/// Accepts either the polymorphic `EdDSA` alg (RFC 8037) or the fully-specified
-/// `Ed25519` alg (draft-ietf-jose-fully-specified-algorithms) — both denote
-/// Ed25519 signatures.
-///
-/// # Arguments
-/// * `jws_str` - The JWS JSON string
-/// * `public_key` - The signer's Ed25519 public key (32 bytes)
-#[deprecated(
-    since = "0.15.9",
-    note = "use `verify_bound` with a `SignerKey`. The key passed here must be the one \
-            resolved for the signature's `kid`; nothing checks that it is, and `signer_kid` \
-            is reported from the header"
-)]
-pub fn verify_ed25519(jws_str: &str, public_key: &[u8; 32]) -> Result<VerifiedJws, DIDCommError> {
-    verify_jws(
-        jws_str,
-        |alg| alg == "EdDSA" || alg == "Ed25519",
-        "EdDSA or Ed25519",
-        |input, sig| signing::verify(input, sig, public_key).map_err(DIDCommError::from),
-    )
-}
-
-/// Verify a JWS string using an ECDSA P-256 (ES256) public key.
-///
-/// # Arguments
-/// * `jws_str` - The JWS JSON string
-/// * `public_key` - The signer's SEC1-encoded P-256 public key (compressed 33 bytes or uncompressed 65 bytes)
-#[deprecated(
-    since = "0.15.9",
-    note = "use `verify_bound` with a `SignerKey`. The key passed here must be the one \
-            resolved for the signature's `kid`; nothing checks that it is, and `signer_kid` \
-            is reported from the header"
-)]
-pub fn verify_p256(jws_str: &str, public_key: &[u8]) -> Result<VerifiedJws, DIDCommError> {
-    verify_jws(
-        jws_str,
-        |alg| alg == "ES256",
-        "ES256",
-        |input, sig| signing::verify_p256(input, sig, public_key).map_err(DIDCommError::from),
-    )
-}
-
-/// Verify a JWS string using an ECDSA secp256k1 (ES256K) public key.
-///
-/// # Arguments
-/// * `jws_str` - The JWS JSON string
-/// * `public_key` - The signer's SEC1-encoded secp256k1 public key (compressed 33 bytes or uncompressed 65 bytes)
-#[deprecated(
-    since = "0.15.9",
-    note = "use `verify_bound` with a `SignerKey`. The key passed here must be the one \
-            resolved for the signature's `kid`; nothing checks that it is, and `signer_kid` \
-            is reported from the header"
-)]
-pub fn verify_secp256k1(jws_str: &str, public_key: &[u8]) -> Result<VerifiedJws, DIDCommError> {
-    verify_jws(
-        jws_str,
-        |alg| alg == "ES256K",
-        "ES256K",
-        |input, sig| signing::verify_secp256k1(input, sig, public_key).map_err(DIDCommError::from),
-    )
-}
-
 /// A signer's verification key together with the key id it was resolved for.
 ///
 /// [`verify_bound`] refuses a JWS unless one of its signatures carries this
@@ -204,9 +70,8 @@ pub fn verify_bound(jws_str: &str, signer: SignerKey<'_>) -> Result<VerifiedJws,
 ///
 /// The multi-signature flow ([`parse_jws`] + [`verify_parsed_signature`])
 /// splits parsing from verification so an async caller (the SDK) can resolve
-/// each signer's key from its DID document between the two steps. The legacy
-/// single-signature helpers ([`verify_ed25519`] etc.) remain for callers that
-/// already hold the key.
+/// each signer's key from its DID document between the two steps. Callers
+/// that already hold the key use [`verify_bound`].
 #[non_exhaustive]
 pub struct ParsedSignature {
     /// Signer KID — protected header preferred, then the per-signature
@@ -299,8 +164,7 @@ impl Default for JwsLimits {
 /// Parse a JWS (General JSON Serialization) into its payload and **all**
 /// signature entries, without verifying any of them.
 ///
-/// Unlike [`verify_jws`] (which only touches `signatures[0]`), this preserves
-/// every signature so the caller can verify each one. Errors only on
+/// Every signature is preserved so the caller can verify each one. Errors only on
 /// structural / base64 problems; an empty `signatures` array is rejected, and
 /// so is one with more than [`DEFAULT_MAX_JWS_SIGNATURES`] entries. Use
 /// [`parse_jws_with_limits`] to choose the bounds.
@@ -417,10 +281,38 @@ pub fn verify_parsed_signature(sig: &ParsedSignature, key: &VerifyKey) -> Result
 }
 
 #[cfg(test)]
-#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::jws::sign;
+
+    /// Verifies the first signature under `key` through the production
+    /// `parse_jws` + `verify_parsed_signature` path, reporting the kid the
+    /// signature carries. Lets these tests check signing-input, alg and kid
+    /// handling without first binding a kid as `verify_bound` does.
+    fn verify_first(jws_str: &str, key: VerifyKey) -> Result<VerifiedJws, DIDCommError> {
+        let parsed = parse_jws(jws_str)?;
+        let sig = parsed
+            .signatures
+            .first()
+            .ok_or_else(|| DIDCommError::InvalidMessage("no signatures".into()))?;
+        verify_parsed_signature(sig, &key)?;
+        Ok(VerifiedJws {
+            signer_kid: sig.kid.clone(),
+            payload: parsed.payload,
+        })
+    }
+
+    fn verify_ed25519(jws_str: &str, pk: &[u8; 32]) -> Result<VerifiedJws, DIDCommError> {
+        verify_first(jws_str, VerifyKey::Ed25519(*pk))
+    }
+
+    fn verify_p256(jws_str: &str, pk: &[u8]) -> Result<VerifiedJws, DIDCommError> {
+        verify_first(jws_str, VerifyKey::P256(pk.to_vec()))
+    }
+
+    fn verify_secp256k1(jws_str: &str, pk: &[u8]) -> Result<VerifiedJws, DIDCommError> {
+        verify_first(jws_str, VerifyKey::Secp256k1(pk.to_vec()))
+    }
 
     #[test]
     fn verify_bound_reports_the_bound_kid() {

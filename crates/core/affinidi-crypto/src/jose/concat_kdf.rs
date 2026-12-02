@@ -7,8 +7,8 @@
 //! - [`concat_kdf_1pu`] — ECDH-1PU (draft-madden-jose-ecdh-1pu-04 §2.3),
 //!   which appends the content-encryption authentication tag (`cc_tag`)
 //!   as the final, **length-prefixed** OtherInfo field. The missing
-//!   length prefix was bug #322; [`concat_kdf_1pu_legacy`] preserves the
-//!   pre-fix behaviour for the decrypt-fallback migration path only.
+//!   length prefix was bug #322; the pre-fix encoding survives only as a
+//!   test-only helper that the known-answer tests compare against.
 //!
 //! Both run the SP 800-56A §5.8.2.1 counter loop, so any whole-byte output
 //! length up to [`MAX_KEY_LEN_BITS`] is supported. A length of zero, one
@@ -60,9 +60,10 @@ pub fn concat_kdf_1pu(
 }
 
 /// Pre-fix ECDH-1PU Concat KDF that fed `cc_tag` **without** a length
-/// prefix — non-conformant, see #322. Retained only for the decrypt
-/// fallback during migration; never use it for packing.
-pub fn concat_kdf_1pu_legacy(
+/// prefix — non-conformant, see #322. Test-only: the known-answer tests use
+/// it to prove the length prefix changes the derived key.
+#[cfg(test)]
+pub(crate) fn concat_kdf_1pu_legacy(
     z: &[u8],
     alg: &[u8],
     apu: &[u8],
@@ -93,7 +94,7 @@ fn concat_kdf_1pu_inner(
 }
 
 /// The ECDH-1PU SuppPrivInfo entry. The legacy encoding omits the length
-/// prefix (#322) and exists only for the decrypt fallback.
+/// prefix (#322) and is only produced by the test-only legacy KDF.
 struct CcTag<'a> {
     value: &'a [u8],
     length_prefixed: bool,

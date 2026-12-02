@@ -20,13 +20,6 @@ pub struct DecryptedJwe {
     pub sender_kid: Option<String>,
     /// The recipient KID that was used to decrypt.
     pub recipient_kid: String,
-    /// Always `false`: the pre-0.14 (issue #322) ECDH-1PU KEK is no longer
-    /// accepted, so no message decrypts under it.
-    #[deprecated(
-        since = "0.15.9",
-        note = "always false: the pre-0.14 ECDH-1PU KEK is no longer accepted"
-    )]
-    pub legacy_kek_used: bool,
 }
 
 /// The sender key an authcrypt JWE is decrypted against: a key id and the
@@ -65,28 +58,6 @@ pub fn authcrypt_sender_kid(jwe_str: &str) -> Result<Option<String>, DIDCommErro
         .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
     let header = ProtectedHeader::from_base64url(&jwe.protected)?;
     Ok(header.authcrypt_sender_kid()?.map(str::to_string))
-}
-
-/// Decrypt an anoncrypt JWE; see [`decrypt_bound`].
-///
-/// An authcrypt JWE cannot be opened this way: with no key id there is no way
-/// to tell whose key `sender_public` is, so passing one for an ECDH-1PU JWE is
-/// refused with [`DIDCommError::SenderKeyBinding`].
-#[deprecated(
-    since = "0.15.9",
-    note = "use `decrypt_bound` with a `SenderKey`. An authcrypt JWE is refused here when a \
-            sender key is passed, since nothing ties the key to the JWE's `skid`"
-)]
-pub fn decrypt(
-    jwe_str: &str,
-    recipient_kid: &str,
-    recipient_private: &PrivateKeyAgreement,
-    sender_public: Option<&PublicKeyAgreement>,
-) -> Result<DecryptedJwe, DIDCommError> {
-    if sender_public.is_some() && authcrypt_sender_kid(jwe_str)?.is_some() {
-        return Err(crate::message::unpack::unbound_sender_key());
-    }
-    decrypt_bound(jwe_str, recipient_kid, recipient_private, None)
 }
 
 /// Decrypt a JWE string.
@@ -212,14 +183,12 @@ pub fn decrypt_bound(
     let plaintext =
         content_encryption::decrypt(&ciphertext, &cek, &iv, jwe.protected.as_bytes(), &tag)?;
 
-    #[allow(deprecated)]
     Ok(DecryptedJwe {
         plaintext,
         header,
         authenticated,
         sender_kid,
         recipient_kid: recipient_kid.to_string(),
-        legacy_kek_used: false,
     })
 }
 
@@ -691,6 +660,32 @@ mod tests {
 
     // ── #322: the pre-0.14 (unprefixed-tag) KEK is no longer accepted ──
 
+    /// Guards the rejection tests below: if the hand-written KDF in
+    /// `sender_kek_1pu_for_test` drifted, the "legacy" JWE would be rejected
+    /// for the wrong reason and the tests would pass vacuously.
+    #[test]
+    fn kek_helper_matches_conformant_derivation() {
+        for curve in [Curve::X25519, Curve::P256] {
+            let sender = PrivateKeyAgreement::generate(curve);
+            let recipient = PrivateKeyAgreement::generate(curve).public_key();
+            let ephemeral = EphemeralKeyPair::generate(curve);
+            let (apu, apv, tag) = (b"alice".as_slice(), b"bob".as_slice(), [7u8; 32]);
+            let expected =
+                ecdh::derive_sender_key_1pu(&ephemeral, &sender, &recipient, apu, apv, &tag)
+                    .unwrap();
+            let prefixed = encrypt::sender_kek_1pu_for_test(
+                &ephemeral, &sender, &recipient, apu, apv, &tag, true,
+            )
+            .unwrap();
+            let legacy = encrypt::sender_kek_1pu_for_test(
+                &ephemeral, &sender, &recipient, apu, apv, &tag, false,
+            )
+            .unwrap();
+            assert_eq!(*prefixed, *expected);
+            assert_ne!(*legacy, *expected);
+        }
+    }
+
     fn legacy_sender_is_rejected(curve: Curve) {
         let sender = PrivateKeyAgreement::generate(curve);
         let recipient = PrivateKeyAgreement::generate(curve);
@@ -935,28 +930,5 @@ mod tests {
             assert!(!result.authenticated);
             assert_eq!(result.sender_kid, None);
         }
-    }
-
-    /// The deprecated key-only entry point cannot tell whose key it is given,
-    /// so it refuses any authcrypt JWE a sender key is passed for; anoncrypt
-    /// still decrypts.
-    #[test]
-    #[allow(deprecated)]
-    fn deprecated_decrypt_refuses_authcrypt_with_an_unbound_key() {
-        let alice = PrivateKeyAgreement::generate(Curve::X25519);
-        let mallory = PrivateKeyAgreement::generate(Curve::X25519);
-        let bob = PrivateKeyAgreement::generate(Curve::X25519);
-
-        let jwe = encrypt::authcrypt(b"hi", ALICE, &alice, &[(BOB, &bob.public_key())]).unwrap();
-        assert_sender_binding_error(decrypt(&jwe, BOB, &bob, Some(&alice.public_key())));
-        assert_sender_binding_error(decrypt(&jwe, BOB, &bob, None));
-
-        let jwe = encrypt::authcrypt(b"hi", ALICE, &mallory, &[(BOB, &bob.public_key())]).unwrap();
-        assert_sender_binding_error(decrypt(&jwe, BOB, &bob, Some(&mallory.public_key())));
-
-        let anon = encrypt::anoncrypt(b"anon", &[(BOB, &bob.public_key())]).unwrap();
-        let result = decrypt(&anon, BOB, &bob, Some(&mallory.public_key())).unwrap();
-        assert!(!result.authenticated);
-        assert!(!result.legacy_kek_used);
     }
 }

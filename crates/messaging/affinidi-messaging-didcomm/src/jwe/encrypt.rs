@@ -174,6 +174,42 @@ pub fn anoncrypt(
     serde_json::to_string(&jwe).map_err(|e| DIDCommError::Serialization(format!("JWE: {e}")))
 }
 
+/// Test-only sender-side `ECDH-1PU+A256KW` KEK, written out by hand. With
+/// `length_prefixed_tag = false` it reproduces the pre-#322 KEK, which fed
+/// the cc_tag into the Concat KDF without its 32-bit length prefix. It lives
+/// here rather than in affinidi-crypto so the non-conformant KDF is not
+/// published; `kek_helper_matches_conformant_derivation` pins the conformant
+/// variant to `ecdh::derive_sender_key_1pu`, so the legacy one differs only
+/// in the prefix.
+#[cfg(test)]
+pub(crate) fn sender_kek_1pu_for_test(
+    ephemeral: &EphemeralKeyPair,
+    sender_private: &PrivateKeyAgreement,
+    recipient_pub: &PublicKeyAgreement,
+    apu: &[u8],
+    apv: &[u8],
+    cc_tag: &[u8],
+    length_prefixed_tag: bool,
+) -> Result<Zeroizing<[u8; 32]>, DIDCommError> {
+    let ze = ephemeral.private.diffie_hellman(recipient_pub)?;
+    let zs = sender_private.diffie_hellman(recipient_pub)?;
+    // A 256-bit output is one SHA-256 round of the Concat KDF.
+    let mut h = Sha256::new();
+    h.update(1u32.to_be_bytes());
+    h.update(ze.as_slice());
+    h.update(zs.as_slice());
+    for field in [&b"ECDH-1PU+A256KW"[..], apu, apv] {
+        h.update((field.len() as u32).to_be_bytes());
+        h.update(field);
+    }
+    h.update(256u32.to_be_bytes());
+    if length_prefixed_tag {
+        h.update((cc_tag.len() as u32).to_be_bytes());
+    }
+    h.update(cc_tag);
+    Ok(Zeroizing::new(h.finalize().into()))
+}
+
 /// Test-only authcrypt that wraps the CEK under the **legacy** (pre-0.14,
 /// unprefixed-tag) ECDH-1PU KEK — i.e. a JWE exactly as an unpatched peer
 /// would emit it. Used to check the recipient refuses it (issue #322).
@@ -211,13 +247,14 @@ pub(crate) fn authcrypt_legacy(
     let (ciphertext, tag) =
         content_encryption::encrypt(plaintext, &cek, &iv, protected_b64.as_bytes())?;
 
-    let kek = ecdh::derive_sender_key_1pu_legacy(
+    let kek = sender_kek_1pu_for_test(
         &ephemeral,
         sender_private,
         recipient_pub,
         apu_raw,
         &apv_raw,
         &tag,
+        false,
     )?;
     let wrapped = aes_kw::wrap(&kek, cek.as_slice())?;
 
