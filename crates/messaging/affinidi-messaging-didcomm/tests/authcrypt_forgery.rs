@@ -334,52 +334,6 @@ fn forgery_to_several_recipients_is_refused() {
     refused_by_every_entry_point(&jwe, &keys);
 }
 
-/// The key-only entry points cannot tell whose key they are given, so they
-/// refuse any authcrypt JWE a sender key is passed for.
-#[test]
-#[allow(deprecated)]
-fn deprecated_key_only_entry_points_refuse_authcrypt() {
-    use affinidi_messaging_didcomm::jwe::decrypt::decrypt;
-
-    let keys = keys();
-    let bob = keys.bob.public_key();
-    let alice = keys.alice.public_key();
-    let mallory = keys.mallory.public_key();
-
-    let forged = forge(
-        &plaintext_from("did:example:alice"),
-        ALICE.as_bytes(),
-        &keys.mallory,
-        &[(BOB, &bob)],
-        header_with(Some(MALLORY), Some(ALICE)),
-        None,
-        None,
-    );
-    let named_alice = forge(
-        &plaintext_from("did:example:alice"),
-        ALICE.as_bytes(),
-        &keys.mallory,
-        &[(BOB, &bob)],
-        header_with(Some(ALICE), Some(ALICE)),
-        None,
-        None,
-    );
-    for jwe in [&forged, &named_alice] {
-        for public in [None, Some(&alice), Some(&mallory)] {
-            assert!(decrypt(jwe, BOB, &keys.bob, public).is_err());
-            assert!(unpack::unpack(jwe, Some(BOB), Some(&keys.bob), public, None).is_err());
-            assert!(pack::unpack_encrypted(jwe, BOB, &keys.bob, public).is_err());
-        }
-    }
-
-    // Mallory's key, which a caller might hold for the peer it expects,
-    // must not authenticate a JWE naming Alice.
-    assert!(matches!(
-        decrypt(&named_alice, BOB, &keys.bob, Some(&mallory)),
-        Err(DIDCommError::SenderKeyBinding(_))
-    ));
-}
-
 /// A JWS whose header names Alice's key but which Mallory signed is not
 /// reported as Alice's.
 #[test]

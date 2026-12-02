@@ -4,7 +4,7 @@ use crate::error::DIDCommError;
 use crate::jwe::decrypt::SenderKey;
 use crate::jws::verify::{SignerKey, VerifiedJws, verify_bound};
 use crate::message::Message;
-use affinidi_crypto::jose::key_agreement::{PrivateKeyAgreement, PublicKeyAgreement};
+use affinidi_crypto::jose::key_agreement::PrivateKeyAgreement;
 
 /// The result of unpacking a DIDComm message.
 ///
@@ -21,13 +21,6 @@ pub enum UnpackResult {
         /// was checked against. `None` for anoncrypt.
         sender_kid: Option<String>,
         recipient_kid: String,
-        /// Always `false`: the pre-0.14 (issue #322) ECDH-1PU KEK is no
-        /// longer accepted.
-        #[deprecated(
-            since = "0.15.9",
-            note = "always false: the pre-0.14 ECDH-1PU KEK is no longer accepted"
-        )]
-        legacy_kek_used: bool,
         /// `true` if the encrypted payload was itself a signed JWS
         /// (DIDComm v2.1 sign-then-encrypt) that was verified — i.e. the
         /// message carries non-repudiation, not just authentication.
@@ -42,48 +35,6 @@ pub enum UnpackResult {
     },
     /// A plaintext message (no crypto protection).
     Plaintext(Message),
-}
-
-/// [`unpack_bound`] for callers that hold keys without their key ids.
-///
-/// An authcrypt JWE cannot be opened this way: with no key id there is no way
-/// to tell whose key `sender_public` is, so passing one for an ECDH-1PU JWE is
-/// refused with [`DIDCommError::SenderKeyBinding`]. Anoncrypt and plaintext
-/// unpack as before. `signer_public` is taken to be the Ed25519 key of the
-/// signature's `kid`, which is reported as `signer_kid`.
-#[deprecated(
-    since = "0.15.9",
-    note = "use `unpack_bound` with a `SenderKey` / `SignerKey`. An authcrypt JWE is refused \
-            here when a sender key is passed, since nothing ties the key to the JWE's `skid`; \
-            `signer_public` must be the key resolved for the JWS `kid`"
-)]
-pub fn unpack(
-    input: &str,
-    recipient_kid: Option<&str>,
-    recipient_private: Option<&PrivateKeyAgreement>,
-    sender_public: Option<&PublicKeyAgreement>,
-    signer_public: Option<&[u8; 32]>,
-) -> Result<UnpackResult, DIDCommError> {
-    if sender_public.is_some()
-        && let Ok(Some(_)) = crate::jwe::decrypt::authcrypt_sender_kid(input)
-    {
-        return Err(unbound_sender_key());
-    }
-    unpack_with(
-        input,
-        recipient_kid,
-        recipient_private,
-        None,
-        signer_public.map(Signer::HeaderKid),
-    )
-}
-
-pub(crate) fn unbound_sender_key() -> DIDCommError {
-    DIDCommError::SenderKeyBinding(
-        "an authcrypt JWE needs the sender key bound to its `skid`; \
-         use `decrypt_bound` / `unpack_bound` with a `SenderKey`"
-            .into(),
-    )
 }
 
 /// Detect the message format from JSON and unpack accordingly.
@@ -111,41 +62,24 @@ pub fn unpack_bound(
     sender: Option<SenderKey<'_>>,
     signer: Option<SignerKey<'_>>,
 ) -> Result<UnpackResult, DIDCommError> {
-    unpack_with(
-        input,
-        recipient_kid,
-        recipient_private,
-        sender,
-        signer.map(Signer::Bound),
-    )
+    unpack_with(input, recipient_kid, recipient_private, sender, signer)
 }
 
-/// How a JWS signature is checked: against a key bound to its key id, or —
-/// for the deprecated key-only entry point — against an Ed25519 key taken to
-/// be that of whatever `kid` the signature names.
-enum Signer<'a> {
-    Bound(SignerKey<'a>),
-    HeaderKid(&'a [u8; 32]),
-}
-
-fn verify_signed(jws: &str, signer: Option<&Signer<'_>>) -> Result<VerifiedJws, DIDCommError> {
+fn verify_signed(jws: &str, signer: Option<SignerKey<'_>>) -> Result<VerifiedJws, DIDCommError> {
     match signer {
-        Some(Signer::Bound(signer)) => verify_bound(jws, *signer),
-        #[allow(deprecated)]
-        Some(Signer::HeaderKid(public)) => crate::jws::verify::verify_ed25519(jws, public),
+        Some(signer) => verify_bound(jws, signer),
         None => Err(DIDCommError::InvalidMessage(
             "a signer key is required to verify a signed (JWS) message".into(),
         )),
     }
 }
 
-#[allow(deprecated)]
 fn unpack_with(
     input: &str,
     recipient_kid: Option<&str>,
     recipient_private: Option<&PrivateKeyAgreement>,
     sender: Option<SenderKey<'_>>,
-    signer: Option<Signer<'_>>,
+    signer: Option<SignerKey<'_>>,
 ) -> Result<UnpackResult, DIDCommError> {
     let value: serde_json::Value = serde_json::from_str(input)
         .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JSON: {e}")))?;
@@ -173,7 +107,7 @@ fn unpack_with(
             let inner = std::str::from_utf8(&decrypted.plaintext).map_err(|e| {
                 DIDCommError::InvalidMessage(format!("inner JWS is not valid UTF-8: {e}"))
             })?;
-            let verified = verify_signed(inner, signer.as_ref())?;
+            let verified = verify_signed(inner, signer)?;
             let message = Message::from_json(&verified.payload)?;
 
             return Ok(UnpackResult::Encrypted {
@@ -181,7 +115,6 @@ fn unpack_with(
                 authenticated: decrypted.authenticated,
                 sender_kid: decrypted.sender_kid,
                 recipient_kid: decrypted.recipient_kid,
-                legacy_kek_used: false,
                 non_repudiation: true,
                 signer_kid: verified.signer_kid,
             });
@@ -194,12 +127,11 @@ fn unpack_with(
             authenticated: decrypted.authenticated,
             sender_kid: decrypted.sender_kid,
             recipient_kid: decrypted.recipient_kid,
-            legacy_kek_used: false,
             non_repudiation: false,
             signer_kid: None,
         })
     } else if value.get("payload").is_some() && value.get("signatures").is_some() {
-        let verified = verify_signed(input, signer.as_ref())?;
+        let verified = verify_signed(input, signer)?;
         let message = Message::from_json(&verified.payload)?;
 
         Ok(UnpackResult::Signed {

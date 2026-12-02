@@ -20,8 +20,8 @@ Run everything from this `fuzz/` directory. Use `cargo +nightly fuzz …` (or se
 
 | Target               | Exercises                                                      |
 |----------------------|---------------------------------------------------------------|
-| `unpack`             | Full `message::unpack::unpack` — format detect → decrypt/verify → parse, with the fixed recipient/sender/signer keys |
-| `decrypt`            | `jwe::decrypt::decrypt` directly (header → ECDH → key-unwrap → AEAD) |
+| `unpack`             | Full `message::unpack::unpack_bound` — format detect → decrypt/verify → parse, with the fixed recipient/sender/signer keys |
+| `decrypt`            | `jwe::decrypt::decrypt_bound` directly (header → ECDH → key-unwrap → AEAD) |
 | `message`            | Plaintext `Message::from_json` on raw bytes                    |
 | `message_structured` | Structure-aware: an `Arbitrary`-built `Message` (didcomm `arbitrary` feature) serialized and re-parsed |
 

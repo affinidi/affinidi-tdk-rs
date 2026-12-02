@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::error::CryptoError;
 
-use super::concat_kdf::{concat_kdf, concat_kdf_1pu, concat_kdf_1pu_legacy};
+use super::concat_kdf::{concat_kdf, concat_kdf_1pu};
 use super::key_agreement::{EphemeralKeyPair, PrivateKeyAgreement, PublicKeyAgreement};
 
 /// `Ze || Zs` for ECDH-1PU, wiped when it goes out of scope.
@@ -118,27 +118,6 @@ pub fn derive_key_1pu_recipient(
     concat_kdf_1pu(&z, alg, apu, apv, key_len, cc_tag)
 }
 
-/// Recipient-side ECDH-1PU derivation using the **legacy** (pre-#322)
-/// Concat KDF that fed `cc_tag` without a length prefix. Transitional —
-/// used only by the decrypt fallback so a fixed node can still receive
-/// authcrypt from an unpatched peer during rollout.
-#[allow(clippy::too_many_arguments)]
-pub fn derive_key_1pu_recipient_legacy(
-    recipient_private: &PrivateKeyAgreement,
-    sender_public: &PublicKeyAgreement,
-    ephemeral_public: &PublicKeyAgreement,
-    alg: &[u8],
-    apu: &[u8],
-    apv: &[u8],
-    cc_tag: &[u8],
-    key_len: u32,
-) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    let ze = recipient_private.diffie_hellman(ephemeral_public)?;
-    let zs = recipient_private.diffie_hellman(sender_public)?;
-    let z = joined_secret(&ze, &zs);
-    concat_kdf_1pu_legacy(&z, alg, apu, apv, key_len, cc_tag)
-}
-
 /// Sender-side `ECDH-1PU+A256KW` wrapping key (256-bit) for one recipient.
 pub fn derive_sender_key_1pu(
     ephemeral: &EphemeralKeyPair,
@@ -158,26 +137,5 @@ pub fn derive_sender_key_1pu(
         cc_tag,
         256,
     )?;
-    kek_256(kek)
-}
-
-/// Sender-side `ECDH-1PU+A256KW` wrapping key using the **legacy**
-/// (pre-#322, unprefixed-tag) Concat KDF. Counterpart to
-/// [`derive_key_1pu_recipient_legacy`]. **Interop/testing only** — it
-/// reproduces the non-conformant KEK an unpatched peer would derive, so a
-/// fixed node can synthesise legacy JWEs to exercise its decrypt
-/// fallback. Never use it for production packing.
-pub fn derive_sender_key_1pu_legacy(
-    ephemeral: &EphemeralKeyPair,
-    sender_private: &PrivateKeyAgreement,
-    recipient_public: &PublicKeyAgreement,
-    apu: &[u8],
-    apv: &[u8],
-    cc_tag: &[u8],
-) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
-    let ze = ephemeral.private.diffie_hellman(recipient_public)?;
-    let zs = sender_private.diffie_hellman(recipient_public)?;
-    let z = joined_secret(&ze, &zs);
-    let kek = concat_kdf_1pu_legacy(&z, b"ECDH-1PU+A256KW", apu, apv, 256, cc_tag)?;
     kek_256(kek)
 }
