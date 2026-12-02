@@ -12,7 +12,7 @@ OpenID for Verifiable Presentations (OpenID4VP) verifier building blocks per
 
 ```toml
 [dependencies]
-affinidi-openid4vp = "0.1"
+affinidi-openid4vp = "0.2"
 ```
 
 ## Features

@@ -2,8 +2,8 @@
  * Deterministic DIDComm envelope fixtures for coverage-guided fuzzing (issue #477).
  *
  * Coverage-guided fuzzers (cargo-fuzz / libFuzzer) targeting
- * [`affinidi_messaging_didcomm::message::unpack::unpack`] and
- * [`affinidi_messaging_didcomm::jwe::decrypt::decrypt`] hit a wall: those
+ * [`affinidi_messaging_didcomm::message::unpack::unpack_bound`] and
+ * [`affinidi_messaging_didcomm::jwe::decrypt::decrypt_bound`] hit a wall: those
  * entry points are already pure and synchronous (no resolver, no network — the
  * recipient key is a *parameter*, not a lookup), but a mutated envelope only
  * reaches the post-decrypt code (`Message::from_json` on the recovered
@@ -14,7 +14,7 @@
  * This module closes that gap with **deterministic** key material plus packing
  * helpers, so a harness can mint valid-ish envelopes from a seed and fuzz from
  * there. Each [`PackedEnvelope`] carries the envelope string *and* the exact key
- * parameters `unpack()` needs to open it, so the harness never has to track keys
+ * parameters `unpack_bound()` needs to open it, so the harness never has to track keys
  * separately. [`seed_corpus`] returns a representative set to seed the corpus.
  *
  * **TEST-ONLY.** These keys are predictable by construction; never use them on a
@@ -101,9 +101,9 @@ impl FixtureKey {
 }
 
 /// A packed DIDComm envelope plus the exact parameters
-/// [`affinidi_messaging_didcomm::message::unpack::unpack`] needs to open it.
+/// [`affinidi_messaging_didcomm::message::unpack::unpack_bound`] needs to open it.
 ///
-/// The field shape mirrors `unpack`'s argument list one-to-one so a harness can
+/// The fields carry what `unpack_bound`'s arguments are built from, so a harness can
 /// forward them directly. Which fields are populated depends on the envelope:
 /// authcrypt fills recipient + `sender_public`; anoncrypt fills recipient only;
 /// a signed envelope fills `signer_public` only; plaintext fills none.

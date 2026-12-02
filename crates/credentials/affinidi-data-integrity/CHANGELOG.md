@@ -1,5 +1,22 @@
 # Affinidi Data Integrity Changelog
 
+## [0.10.0] - 2026-12-02
+
+the legacy, non-interoperable `bbs_2023` module and the deprecated derived-proof verifiers are gone (#1201)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: the `bbs_2023` module** (`sign_base`, `derive_proof`, `verify_proof`, `compute_bbs_header`,
+  `sign_vc_base`, `derive_vc`, `verify_vc_derived`), deprecated since 0.7.3. Its statement encoding was
+  affinidi-internal and not interoperable with other vc-di-bbs implementations. Use `bbs_2023_transform`
+  (W3C vc-di-bbs, RDFC-1.0), which is unchanged behind the same `bbs-2023` feature.
+- **Removed: `bbs_2023_transform::{verify_derived_proof, verify_pseudonym_derived_proof}`**, deprecated since
+  0.8.5 because they cannot check the presentation header. Use `verify_derived_proof_with` /
+  `verify_pseudonym_derived_proof_with` (`DerivedProofVerifyOptions::default()` is what the removed wrappers did).
+- Removed the unused `affinidi-did-common` dependency (#1203).
+
+- Moves to the new generation of its affinidi dependencies (affinidi-secrets-resolver's `Secret` and affinidi-crypto's `KeyType` are in this crate's public API).
+
 ## [0.9.2] - 2026-11-19
 
 Takes affinidi-bbs 0.5 for the `bbs-2023` feature. No API or behaviour change.

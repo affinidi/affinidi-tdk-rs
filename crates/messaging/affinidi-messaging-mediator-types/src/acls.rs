@@ -634,19 +634,6 @@ impl MediatorACLSet {
         self._generic_get(1)
     }
 
-    /// Renamed to [`get_access_list_mode_self_change`](Self::get_access_list_mode_self_change).
-    ///
-    /// The old name read as "do you need admin rights to change the mode?",
-    /// which is the inverse of what the bit means: it returns `true` when
-    /// the DID *may* change the mode itself. The behaviour is unchanged.
-    #[deprecated(
-        since = "0.15.31",
-        note = "misleading name — the bit is a self-change grant, not an admin requirement. Use `get_access_list_mode_self_change`"
-    )]
-    pub fn get_access_list_mode_admin_change(&self) -> bool {
-        self.get_access_list_mode_self_change()
-    }
-
     /// Is this DID blocked from the mediator?
     pub fn get_blocked(&self) -> bool {
         // BIT Position 2

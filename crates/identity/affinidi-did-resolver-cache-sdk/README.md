@@ -14,7 +14,7 @@ your process) or **network mode** (requests are forwarded to a remote
 
 ```toml
 [dependencies]
-affinidi-did-resolver-cache-sdk = "0.9"
+affinidi-did-resolver-cache-sdk = "0.10"
 ```
 
 ## Supported DID Methods
@@ -45,7 +45,6 @@ affinidi-did-resolver-cache-sdk = "0.9"
 | `did-webs` | No | did:webs — did:web discovery with a KERI-verified key event log |
 | `network` | No | Enable network mode for remote cache server |
 | `did-webvh` | — | WebVH DID method support |
-| `did-cheqd` | No | Inert since 0.8.36 — retained so enabling it still builds |
 | `did-scid` | — | Self-Certifying Identifier DID method |
 | `did_example` | — | Example DID method for testing |
 
@@ -59,9 +58,9 @@ same names. Enabling them costs three small dependencies rather than the whole
 ### `did:cheqd` resolution was retired in 0.8.36
 
 `did:cheqd` still **parses** — `DIDMethod::Cheqd` is unchanged in
-`affinidi-did-common` — but this SDK no longer **resolves** it. `CheqdResolver`
-still exists under the `did-cheqd` feature and now declines with an explanatory
-`ResolutionFailed`.
+`affinidi-did-common` — but this SDK no longer **resolves** it: resolving one fails with an
+`UnsupportedMethod` error that says so. The inert `did-cheqd` feature and the
+declining `CheqdResolver` it gated were removed after 0.9.0.
 
 The implementation came from `did-resolver-cheqd`: a crate with no published
 source repository, a single release from 2025, pinning `ssi-dids-core 0.1`. It
@@ -71,9 +70,6 @@ unmaintained crates plus a live `h2` denial-of-service that had to be suppressed
 in CI to keep the build green. Removing it cleared all eight and dropped 122
 crates from the resolved graph. It also removed the `tonic 0.12` / rustls `ring`
 conflict that made this feature awkward to enable in the first place.
-
-Nothing was removed from the public API: the feature, the resolver type and
-`ScidMethod::Cheqd` all remain, so code that named them still compiles.
 
 To resolve `did:cheqd`, append your own resolver — the chain is a public
 extension point for exactly this:

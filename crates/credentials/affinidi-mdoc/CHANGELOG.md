@@ -1,5 +1,11 @@
 # Affinidi mdoc Changelog
 
+## [0.6.4] - 2026-12-02
+
+unused dependencies removed
+
+- Removed the unused `tracing` and `ciborium-io` dependencies (`cargo machete`; nothing referenced them) (#1203).
+
 ## [0.6.3] - 2026-11-15
 
 Session keys are wiped with `zeroize` (AgenticSec #539)

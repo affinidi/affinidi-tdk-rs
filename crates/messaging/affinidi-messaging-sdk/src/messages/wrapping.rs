@@ -99,18 +99,6 @@ impl MessageWrappingType {
         }
     }
 
-    /// Whether this wrapping carries a cryptographically authenticated sender
-    /// (an authcrypt layer). `false` for plaintext, signed-only, and
-    /// anoncrypt-only.
-    pub fn is_authenticated(self) -> bool {
-        matches!(
-            self,
-            Self::AuthcryptPlaintext
-                | Self::AuthcryptSignPlaintext
-                | Self::AnoncryptAuthcryptPlaintext
-        )
-    }
-
     /// Whether this wrapping carries a signature (non-repudiation) layer.
     pub fn is_signed(self) -> bool {
         matches!(

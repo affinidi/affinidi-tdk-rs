@@ -1,5 +1,22 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.10.0] - 2026-12-02
+
+the inert `did-cheqd` feature is gone (#1203)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: the `did-cheqd` feature** (inert since 0.8.36) and the `CheqdResolver` it gated, which always
+  returned `ResolutionFailed`. Enabling `did-cheqd` is now a cargo error. `did:cheqd` now always returns
+  `UnsupportedMethod` with the retirement message; a caller-appended resolver still runs first.
+- `wasm-bindgen-futures` is kept and listed under `[package.metadata.cargo-machete] ignored` (the
+  `#[wasm_bindgen]` expansion of `wasm_resolve` uses it).
+
+- Moves to the new generation of its affinidi dependencies (affinidi-did-common's `Document`, affinidi-did-resolver-traits' types, affinidi-did-web, affinidi-did-webs and agent-names are in this crate's public API).
+
+- Requires `didwebvh-rs` 0.8.5, the release that accepts affinidi-did-common
+  0.6, affinidi-data-integrity 0.10 and affinidi-secrets-resolver 0.7.
+
 ## [0.9.0] - 2026-11-17
 
 did:webs registers under `MethodName::Webs` (#1166); new generation of DID crates

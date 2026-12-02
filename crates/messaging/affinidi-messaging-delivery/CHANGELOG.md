@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.5] - 2026-12-02
+
+moves to affinidi-did-common 0.6
+
+Patch: affinidi-did-common is used privately (`scid::same_reference`,
+`strip_scid_src`), no type of it is in this crate's API. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
 ## [0.3.4] - 2026-11-17
 
 moves to affinidi-did-common 0.5

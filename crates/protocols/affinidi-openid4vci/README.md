@@ -25,7 +25,7 @@ matches your peer; new integrations should use `v1`.
 
 ```toml
 [dependencies]
-affinidi-openid4vci = "0.2"
+affinidi-openid4vci = "0.3"
 ```
 
 ## Features

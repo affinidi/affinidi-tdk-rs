@@ -168,7 +168,7 @@ mod tests {
     use url::Url;
 
     #[test]
-    pub fn test_multikey_vm_get_public_key_bytes() {
+    fn test_multikey_vm_get_public_key_bytes() {
         let vm: VerificationMethod = serde_json::from_str(
             r#"{ "controller": "did:example:1234",
                 "id": "did:example:1234#key-0",

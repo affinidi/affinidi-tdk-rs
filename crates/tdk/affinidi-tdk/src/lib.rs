@@ -4,7 +4,8 @@
  * Umbrella crate that wires together [`affinidi_tdk_common::TDKSharedState`]
  * (DID resolver, secrets resolver, HTTPS client, authentication cache) with
  * the optional Affinidi Messaging SDK ([`messaging::ATM`]) and Meeting Place
- * client ([`meeting_place::MeetingPlace`]).
+ * client (`meeting_place::MeetingPlace`, behind the non-default
+ * `meeting-place` feature).
  *
  * Construct with [`TDK::new`]; the heavy lifting is delegated to
  * [`TDKSharedState::new`].
@@ -27,7 +28,6 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod dids;
-pub mod secrets;
 
 // Re-exports for application convenience.
 #[cfg(feature = "meeting-place")]

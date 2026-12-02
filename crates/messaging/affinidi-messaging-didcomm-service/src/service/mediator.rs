@@ -14,9 +14,12 @@ use tracing::{debug, error, info, warn};
 use super::inflight::{Claim, InFlight};
 use super::listener::Listener;
 use super::poison::{Disposition, HandlerGuard, report_dead_letter};
+#[cfg(feature = "tsp")]
 use crate::config::Protocols;
 use crate::error::{DIDCommServiceError, StartupError};
-use crate::handler::{DIDCommHandler, TspHandler};
+use crate::handler::DIDCommHandler;
+#[cfg(feature = "tsp")]
+use crate::handler::TspHandler;
 #[cfg(feature = "tsp")]
 use affinidi_messaging_sdk::protocols::message_pickup::{DeliveryOutcome, InboundFrame};
 
@@ -82,13 +85,14 @@ pub(crate) struct OfflineSync {
     pub atm: ATM,
     pub profile: Arc<ATMProfile>,
     pub handler: Arc<dyn DIDCommHandler>,
-    // Read only by the TSP-feature drain.
-    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    // `tsp_handler` and `protocols` are read only by the TSP-feature drain
+    // (`route_frames`); without `tsp` every queued frame is DIDComm.
+    #[cfg(feature = "tsp")]
     pub tsp_handler: Option<Arc<dyn TspHandler>>,
     pub in_flight: Arc<InFlight>,
     pub permits: Arc<Semaphore>,
     pub auto_delete: bool,
-    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    #[cfg(feature = "tsp")]
     pub protocols: Protocols,
     /// The listener's handler guard (timeout, poison-frame dead-lettering),
     /// shared so a frame's failures count across both paths.

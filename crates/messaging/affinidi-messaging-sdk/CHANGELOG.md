@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.54.0] - 2026-12-02
+
+the deprecated `Protocols` facade and unused leftovers are gone (#1202, #1203)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: `protocols::Protocols` and `Protocols::new`.** Use the `ATM` accessors (`atm.trust_ping()`,
+  `atm.message_pickup()`, ...).
+- **Removed: `ATMConfigBuilder::with_ssl_certificates`** (deprecated in 0.49.2). Use `with_ssl_certificate_paths`.
+- **Removed (unused): `SendMessageResponse::get_http_response`, `MessageWrappingType::is_authenticated`**
+  (use `UnpackMetadata.authenticated`) and **`ATMProfile::{enable_direct_channel, disable_direct_channel}`** with
+  the two websocket commands only they sent. The inbound channel is still set up with
+  `ATMConfigBuilder::with_inbound_message_channel` / `ATM::get_inbound_channel`.
+- Removed the private, unused `ATM::pack_plaintext` (#1203).
+
+- Moves to the new generation of its affinidi dependencies (affinidi-messaging-didcomm's, affinidi-did-common's, affinidi-secrets-resolver's, affinidi-did-resolver-cache-sdk's and affinidi-messaging-mediator-types' types are in this crate's public API).
+
+- Requires `didwebvh-rs` 0.8.5, the release that accepts affinidi-did-common
+  0.6, affinidi-data-integrity 0.10 and affinidi-secrets-resolver 0.7.
+- Requires `trust-tasks-proof` 0.44.5, the release that accepts affinidi-crypto
+  0.5, affinidi-data-integrity 0.10, affinidi-did-common 0.6 and
+  affinidi-did-resolver-cache-sdk 0.10.
+
 ## [0.53.0] - 2026-12-01
 
 trust-tasks-rs and trust-tasks-proof 0.44, trust-tasks-build 0.3.1

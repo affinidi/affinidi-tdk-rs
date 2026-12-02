@@ -26,7 +26,7 @@ error types via `From<TDKError>` impls.
 
 ```toml
 [dependencies]
-affinidi-tdk-common = "0.7"
+affinidi-tdk-common = "0.9"
 ```
 
 ## Usage

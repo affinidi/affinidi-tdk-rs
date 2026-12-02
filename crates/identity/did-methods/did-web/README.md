@@ -55,8 +55,8 @@ With the `resolver-traits` feature, `DIDWeb` is an
 `affinidi_did_resolver_traits::AsyncResolver`, so a resolver chain can hold it
 directly.
 
-`DIDWeb::with_client`, which takes an already built client, is deprecated: a
-built client cannot be given the connect-time guard.
+There is no constructor that takes an already built `reqwest::Client`: a built
+client cannot be given the connect-time guard.
 
 `build_url(domain, path_segments)` is also exposed for callers that need to
 compute the document URL without performing the HTTP request.

@@ -69,10 +69,8 @@ pub fn pack_plaintext(msg: &Message) -> Result<String, DIDCommError> {
     serde_json::to_string(msg).map_err(|e| DIDCommError::Serialization(format!("plaintext: {e}")))
 }
 
-/// Unpack an encrypted message (convenience re-export of decrypt).
+/// Unpack an encrypted message (convenience re-export of `decrypt_bound`).
 pub use decrypt::SenderKey;
-#[allow(deprecated)]
-pub use decrypt::decrypt as unpack_encrypted;
 pub use decrypt::decrypt_bound as unpack_encrypted_bound;
 
 #[cfg(test)]
@@ -138,7 +136,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn pack_signed_roundtrip() {
         let sk = ed25519_dalek::SigningKey::generate(&mut rand_10::rng());
 
@@ -147,8 +144,12 @@ mod tests {
 
         let packed = pack_signed(&msg, "did:example:alice#key-1", &sk.to_bytes()).unwrap();
 
-        let verified =
-            crate::jws::verify::verify_ed25519(&packed, &sk.verifying_key().to_bytes()).unwrap();
+        let key = crate::jws::verify::VerifyKey::Ed25519(sk.verifying_key().to_bytes());
+        let verified = crate::jws::verify::verify_bound(
+            &packed,
+            crate::jws::verify::SignerKey::new("did:example:alice#key-1", &key),
+        )
+        .unwrap();
         let unpacked = Message::from_json(&verified.payload).unwrap();
         assert_eq!(unpacked.body["data"], 42);
     }
@@ -342,7 +343,6 @@ mod tests {
     /// Test signed-then-encrypted: sign a message first, then encrypt the JWS
     /// as an attachment in a wrapper message.
     #[test]
-    #[allow(deprecated)]
     fn pack_signed_then_authcrypt() {
         let sk = ed25519_dalek::SigningKey::generate(&mut rand_10::rng());
         let sender_ka = PrivateKeyAgreement::generate(Curve::X25519);
@@ -384,8 +384,12 @@ mod tests {
         // Step 4: Extract and verify the signed inner payload
         let inner = Message::from_json(&decrypted.plaintext).unwrap();
         let jws_str = inner.body["jws"].as_str().unwrap();
-        let verified =
-            crate::jws::verify::verify_ed25519(jws_str, &sk.verifying_key().to_bytes()).unwrap();
+        let key = crate::jws::verify::VerifyKey::Ed25519(sk.verifying_key().to_bytes());
+        let verified = crate::jws::verify::verify_bound(
+            jws_str,
+            crate::jws::verify::SignerKey::new("did:example:alice#sign-1", &key),
+        )
+        .unwrap();
         let original = Message::from_json(&verified.payload).unwrap();
         assert_eq!(original.body["signed_encrypted"], true);
     }

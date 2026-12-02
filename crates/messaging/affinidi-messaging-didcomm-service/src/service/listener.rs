@@ -277,10 +277,12 @@ impl Listener {
             atm: atm.clone(),
             profile: profile.clone(),
             handler: self.handler.clone(),
+            #[cfg(feature = "tsp")]
             tsp_handler: self.tsp_handler.clone(),
             in_flight: self.in_flight.clone(),
             permits: self.handler_permits.clone(),
             auto_delete: self.config.auto_delete,
+            #[cfg(feature = "tsp")]
             protocols: self.config.protocols,
             guard: self.guard.clone(),
         };
@@ -1731,10 +1733,12 @@ mod multiplexed_path_tests {
             atm: l.atm.clone().unwrap(),
             profile: l.profile.clone().unwrap(),
             handler: l.handler.clone(),
+            #[cfg(feature = "tsp")]
             tsp_handler: l.tsp_handler.clone(),
             in_flight: l.in_flight.clone(),
             permits: l.handler_permits.clone(),
             auto_delete: l.config.auto_delete,
+            #[cfg(feature = "tsp")]
             protocols: l.config.protocols,
             guard: l.guard.clone(),
         }

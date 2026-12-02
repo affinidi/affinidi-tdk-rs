@@ -992,11 +992,6 @@ impl DIDCacheClient {
             .push_back(Box::new(network_resolvers::WebvhResolver::with_policy(
                 config.host_policy,
             )));
-        #[cfg(feature = "did-cheqd")]
-        resolvers
-            .entry(MethodName::Cheqd)
-            .or_default()
-            .push_back(Box::new(network_resolvers::CheqdResolver));
         #[cfg(feature = "did-scid")]
         let scid_sources = Arc::new(network_resolvers::ScidSourceBook::default());
         #[cfg(feature = "did-scid")]

@@ -29,7 +29,7 @@ sequenceDiagram
 
 ```toml
 [dependencies]
-affinidi-meeting-place = "0.5"
+affinidi-meeting-place = "0.7"
 ```
 
 ## Related Crates

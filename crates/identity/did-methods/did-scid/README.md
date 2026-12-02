@@ -15,7 +15,7 @@ identifier is cryptographically bound to the keys from which it was generated.
 
 ```toml
 [dependencies]
-did-scid = "0.5"
+did-scid = "0.6"
 ```
 
 ## Feature Flags

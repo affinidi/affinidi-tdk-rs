@@ -562,19 +562,6 @@ impl ATMConfigBuilder {
         self
     }
 
-    /// Trust extra CA certificates for the mediator **websocket** connection.
-    ///
-    /// Same as [`with_ssl_certificate_paths`](Self::with_ssl_certificate_paths),
-    /// but drains the caller's vector: the paths are moved out of
-    /// `ssl_certificates`, leaving it empty.
-    #[deprecated(
-        since = "0.49.2",
-        note = "use `with_ssl_certificate_paths`, which takes any iterator of paths and leaves the caller's collection alone"
-    )]
-    pub fn with_ssl_certificates(self, ssl_certificates: &mut Vec<String>) -> Self {
-        self.with_ssl_certificate_paths(ssl_certificates.drain(..))
-    }
-
     /// Set the maximum number of messages to cache in the fetch task
     /// This is per profile
     /// Default: 100

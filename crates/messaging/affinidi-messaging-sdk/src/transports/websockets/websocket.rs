@@ -285,12 +285,6 @@ pub(crate) enum WebSocketCommands {
     /// the caller never sees success for a frame that was not transmitted (R1.1).
     SendMessage(String, oneshot::Sender<Result<(), String>>),
 
-    /// Send inbound messages to a bounded MPSC channel
-    EnableInboundChannel(mpsc::Sender<WebSocketResponses>),
-
-    /// Disable the inbound messages channel
-    DisableInboundChannel,
-
     /// Get Next Message (will intercept before the InbOundChannel)
     /// U32: Unique ID for this request
     Next(u32, oneshot::Sender<WebSocketResponses>),
@@ -664,14 +658,6 @@ impl WebSocketTransport {
                                     close_bounded(web_socket).await;
                                 }
                                 break;
-                            },
-                            Some(WebSocketCommands::EnableInboundChannel(sender)) => {
-                                debug!("Enabling direct channel");
-                                self.direct_channel = Some(sender);
-                            },
-                            Some(WebSocketCommands::DisableInboundChannel) => {
-                                debug!("Disabling direct channel");
-                                self.direct_channel = None;
                             },
                             Some(WebSocketCommands::Next(id, sender)) => {
                                 debug!("Next message requested");

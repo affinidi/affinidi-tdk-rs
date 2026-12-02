@@ -1,5 +1,18 @@
 # Changelog — `affinidi-tdk`
 
+## [0.53.0] - 2026-12-02
+
+`meeting-place` is no longer a default feature; the deprecated secrets helpers are gone (#1202, #1203)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Changed: `default` is now `["messaging", "did-peer", "data-integrity"]`.** Code that uses
+  `affinidi_tdk::meeting_place` or `TDK.meeting_place` must enable `features = ["meeting-place"]` (#1203).
+- **Removed: `TDK::{delete_did_secret, save_secrets_locally, load_secrets}` and the `secrets` module**, deprecated
+  since 0.7.1. Use `affinidi_tdk_common::secrets::KeyringStore` (#1202).
+
+- Moves to the new generation of its affinidi dependencies (the re-exported crates (affinidi-crypto, affinidi-data-integrity, affinidi-oid4vc-core, the OID4VC protocol crates, the messaging SDK, did-scid, did-ebsi and others) are in this crate's public API).
+
 ## [0.52.0] - 2026-12-01
 
 affinidi-messaging-sdk 0.53 (trust-tasks-rs 0.44)

@@ -15,7 +15,7 @@ single crate and enable feature flags to pull in only the libraries you need.
 
 ```toml
 [dependencies]
-affinidi-tdk = "0.52"
+affinidi-tdk = "0.53"
 ```
 
 ## Feature Flags
@@ -28,7 +28,7 @@ name the crate is re-exported as (e.g. `affinidi_tdk::vc`).
 | Feature | Default | Enables | Re-export | Description |
 |---|---|---|---|---|
 | `messaging` | Yes | `affinidi-messaging-sdk` | `messaging` | Affinidi Messaging SDK |
-| `meeting-place` | Yes | `affinidi-meeting-place` | `meeting_place` | Affinidi Meeting Place SDK |
+| `meeting-place` | No | `affinidi-meeting-place` | `meeting_place` | Affinidi Meeting Place SDK |
 | `did-peer` | Yes | — (code-gate) | — | did:peer helpers in `dids` |
 | `data-integrity` | Yes | `affinidi-data-integrity` | `data_integrity` | W3C Data Integrity proofs |
 | **`credentials`** | No | group ↓ | — | All credential formats + status + proofs |
@@ -61,7 +61,7 @@ Disable defaults with `default-features = false` in your `Cargo.toml` or
 
 ```toml
 [dependencies]
-affinidi-tdk = { version = "0.52", default-features = false, features = ["credentials", "protocols"] }
+affinidi-tdk = { version = "0.53", default-features = false, features = ["credentials", "protocols"] }
 ```
 
 ## Re-exported Crates

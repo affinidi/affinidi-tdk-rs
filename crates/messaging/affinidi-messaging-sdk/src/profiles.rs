@@ -10,7 +10,7 @@ use crate::{
     ATM,
     errors::ATMError,
     transports::websockets::{
-        ReceiveHealth, WebSocketResponses,
+        ReceiveHealth,
         websocket::{WebSocketCommands, WebSocketTransport},
     },
 };
@@ -133,70 +133,6 @@ impl ATMProfile {
         match &*self.inner.mediator {
             Some(mediator) => mediator.rest_endpoint.clone(),
             _ => None,
-        }
-    }
-
-    /// Route this profile's inbound websocket messages to `channel_tx`, a
-    /// bounded MPSC sender whose receiver the caller holds.
-    ///
-    /// Each message is offered with `try_send`. While the channel is full the
-    /// transport holds messages in its caches, and once those reach their
-    /// limits it stops reading the socket (backpressure); nothing is dropped.
-    /// Held messages move to the channel as it makes room.
-    ///
-    /// Requires a running websocket for this profile (`profile_enable_websocket`
-    /// first); without one this returns `ConfigError`.
-    pub async fn enable_direct_channel(
-        &self,
-        channel_tx: mpsc::Sender<WebSocketResponses>,
-    ) -> Result<(), ATMError> {
-        match &*self.inner.mediator {
-            Some(mediator) => {
-                let Some(channel) = mediator.ws_channel_tx.read().await.clone() else {
-                    return Err(ATMError::ConfigError(format!(
-                        "Profile ({}) has no websocket running; enable it before attaching a direct channel",
-                        self.inner.alias
-                    )));
-                };
-                channel
-                    .send(WebSocketCommands::EnableInboundChannel(channel_tx))
-                    .await
-                    .map_err(|err| {
-                        ATMError::TransportError(format!(
-                            "Could not send websocket EnableInboundChannel command: {err:?}"
-                        ))
-                    })?;
-
-                Ok(())
-            }
-            _ => Err(ATMError::TransportError(
-                "There is no mediator configured for this profile".to_string(),
-            )),
-        }
-    }
-
-    /// Stop routing inbound messages to the direct channel; they go back to
-    /// the transport's caches for `live_stream_next*` / `live_stream_get`.
-    /// A no-op when no websocket is running.
-    pub async fn disable_direct_channel(&self) -> Result<(), ATMError> {
-        match &*self.inner.mediator {
-            Some(mediator) => {
-                if let Some(channel) = &*mediator.ws_channel_tx.read().await {
-                    channel
-                        .send(WebSocketCommands::DisableInboundChannel)
-                        .await
-                        .map_err(|err| {
-                            ATMError::TransportError(format!(
-                                "Could not send websocket DisableInboundChannel command: {err:?}"
-                            ))
-                        })?;
-                }
-
-                Ok(())
-            }
-            _ => Err(ATMError::TransportError(
-                "There is no mediator configured for this profile".to_string(),
-            )),
         }
     }
 

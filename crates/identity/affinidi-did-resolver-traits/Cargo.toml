@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-resolver-traits"
-version = "0.2.0"
+version = "0.3.0"
 description = "Resolver traits for pluggable DID resolution"
 edition.workspace = true
 authors.workspace = true
@@ -14,7 +14,7 @@ rust-version.workspace = true
 
 [dependencies]
 # 0.4.8: `NetworkError`, which `NetworkFetchError` converts from.
-affinidi-did-common = "0.5.0"
+affinidi-did-common = { version = "0.6.0", path = "../affinidi-did-common" }
 thiserror.workspace = true
 
 [dev-dependencies]

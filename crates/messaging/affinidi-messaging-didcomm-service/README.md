@@ -8,7 +8,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-affinidi-messaging-didcomm-service = "0.36"
+affinidi-messaging-didcomm-service = "0.42"
 ```
 
 ## Features
@@ -29,7 +29,7 @@ affinidi-messaging-didcomm-service = "0.36"
 - **Outbound messaging** -- send proactive (unsolicited) DIDComm messages through an existing listener's mediator connection via `DIDCommService::send_message()`, avoiding duplicate websocket sessions. `send_message_with_retry()` adds built-in retry with exponential backoff
 - **Connection readiness** -- `wait_connected(listener_id, timeout)` blocks until a listener's mediator connection is live, eliminating races between startup and first send
 - **Lifecycle events** -- `subscribe()` returns a broadcast receiver of `ListenerEvent`s (`Connected`, `Disconnected`, `Restarting`) for application-level reactions to connection state changes. Emitted on every transition, including a websocket drop the SDK reconnects by itself; while disconnected, `send_message` returns `NotConnected` and `wait_connected` waits. Events are not replayed: subscribe before you care, and use `list_listeners` for the current state
-- **Responses go to the sender** -- a `DIDCommResponse` returned by a handler is encrypted from the listener's DID to the authenticated sender of the message being answered. To reach anyone else use `send_message`. (`DIDCommResponse::to`/`to_many`/`from` are deprecated and ignored)
+- **Responses go to the sender** -- a `DIDCommResponse` returned by a handler is encrypted from the listener's DID to the authenticated sender of the message being answered. To reach anyone else use `send_message`.
 - **Cloneable service** -- `DIDCommService` implements `Clone` (cheaply, via internal `Arc`s), so it can be passed directly into handlers, spawn blocks, and shared state without an extra `Arc` wrapper
 - **Transport utilities** -- `build_response`, `send_response`, `build_problem_report`, `send_problem_report`
 - **Problem report protocol** -- `ProblemReport` struct with standard DIDComm error codes; `DIDCommResponse::problem_report()` for returning problem reports directly from handlers

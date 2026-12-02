@@ -23,7 +23,7 @@ post-quantum (ML-DSA, SLH-DSA) algorithms.
 |---|---|---|---|---|
 | `eddsa-jcs-2022` | Ed25519 | JCS (RFC 8785) | (default) | W3C Rec |
 | `eddsa-rdfc-2022` | Ed25519 | RDFC-1.0 (URDNA2015) | (default) | W3C Rec |
-| `bbs-2023` | BBS+ / BLS12-381 | JCS (selective disclosure) | `bbs-2023` | W3C WD |
+| `bbs-2023` | BBS / BLS12-381 | RDFC-1.0 (selective disclosure) | `bbs-2023` | W3C WD |
 | `mldsa44-jcs-2024` | ML-DSA-44 (FIPS 204) | JCS | `ml-dsa` / `post-quantum` | Experimental |
 | `mldsa44-rdfc-2024` | ML-DSA-44 | RDFC-1.0 | `ml-dsa` / `post-quantum` | Experimental |
 | `slhdsa128-jcs-2024` | SLH-DSA-SHA2-128s (FIPS 205) | JCS | `slh-dsa` / `post-quantum` | Experimental |
@@ -48,7 +48,7 @@ post-quantum (ML-DSA, SLH-DSA) algorithms.
 
 ```toml
 [dependencies]
-affinidi-data-integrity = "0.9"
+affinidi-data-integrity = "0.10"
 
 # With post-quantum cryptosuites:
 # affinidi-data-integrity = { version = "0.9", features = ["post-quantum"] }

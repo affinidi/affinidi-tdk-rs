@@ -1,5 +1,13 @@
 # Affinidi Messaging Mediator Types
 
+## [0.2.0] - 2026-12-02
+
+the deprecated admin-change ACL getter is gone (#1202)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: `Acls::get_access_list_mode_admin_change`.** Use `get_access_list_mode_self_change`.
+
 ## [0.1.4] - 2026-11-15
 
 `MediatorACLSet`: `acl` is the single source of truth, on the wire too (#1141)
