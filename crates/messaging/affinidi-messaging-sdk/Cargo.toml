@@ -81,7 +81,7 @@ futures-util = { workspace = true, features = ["default"] }
 rand.workspace = true
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 # The platform's trust roots, for a websocket TLS config that adds
-# `with_ssl_certificates` roots to them (the same source tokio-tungstenite's
+# `with_ssl_certificate_paths` roots to them (the same source tokio-tungstenite's
 # `rustls-tls-native-roots` default connector uses; already in the graph).
 rustls-native-certs = "0.8"
 # PEM parsing comes from rustls-pki-types (already re-exported by rustls as
@@ -111,7 +111,7 @@ rcgen = { version = "0.14", default-features = false, features = [
 ] }
 ring = { version = "0.17", features = ["std"] }
 time = "0.3"
-# A TLS websocket server on loopback, to prove `with_ssl_certificates` roots
+# A TLS websocket server on loopback, to prove `with_ssl_certificate_paths` roots
 # reach the websocket connector.
 tokio-rustls = "0.26"
 

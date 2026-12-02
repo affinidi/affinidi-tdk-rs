@@ -13,8 +13,10 @@
 //!   mediator. Each profile can independently send and receive messages.
 //! - **Mediator** - A service that stores and forwards DIDComm messages on behalf
 //!   of your profile. Discovered automatically from the mediator's DID Document.
-//! - **[`protocols::Protocols`]** - Pre-built DIDComm protocol implementations
-//!   (Trust Ping, Message Pickup 3.0, Routing 2.0, etc.).
+//! - **[`protocols`]** - Pre-built DIDComm protocol implementations
+//!   (Trust Ping, Message Pickup 3.0, Routing 2.0, etc.), reached through
+//!   accessors on [`ATM`] such as [`ATM::trust_ping`] and
+//!   [`ATM::message_pickup`].
 //! - **Transports** - The SDK supports both REST (HTTPS) and WebSocket (WSS)
 //!   transports. REST is used for authentication and bulk operations; WebSocket
 //!   enables low-latency sending and live message streaming.

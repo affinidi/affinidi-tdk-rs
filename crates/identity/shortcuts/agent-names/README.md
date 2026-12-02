@@ -132,8 +132,8 @@ down later should not disturb them.
 - `with_client_builder(builder)` takes a caller's `reqwest::ClientBuilder` and
   applies the settings above after the caller's own, with the default timeouts;
   `with_client_builder_and_timeouts(builder, timeout, connect_timeout)` takes
-  the timeouts as arguments. `with_client` is
-  deprecated: a built client cannot be given the DNS check.
+  the timeouts as arguments. There is no constructor for an already built
+  client: a built client cannot be given the DNS check.
 
 ## DID → name
 
