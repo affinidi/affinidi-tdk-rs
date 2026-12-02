@@ -55,7 +55,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4", "fast-rng"] }
 zeroize.workspace = true
-subtle = "2"
 rand_10 = { package = "rand", version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 
 # Optional — messaging-core trait integration (see the `messaging-core` feature).

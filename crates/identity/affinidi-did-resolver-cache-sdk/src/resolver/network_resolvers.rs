@@ -8,19 +8,13 @@ use std::future::Future;
 use std::pin::Pin;
 
 use affinidi_did_common::DID;
-#[cfg(any(
-    feature = "did-webvh",
-    feature = "did-cheqd",
-    feature = "did-scid",
-    feature = "did-ebsi"
-))]
+#[cfg(any(feature = "did-webvh", feature = "did-scid", feature = "did-ebsi"))]
 use affinidi_did_common::DIDMethod;
 #[cfg(feature = "did-webvh")]
 use affinidi_did_resolver_traits::NetworkFetchError;
 #[cfg(any(
     test,
     feature = "did-webvh",
-    feature = "did-cheqd",
     feature = "did-scid",
     feature = "did-ebsi"
 ))]
@@ -271,54 +265,6 @@ impl AsyncResolver for WebvhResolver {
                     Err(ResolverError::ResolutionFailed(e.to_string()))
                 }
             })
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// did:cheqd (feature-gated)
-// ---------------------------------------------------------------------------
-
-/// Resolver for `did:cheqd` — retired in 0.8.36, kept so the type still exists.
-///
-/// It now declines every DID with a `ResolutionFailed` explaining why, rather
-/// than resolving. The implementation came from `did-resolver-cheqd`, a crate
-/// with no published source repository and a single 2025 release, which pinned
-/// `ssi-dids-core 0.1` and pulled eight advisories — including a live h2 DoS —
-/// into the lockfile even though the feature is off by default and nothing in
-/// this workspace enabled it.
-///
-/// `did:cheqd` still *parses* (see `affinidi-did-common`). To resolve it, append
-/// your own [`AsyncResolver`] for the method; the chain is a public extension
-/// point precisely so a method can live outside this crate.
-#[cfg(feature = "did-cheqd")]
-pub struct CheqdResolver;
-
-#[cfg(feature = "did-cheqd")]
-impl AsyncResolver for CheqdResolver {
-    fn name(&self) -> &str {
-        "CheqdResolver"
-    }
-
-    fn resolve<'a>(
-        &'a self,
-        did: &'a DID,
-    ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
-        Box::pin(async move {
-            if !matches!(did.method(), DIDMethod::Cheqd { .. }) {
-                return None;
-            }
-
-            // Deliberately `Some(Err(..))`, not `None`: declining would fall
-            // through to "no resolver registered for DID method 'cheqd'", which
-            // reads like a configuration mistake. This says what actually
-            // happened and what to do about it.
-            error!("did:cheqd resolution is retired; refusing {did}");
-            Some(Err(ResolverError::ResolutionFailed(
-                "did:cheqd resolution was retired in affinidi-did-resolver-cache-sdk 0.8.36; \
-                 append your own AsyncResolver for the method if you need it"
-                    .to_string(),
-            )))
         })
     }
 }

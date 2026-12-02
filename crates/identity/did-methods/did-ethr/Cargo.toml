@@ -32,7 +32,6 @@ k256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 serde_json.workspace = true
 sha3 = "0.12"
 thiserror.workspace = true
-tracing.workspace = true
 
 [lints]
 workspace = true

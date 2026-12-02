@@ -32,7 +32,6 @@ tokio = { workspace = true, features = [
   "macros",
 ] }
 serde_json.workspace = true
-tracing.workspace = true
 thiserror.workspace = true
 
 # ── TI5: CredentialScenario (sd-jwt-vc issue/present/verify + status list) ─

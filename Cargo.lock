@@ -135,7 +135,6 @@ dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
  "affinidi-data-integrity",
- "affinidi-did-common",
  "affinidi-encoding",
  "affinidi-rdf-encoding",
  "affinidi-secrets-resolver",
@@ -208,7 +207,6 @@ dependencies = [
  "serde_json",
  "sha3 0.12.0",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -438,7 +436,6 @@ version = "0.6.3"
 dependencies = [
  "aes-gcm",
  "ciborium",
- "ciborium-io",
  "coset",
  "ed25519-dalek",
  "hex",
@@ -454,7 +451,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "tracing",
  "zeroize",
 ]
 
@@ -531,7 +527,6 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
- "url",
  "uuid",
  "zeroize",
 ]
@@ -579,7 +574,6 @@ dependencies = [
  "salsa20 0.11.0",
  "serde",
  "serde_json",
- "subtle",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -737,7 +731,6 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
- "url",
  "zeroize",
 ]
 
@@ -750,7 +743,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
 ]
 
@@ -765,7 +757,6 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
 ]
 
@@ -789,7 +780,6 @@ name = "affinidi-rdf-encoding"
 version = "0.1.11"
 dependencies = [
  "criterion",
- "serde",
  "serde_json",
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -803,13 +793,11 @@ dependencies = [
  "affinidi-sd-jwt",
  "base64 0.23.1",
  "rand 0.10.4",
- "serde",
  "serde_json",
  "sha2 0.11.1",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -844,10 +832,8 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "url",
 ]
 
@@ -863,7 +849,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -968,7 +953,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -984,7 +968,6 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "x509-parser",
 ]
 
@@ -1028,8 +1011,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -2583,11 +2564,9 @@ dependencies = [
  "bs58",
  "rand 0.10.4",
  "reqwest",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
 ]
 
 [[package]]

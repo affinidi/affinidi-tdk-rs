@@ -178,21 +178,4 @@ impl SharedState {
         .instrument(_span)
         .await
     }
-
-    /// creates a plaintext (unencrypted and unsigned) message
-    #[allow(dead_code)]
-    pub async fn pack_plaintext(&self, message: &Message) -> Result<String, ATMError> {
-        let _span = span!(Level::DEBUG, "pack_plaintext",);
-
-        async move {
-            pack::pack_plaintext(message).map_err(|e| {
-                ATMError::DidcommError(
-                    "SDK".to_string(),
-                    format!("pack_plaintext() failed. Reason: {e}"),
-                )
-            })
-        }
-        .instrument(_span)
-        .await
-    }
 }

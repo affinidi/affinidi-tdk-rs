@@ -28,7 +28,7 @@ name the crate is re-exported as (e.g. `affinidi_tdk::vc`).
 | Feature | Default | Enables | Re-export | Description |
 |---|---|---|---|---|
 | `messaging` | Yes | `affinidi-messaging-sdk` | `messaging` | Affinidi Messaging SDK |
-| `meeting-place` | Yes | `affinidi-meeting-place` | `meeting_place` | Affinidi Meeting Place SDK |
+| `meeting-place` | No | `affinidi-meeting-place` | `meeting_place` | Affinidi Meeting Place SDK |
 | `did-peer` | Yes | — (code-gate) | — | did:peer helpers in `dids` |
 | `data-integrity` | Yes | `affinidi-data-integrity` | `data_integrity` | W3C Data Integrity proofs |
 | **`credentials`** | No | group ↓ | — | All credential formats + status + proofs |

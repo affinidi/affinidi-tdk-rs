@@ -13,10 +13,12 @@ publish.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["messaging", "meeting-place", "did-peer", "data-integrity"]
+default = ["messaging", "did-peer", "data-integrity"]
 
 # ── Messaging / application clients ──────────────────────────────────────
 messaging = ["dep:affinidi-messaging-sdk"]
+# Off by default: no known consumer uses the Meeting Place client, and every
+# default build otherwise compiled it.
 meeting-place = ["dep:affinidi-meeting-place"]
 
 # did:peer helper API in `dids` — a pure code-gate backed by the always-present

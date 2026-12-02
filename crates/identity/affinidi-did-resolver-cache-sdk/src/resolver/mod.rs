@@ -1,10 +1,5 @@
 pub mod network_resolvers;
 use crate::{DIDCacheClient, MethodName, errors::DIDCacheError};
-#[cfg(any(
-    not(feature = "did-webvh"),
-    not(feature = "did-cheqd"),
-    not(feature = "did-scid")
-))]
 use affinidi_did_common::DIDMethod;
 use affinidi_did_common::{DID, Document};
 use affinidi_did_resolver_traits::ResolverError;
@@ -35,9 +30,12 @@ impl DIDCacheClient {
             DIDMethod::Webvh { .. } => Err(DIDCacheError::UnsupportedMethod(
                 "did:webvh is not enabled".to_string(),
             )),
-            #[cfg(not(feature = "did-cheqd"))]
+            // Retired in 0.8.36; a caller can still append its own resolver
+            // for the method, which the chain above would have tried first.
             DIDMethod::Cheqd { .. } => Err(DIDCacheError::UnsupportedMethod(
-                "did:cheqd is not enabled".to_string(),
+                "did:cheqd resolution was retired in affinidi-did-resolver-cache-sdk 0.8.36; \
+                 append your own AsyncResolver for the method if you need it"
+                    .to_string(),
             )),
             #[cfg(not(feature = "did-scid"))]
             DIDMethod::Scid { .. } => Err(DIDCacheError::UnsupportedMethod(
@@ -74,8 +72,6 @@ mod tests {
     const DID_PKH: &str = "did:pkh:solana:4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZ:CKg5d12Jhpej1JqtmxLJgaFqqeYjxgPqToJ4LBdvG9Ev";
     #[cfg(feature = "did-webvh")]
     const DID_WEBVH: &str = "did:webvh:Qmd1FCL9Vj2vJ433UDfC9MBstK6W6QWSQvYyeNn8va2fai:identity.foundation:didwebvh-implementations:implementations:affinidi-didwebvh-rs";
-    #[cfg(feature = "did-cheqd")]
-    const DID_CHEQD: &str = "did:cheqd:testnet:cad53e1d-71e0-48d2-9352-39cc3d0fac99";
     #[cfg(feature = "did-scid")]
     const DID_SCID: &str = "did:scid:vh:1:Qmd1FCL9Vj2vJ433UDfC9MBstK6W6QWSQvYyeNn8va2fai?src=identity.foundation/didwebvh-implementations/implementations/affinidi-didwebvh-rs";
 
@@ -237,23 +233,6 @@ mod tests {
         let did_document = client.local_resolve(&did).await.unwrap();
 
         assert_eq!(did_document.id.as_str(), DID_WEBVH);
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "did-cheqd")]
-    #[ignore = "requires external network (cheqd.net)"]
-    async fn local_resolve_cheqd() {
-        let config = config::DIDCacheConfigBuilder::default().build();
-        let client = DIDCacheClient::new(config).await.unwrap();
-
-        let did_document = client.resolve(DID_CHEQD).await.unwrap();
-
-        assert_eq!(did_document.did.as_str(), DID_CHEQD);
-
-        assert_eq!(did_document.doc.authentication.len(), 1);
-        assert_eq!(did_document.doc.assertion_method.len(), 0);
-
-        assert_eq!(did_document.doc.verification_method.len(), 1);
     }
 
     #[tokio::test]
