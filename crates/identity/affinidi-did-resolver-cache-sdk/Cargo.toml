@@ -37,12 +37,6 @@ did-jwk = ["dep:affinidi-did-jwk", "affinidi-did-jwk/resolver-traits"]
 # resolution retired in 0.8.36, nothing in this crate reaches the ssi-* stack.
 did-ethr = ["dep:affinidi-did-ethr", "affinidi-did-ethr/resolver-traits"]
 did-pkh = ["dep:affinidi-did-pkh", "affinidi-did-pkh/resolver-traits"]
-# Retired in 0.8.36 and now inert: `did:cheqd` resolution was removed (see the
-# CHANGELOG). The feature is kept, and empty, so that a consumer enabling it
-# still builds — `cargo` errors on an unknown feature name, so deleting it would
-# be a hard break for a purely additive-to-nothing capability. It will be removed
-# at the next major.
-did-cheqd = []
 did-webvh = ["dep:didwebvh-rs"]
 # Agent names: human-memorable "/@" shortcuts resolvable via `resolve_any()`.
 agent-names = ["dep:agent-names"]
@@ -52,6 +46,10 @@ did-scid = ["dep:did-scid", "dep:didwebvh-rs"]
 did-ebsi = ["dep:did-ebsi", "did-ebsi/resolver-traits"]
 # did:webs — did:web discovery with a KERI-verified key event log.
 did-webs = ["dep:affinidi-did-webs", "affinidi-did-webs/resolver-traits"]
+
+[package.metadata.cargo-machete]
+# Referenced only from `#[wasm_bindgen]` macro expansion (async export).
+ignored = ["wasm-bindgen-futures"]
 
 [dependencies]
 # Affinidi Crates
@@ -102,6 +100,8 @@ tokio-rustls = { version = "0.26", optional = true }
 tracing.workspace = true
 url = { workspace = true, optional = true }
 wasm-bindgen = "0.2"
+# Used by the code `#[wasm_bindgen]` generates for the async `wasm_resolve`,
+# so it never appears in source.
 wasm-bindgen-futures = "0.4"
 web-socket = { version = "0.7", optional = true }
 
