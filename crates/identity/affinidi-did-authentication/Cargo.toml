@@ -13,12 +13,12 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-affinidi-crypto = { version = "0.5.0", features = ["jose"] }
+affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto", features = ["jose"] }
 affinidi-messaging-didcomm = { path = "../../messaging/affinidi-messaging-didcomm", version = "0.17.0" }
 affinidi-did-resolver-cache-sdk = { version = "0.10.0", path = "../affinidi-did-resolver-cache-sdk" }
 affinidi-did-common = { version = "0.6.0", path = "../affinidi-did-common", features = ["key-agreement"] }
 affinidi-secrets-resolver = { version = "0.7.0", path = "../../core/affinidi-secrets-resolver" }
-affinidi-encoding = "0.2.0"
+affinidi-encoding = { version = "0.2.0", path = "../../core/affinidi-encoding" }
 ## `HttpStatusError`, shared with the messaging SDK (which depends on this
 ## crate, so the type cannot live there) and `MessagingError`.
 affinidi-messaging-core = { path = "../../messaging/affinidi-messaging-core", version = "0.1.13" }

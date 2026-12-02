@@ -14,7 +14,7 @@ rust-version.workspace = true
 
 [dependencies]
 # 0.4.8: `NetworkError`, which `NetworkFetchError` converts from.
-affinidi-did-common = "0.6.0"
+affinidi-did-common = { version = "0.6.0", path = "../affinidi-did-common" }
 thiserror.workspace = true
 
 [dev-dependencies]

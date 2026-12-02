@@ -16,7 +16,7 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-affinidi-did-common = "0.6.0"
+affinidi-did-common = { version = "0.6.0", path = "../../affinidi-did-common" }
 ahash.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

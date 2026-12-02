@@ -16,8 +16,8 @@ rust-version.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-affinidi-did-common = "0.6.0"
-affinidi-net-guard = "0.1.1"
+affinidi-did-common = { version = "0.6.0", path = "../../affinidi-did-common" }
+affinidi-net-guard = { version = "0.1.1", path = "../../../core/affinidi-net-guard" }
 reqwest = { workspace = true, features = ["rustls", "charset", "http2", "json"] }
 serde_json.workspace = true
 thiserror.workspace = true

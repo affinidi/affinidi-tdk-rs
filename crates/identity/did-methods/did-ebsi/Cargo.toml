@@ -25,7 +25,7 @@ resolver-traits = ["dep:affinidi-did-resolver-traits"]
 # 0.1.6: `NetworkFetchError` converts from `NetworkError`.
 affinidi-did-resolver-traits = { version = "0.3.0", path = "../../affinidi-did-resolver-traits", optional = true }
 # 0.4.8: `NetworkError` and `Document::from_json_slice`.
-affinidi-did-common = "0.6.0"
+affinidi-did-common = { version = "0.6.0", path = "../../affinidi-did-common" }
 bs58 = "0.5"
 rand.workspace = true
 reqwest = { workspace = true, features = ["default", "rustls", "json"] }

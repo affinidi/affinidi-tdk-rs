@@ -17,7 +17,7 @@ repository.workspace = true
 affinidi-tdk = { path = "../../tdk/affinidi-tdk", version = "0.53.0" }
 affinidi-messaging-sdk = { path = "../affinidi-messaging-sdk", version = "0.54.0" }
 affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.0" }
-affinidi-did-resolver-cache-sdk = "0.10.0"
+affinidi-did-resolver-cache-sdk = { version = "0.10.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 
 # External Crates
 ahash = { workspace = true, features = ["serde"] }

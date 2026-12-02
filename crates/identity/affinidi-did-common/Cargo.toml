@@ -24,8 +24,8 @@ k256 = ["affinidi-crypto/k256"]
 key-agreement = ["affinidi-crypto/jose"]
 
 [dependencies]
-affinidi-crypto = "0.5.0"
-affinidi-encoding = "0.2.0"
+affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto" }
+affinidi-encoding = { version = "0.2.0", path = "../../core/affinidi-encoding" }
 
 # External Crates
 base64.workspace = true

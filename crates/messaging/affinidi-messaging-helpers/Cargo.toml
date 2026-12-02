@@ -28,7 +28,7 @@ trust-tasks-rs = { version = "0.44.3", default-features = false }
 ## TDK for DID resolution and crypto utilities
 affinidi-tdk = { path = "../../tdk/affinidi-tdk", version = "0.53.0" }
 ## DIDComm message types — used by example binaries
-affinidi-crypto = { version = "0.5.0", features = ["jose"] }
+affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto", features = ["jose"] }
 affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.0", features = ["messaging-core"] }
 ## Protocol-agnostic messaging-core traits — used by `unified_messaging` example
 affinidi-messaging-core = { path = "../affinidi-messaging-core" }

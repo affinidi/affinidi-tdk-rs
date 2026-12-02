@@ -26,7 +26,7 @@ messaging-core = ["dep:affinidi-messaging-core", "dep:async-trait"]
 # pack/unpack goes through these helpers. Only the `ed25519` feature is needed:
 # v1 has no curve agility (see `crypto` module docs), so the NIST/K-256 curve
 # support the v2 crate pulls in has no v1 counterpart.
-affinidi-crypto = { version = "0.5.0", default-features = false, features = ["ed25519"] }
+affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto", default-features = false, features = ["ed25519"] }
 
 # X25519 key agreement for crypto_box. Pinned to the 3.x line so this crate
 # shares the workspace's single curve25519-dalek 5 generation — the RustCrypto

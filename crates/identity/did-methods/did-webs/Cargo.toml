@@ -26,7 +26,7 @@ create = ["dep:affinidi-keri", "dep:serde", "dep:getrandom", "chrono/clock"]
 resolver-traits = ["dep:affinidi-did-resolver-traits"]
 
 [dependencies]
-affinidi-cesr = "0.1.4"
+affinidi-cesr = { version = "0.1.4", path = "../../../core/affinidi-cesr" }
 base64.workspace = true
 affinidi-keri = { version = "0.8.1", optional = true, default-features = false }
 # Resolution parses the `dt` of KERI replies, which BADA orders by; creation
@@ -45,7 +45,7 @@ ed25519-dalek.workspace = true
 # A KERI 2.x registry's nonce and each update's blinding UUID (`create`).
 getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 # The SSRF guard: a did:webs DID names the host its artifacts are fetched from.
-affinidi-net-guard = "0.1.1"
+affinidi-net-guard = { version = "0.1.1", path = "../../../core/affinidi-net-guard" }
 reqwest = { workspace = true, features = ["rustls", "charset", "http2"] }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json.workspace = true

@@ -31,7 +31,7 @@ trust-tasks-build = "0.3.1"
 [dependencies]
 # Affinidi Crates
 affinidi-tdk-common = { version = "0.9.0", path = "../../tdk/affinidi-tdk-common" }
-affinidi-crypto = { version = "0.5.0", features = ["jose"] }
+affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto", features = ["jose"] }
 affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.0" }
 # Protocol-agnostic messaging vocabulary (ConnState, the future MessageTransport
 # trait). The websocket transport publishes ConnState over a watch channel.
@@ -68,10 +68,10 @@ reqwest = { workspace = true, features = ["default", "rustls", "json"] }
 affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-types", version = "0.2" }
 affinidi-did-authentication = { version = "0.5.0", path = "../../identity/affinidi-did-authentication" }
 affinidi-did-common = { version = "0.6.0", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
-affinidi-encoding = "0.2.0"
+affinidi-encoding = { version = "0.2.0", path = "../../core/affinidi-encoding" }
 affinidi-secrets-resolver = { version = "0.7.0", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
-affinidi-task-utils = "0.1"
+affinidi-task-utils = { version = "0.1", path = "../../core/affinidi-task-utils" }
 
 # External Crates
 ahash = { workspace = true, features = ["serde"] }

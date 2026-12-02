@@ -27,7 +27,7 @@ sd-jwt = ["dep:affinidi-sd-jwt"]
 
 [dependencies]
 # >= 0.2.11 for `jose::gcm` (A128GCM / A256GCM).
-affinidi-crypto = { version = "0.5.0", features = ["jose"], optional = true }
+affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto", features = ["jose"], optional = true }
 affinidi-sd-jwt = { version = "0.2", path = "../../credentials/affinidi-sd-jwt", optional = true }
 base64.workspace = true
 ed25519-dalek = { workspace = true, features = ["rand_core"], optional = true }

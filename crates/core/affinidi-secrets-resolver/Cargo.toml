@@ -25,8 +25,8 @@ ml-dsa = ["affinidi-crypto/ml-dsa"]
 slh-dsa = ["affinidi-crypto/slh-dsa"]
 
 [dependencies]
-affinidi-crypto = "0.5.0"
-affinidi-encoding = "0.2.0"
+affinidi-crypto = { version = "0.5.0", path = "../affinidi-crypto" }
+affinidi-encoding = { version = "0.2.0", path = "../affinidi-encoding" }
 ahash.workspace = true
 base64.workspace = true
 rand.workspace = true
