@@ -17,6 +17,9 @@ the deprecated `Protocols` facade and unused leftovers are gone (#1202, #1203)
 
 - Moves to the new generation of its affinidi dependencies (affinidi-messaging-didcomm's, affinidi-did-common's, affinidi-secrets-resolver's, affinidi-did-resolver-cache-sdk's and affinidi-messaging-mediator-types' types are in this crate's public API).
 
+- Requires `didwebvh-rs` 0.8.5, the release that accepts affinidi-did-common
+  0.6, affinidi-data-integrity 0.10 and affinidi-secrets-resolver 0.7.
+
 ## [0.53.0] - 2026-12-01
 
 trust-tasks-rs and trust-tasks-proof 0.44, trust-tasks-build 0.3.1

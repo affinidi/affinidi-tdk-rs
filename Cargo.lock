@@ -2749,13 +2749,13 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.8.3"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54a7236de7726e2fdab65b06bfa3e4406f668ffe376b91498066197da9faf1f7"
+checksum = "ddb00f6e7d7d9c205c996cfcb55dec835337053cb2dfdc37fe7daaaa128da1af"
 dependencies = [
- "affinidi-data-integrity 0.9.2",
- "affinidi-did-common 0.5.0",
- "affinidi-secrets-resolver 0.6.0",
+ "affinidi-data-integrity 0.10.0",
+ "affinidi-did-common 0.6.0",
+ "affinidi-secrets-resolver 0.7.0",
  "ahash",
  "async-trait",
  "base58",

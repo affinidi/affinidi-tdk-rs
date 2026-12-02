@@ -14,6 +14,9 @@ the inert `did-cheqd` feature is gone (#1203)
 
 - Moves to the new generation of its affinidi dependencies (affinidi-did-common's `Document`, affinidi-did-resolver-traits' types, affinidi-did-web, affinidi-did-webs and agent-names are in this crate's public API).
 
+- Requires `didwebvh-rs` 0.8.5, the release that accepts affinidi-did-common
+  0.6, affinidi-data-integrity 0.10 and affinidi-secrets-resolver 0.7.
+
 ## [0.9.0] - 2026-11-17
 
 did:webs registers under `MethodName::Webs` (#1166); new generation of DID crates
