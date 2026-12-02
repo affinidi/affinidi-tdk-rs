@@ -315,37 +315,6 @@ impl DIDWeb {
         Ok(Self { client, guard })
     }
 
-    /// Build a resolver from a caller-built client, under
-    /// [`HostPolicy::PublicOnly`].
-    ///
-    /// Only the host the DID names is checked. A built client cannot be
-    /// inspected or changed, so a hostname that resolves to a private
-    /// address, a redirect, or a proxy is stopped only if the caller built the
-    /// client to stop it.
-    #[deprecated(
-        since = "0.1.7",
-        note = "a built client may not carry the connect-time guard; use `with_client_builder`, which applies it"
-    )]
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self {
-            client,
-            guard: Guard::PublicOnly,
-        }
-    }
-
-    /// Build a resolver from a caller-built client under an explicit
-    /// [`HostPolicy`]. Same caveat as [`DIDWeb::with_client`].
-    #[deprecated(
-        since = "0.1.7",
-        note = "a built client may not carry the connect-time guard; use `with_client_builder`, which applies it"
-    )]
-    pub fn with_client_and_policy(client: reqwest::Client, policy: HostPolicy) -> Self {
-        Self {
-            client,
-            guard: policy.into(),
-        }
-    }
-
     /// Resolve a `did:web` DID into its DID Document.
     ///
     /// Returns [`DidWebError::InvalidDid`] when `did` is not a syntactically
@@ -1206,14 +1175,6 @@ mod tests {
             affinidi_net_guard::blocked_in_chain(&err).is_some(),
             "BlockedAddress should be recoverable from the reqwest error chain, got {err:?}"
         );
-    }
-
-    /// A client built without the guarded resolver keeps the literal check.
-    #[test]
-    #[allow(deprecated)]
-    fn with_client_defaults_to_public_only() {
-        let resolver = DIDWeb::with_client(reqwest::Client::new());
-        assert!(matches!(resolver.guard, Guard::PublicOnly));
     }
 
     /// A resolver under an allow-list refuses a public host outside it,

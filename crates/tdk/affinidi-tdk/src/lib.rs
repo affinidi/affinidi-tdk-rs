@@ -27,7 +27,6 @@ use serde::Serialize;
 use std::sync::Arc;
 
 pub mod dids;
-pub mod secrets;
 
 // Re-exports for application convenience.
 #[cfg(feature = "meeting-place")]

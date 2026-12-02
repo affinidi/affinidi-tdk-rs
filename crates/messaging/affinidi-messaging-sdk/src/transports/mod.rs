@@ -1,7 +1,7 @@
 use crate::{
     ATM,
     errors::{ATMError, check_response},
-    messages::{GenericDataStruct, GetMessagesRequest, known::MessageType},
+    messages::{GetMessagesRequest, known::MessageType},
     profiles::ATMProfile,
 };
 use affinidi_messaging_didcomm::message::Message;
@@ -35,19 +35,6 @@ pub enum SendMessageResponse {
     RestAPI(Value),
     Message(Box<Message>),
     EmptyResponse,
-}
-
-impl SendMessageResponse {
-    pub fn get_http_response<T>(&self) -> Option<T>
-    where
-        T: GenericDataStruct,
-    {
-        match self {
-            SendMessageResponse::RestAPI(value) => serde_json::from_value(value.to_owned()).ok(),
-            SendMessageResponse::Message(_) => None,
-            SendMessageResponse::EmptyResponse => None,
-        }
-    }
 }
 
 /// The ids of the messages the mediator stored for `recipient` while

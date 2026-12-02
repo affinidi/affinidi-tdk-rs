@@ -96,7 +96,6 @@ pub struct HttpRedirectResolver {
 enum ClientOrigin {
     Default,
     CallerBuilder,
-    CallerClient,
 }
 
 impl HttpRedirectResolver {
@@ -159,22 +158,6 @@ impl HttpRedirectResolver {
         let builder = builder.timeout(timeout).connect_timeout(connect_timeout);
         let client = guard(builder, true, inner).build()?;
         Ok(Self::from_client(client, ClientOrigin::CallerBuilder))
-    }
-
-    /// Use a caller-supplied client.
-    ///
-    /// The client **must** have redirects disabled
-    /// (`reqwest::redirect::Policy::none()`); otherwise the hop cap and the
-    /// per-hop HTTPS check do not hold. A built client cannot be inspected or
-    /// changed, so only the URL of each hop is vetted: a name that resolves to
-    /// a private address, or a proxy, is stopped only if the caller built the
-    /// client to stop it.
-    #[deprecated(
-        since = "0.1.4",
-        note = "a built client may not carry the connect-time address check; use `with_client_builder`, which applies it"
-    )]
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self::from_client(client, ClientOrigin::CallerClient)
     }
 
     fn from_client(client: reqwest::Client, client_origin: ClientOrigin) -> Self {

@@ -191,25 +191,6 @@ impl WebsResolver {
         })
     }
 
-    /// A resolver over a caller-built client, under
-    /// [`HostPolicy::PublicOnly`].
-    ///
-    /// Only the host the DID names is checked. A built client cannot be
-    /// inspected or changed, so a hostname that resolves to a private
-    /// address, a redirect, or a proxy is stopped only if the caller built the
-    /// client to stop it.
-    #[deprecated(
-        since = "0.8.2",
-        note = "a built client may not carry the DNS guard; use `with_client_builder`, which applies it"
-    )]
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self {
-            client,
-            allow_http: false,
-            egress: HostPolicy::PublicOnly.egress_policy(),
-        }
-    }
-
     /// Permit plain HTTP for **any** host, not just loopback.
     ///
     /// Off by default, and it should stay off in production. A `did:webs`
