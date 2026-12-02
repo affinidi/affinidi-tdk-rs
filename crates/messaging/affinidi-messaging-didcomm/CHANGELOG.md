@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.17.0] - 2026-12-02
+
+the deprecated unbound unpack / decrypt / verify entry points are gone (#1200)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: `message::unpack::unpack`, `jwe::decrypt::decrypt` (and its alias `message::pack::unpack_encrypted`)
+  and `jws::verify::{verify_ed25519, verify_p256, verify_secp256k1}`**, deprecated since 0.15.9. Use
+  `unpack_bound`, `decrypt_bound` (`pack::unpack_encrypted_bound`) and `verify_bound`; nothing tied the key the
+  unbound functions took to the JWE `skid` / JWS `kid`.
+- **Removed: the always-`false` `legacy_kek_used` field** of `UnpackResult::Encrypted` and `DecryptedJwe`.
+  Code that matches with `..` is unaffected.
+- The #322 regression tests are kept: a `#[cfg(test)]` helper now derives the legacy KEK, pinned to the
+  conformant derivation by `kek_helper_matches_conformant_derivation`.
+- Removed the unused `url` dependency (`cargo machete`; nothing referenced it) (#1203).
+
+- Moves to the new generation of its affinidi dependencies (affinidi-crypto's `CryptoError`, `Curve` and `PublicKeyAgreement` are in this crate's public API).
+
 ## [0.16.0] - 2026-11-17
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-crypto's `CryptoError`, `Curve` and `PublicKeyAgreement` appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release of #1143 and #1166: affinidi-crypto 0.4, affinidi-encoding 0.2, affinidi-secrets-resolver 0.6, affinidi-did-common 0.5, affinidi-did-resolver-traits 0.2, affinidi-did-web 0.2, affinidi-did-resolver-cache-sdk 0.9 and affinidi-data-integrity 0.9 move together; a crate that mixes two generations does not compile.

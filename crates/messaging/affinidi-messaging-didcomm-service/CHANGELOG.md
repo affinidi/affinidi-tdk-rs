@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.42.0] - 2026-12-02
+
+`DIDCommResponse` loses its ignored addressing setters (#1202)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: `DIDCommResponse::{to, to_many, from}`** and their fields, deprecated since 0.35.0; their values were
+  already ignored. Replies are addressed by `AffinidiMessageService::send_message`.
+- `OfflineSync.{tsp_handler, protocols}` are now `#[cfg(feature = "tsp")]`, as only the TSP drain reads them;
+  no behaviour change (#1203).
+
+- Moves to the new generation of its affinidi dependencies (affinidi-messaging-sdk's and affinidi-tdk-common's types are in this crate's public API).
+
 ## [0.41.0] - 2026-12-01
 
 affinidi-messaging-sdk 0.53 (trust-tasks-rs 0.44)

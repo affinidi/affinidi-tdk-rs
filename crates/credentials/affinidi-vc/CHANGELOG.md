@@ -1,5 +1,11 @@
 # Affinidi VC Changelog
 
+## [0.3.4] - 2026-12-02
+
+unused dependencies removed
+
+- Removed the unused `tracing` and `url` dependencies (`cargo machete`; nothing referenced them) (#1203).
+
 ## [0.3.3] - 2026-11-15
 
 Workspace lint and dependency housekeeping. No API or behaviour change.

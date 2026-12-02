@@ -1,5 +1,16 @@
 # Affinidi OID4VC Core Changelog
 
+## [0.2.0] - 2026-12-02
+
+the deprecated any-alg JWS decoder is gone (#1201)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: `jwt::decode_compact_jws_verified`**, deprecated since 0.1.4. It accepted any alg except `none`
+  (algorithm substitution). Use `decode_compact_jws_verified_with_algs`.
+- Removed the unused `url` dependency (`cargo machete`; nothing referenced it) (#1203).
+- Moves to affinidi-crypto 0.5 (used privately).
+
 ## [0.1.14] - 2026-11-17
 
 moves to affinidi-crypto 0.4

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.0] - 2026-12-02
+
+**Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-crypto's `KeyType` (`PeerKeyType::to_crypto_key_type`) and `KeyMaterial` types appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- A `#[test]` fn loses a stray `pub` (#1202).
+
 ## [0.5.0] - 2026-11-17
 
 did:webs parses into `DIDMethod::Webs` (#1166); moves to affinidi-crypto 0.4

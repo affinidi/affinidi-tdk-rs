@@ -13,7 +13,7 @@ resolver.
 
 ```toml
 [dependencies]
-did-example = "0.5"
+did-example = "0.7"
 ```
 
 ## Usage
@@ -30,7 +30,7 @@ Enable in the resolver SDK with the `did_example` feature flag:
 
 ```toml
 [dependencies]
-affinidi-did-resolver-cache-sdk = { version = "0.9", features = ["did_example"] }
+affinidi-did-resolver-cache-sdk = { version = "0.10", features = ["did_example"] }
 ```
 
 ## Related Crates

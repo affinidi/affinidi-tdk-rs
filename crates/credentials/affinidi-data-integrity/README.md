@@ -48,7 +48,7 @@ post-quantum (ML-DSA, SLH-DSA) algorithms.
 
 ```toml
 [dependencies]
-affinidi-data-integrity = "0.9"
+affinidi-data-integrity = "0.10"
 
 # With post-quantum cryptosuites:
 # affinidi-data-integrity = { version = "0.9", features = ["post-quantum"] }

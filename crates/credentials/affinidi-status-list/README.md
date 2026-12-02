@@ -16,7 +16,7 @@ Credential status and revocation management implementing:
 
 ```toml
 [dependencies]
-affinidi-status-list = "0.2"
+affinidi-status-list = "0.3"
 ```
 
 ## Features

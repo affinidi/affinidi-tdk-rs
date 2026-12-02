@@ -1,5 +1,16 @@
 # Affinidi Crypto Changelog
 
+## [0.5.0] - 2026-12-02
+
+the pre-#322 ECDH-1PU KEK functions are gone (#1200)
+
+**Breaking (R3.6).** Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
+
+- **Removed: `jose::ecdh::derive_key_1pu_recipient_legacy`** (no callers; it served the decrypt fallback
+  removed in affinidi-messaging-didcomm 0.15.9) and **`jose::ecdh::derive_sender_key_1pu_legacy`**.
+- **Removed from the public API: `jose::concat_kdf::concat_kdf_1pu_legacy`** (pre-#322, non-conformant). It is
+  now `#[cfg(test)] pub(crate)`, so the known-answer tests that pin the length-prefix difference keep running.
+
 ## [0.4.0] - 2026-11-17
 
 verify functions share one result shape; the deprecated `p256::verify` is gone (#1143)

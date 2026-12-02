@@ -1,5 +1,11 @@
 # Affinidi RDF Encoding Changelog
 
+## [0.1.12] - 2026-12-02
+
+unused dependency removed
+
+- Removed the unused `serde` dependency (`cargo machete`; nothing referenced it) (#1203).
+
 ## [0.1.11] - 2026-11-15
 
 Workspace lint and dependency housekeeping. No API or behaviour change.

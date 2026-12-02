@@ -5,7 +5,7 @@ KERI-verified key state.
 
 ```toml
 [dependencies]
-affinidi-did-webs = "0.13"
+affinidi-did-webs = "0.15"
 ```
 
 ## What it does

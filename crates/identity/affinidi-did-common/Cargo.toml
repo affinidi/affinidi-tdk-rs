@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-common"
-version = "0.5.0"
+version = "0.6.0"
 description = "Affinidi DID Library"
 edition.workspace = true
 authors.workspace = true
@@ -24,7 +24,7 @@ k256 = ["affinidi-crypto/k256"]
 key-agreement = ["affinidi-crypto/jose"]
 
 [dependencies]
-affinidi-crypto = "0.4.0"
+affinidi-crypto = "0.5.0"
 affinidi-encoding = "0.2.0"
 
 # External Crates
