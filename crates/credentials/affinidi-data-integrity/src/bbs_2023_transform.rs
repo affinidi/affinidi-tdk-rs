@@ -1,8 +1,7 @@
 /*!
  * W3C `bbs-2023` transformation primitives (RDF-canonical, interoperable).
  *
- * This is the standards-track replacement for the affinidi-internal statement
- * encoding in [`crate::bbs_2023`]. It implements the
+ * It implements the
  * [W3C vc-di-bbs](https://www.w3.org/TR/vc-di-bbs/) `bbs-2023` cryptosuite over
  * the conformant RDFC-1.0 canonicalizer in `affinidi-rdf-encoding`.
  *
@@ -377,23 +376,6 @@ impl DerivedProofVerifyOptions {
         self.expected_presentation_header = Some(header.into());
         self
     }
-}
-
-/// Verify a `bbs-2023` **derived proof** (verifier side), per W3C vc-di-bbs,
-/// with default [`DerivedProofVerifyOptions`].
-///
-/// Accepts whatever presentation header the holder used. A verifier that
-/// gave the holder a nonce should call [`verify_derived_proof_with`] and set
-/// [`DerivedProofVerifyOptions::with_expected_presentation_header`].
-#[deprecated(
-    since = "0.8.5",
-    note = "cannot check the presentation header; use verify_derived_proof_with"
-)]
-pub fn verify_derived_proof(
-    reveal_document: &Value,
-    pk: &bbs::PublicKey,
-) -> Result<bool, DataIntegrityError> {
-    verify_derived_proof_with(reveal_document, pk, &DerivedProofVerifyOptions::default())
 }
 
 /// Verify a `bbs-2023` **derived proof** (verifier side), per W3C vc-di-bbs.
@@ -1161,29 +1143,6 @@ fn parse_pseudonym_derived_proof_value(
     })
 }
 
-/// Verify a `bbs-2023` **pseudonym derived proof** with default
-/// [`DerivedProofVerifyOptions`]. `verifier_id` must match the one used at
-/// derivation (the pseudonym context).
-///
-/// Accepts whatever presentation header the holder used; see
-/// [`verify_pseudonym_derived_proof_with`].
-#[deprecated(
-    since = "0.8.5",
-    note = "cannot check the presentation header; use verify_pseudonym_derived_proof_with"
-)]
-pub fn verify_pseudonym_derived_proof(
-    reveal_document: &Value,
-    pk: &bbs::PublicKey,
-    verifier_id: &str,
-) -> Result<bool, DataIntegrityError> {
-    verify_pseudonym_derived_proof_with(
-        reveal_document,
-        pk,
-        verifier_id,
-        &DerivedProofVerifyOptions::default(),
-    )
-}
-
 /// Verify a `bbs-2023` **pseudonym derived proof**: checks the selective
 /// disclosure and the per-verifier pseudonym binding. `verifier_id` must match
 /// the one used at derivation (the pseudonym context).
@@ -1836,9 +1795,21 @@ fn ensure_intermediate(selected: &mut Value, path: &str, source: &Value) {
 
 #[cfg(test)]
 // The two-argument verifiers stay covered until they are removed.
-#[allow(deprecated)]
 mod tests {
     use super::*;
+
+    fn verify_pseudonym_derived_proof_default(
+        reveal_document: &Value,
+        pk: &bbs::PublicKey,
+        verifier_id: &str,
+    ) -> Result<bool, DataIntegrityError> {
+        verify_pseudonym_derived_proof_with(
+            reveal_document,
+            pk,
+            verifier_id,
+            &DerivedProofVerifyOptions::default(),
+        )
+    }
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!(
@@ -2073,7 +2044,7 @@ mod tests {
         // pseudonym derived proof (0xd95d09) byte-for-byte.
         let reveal = json("pseudonym/derivedRevealDocument.json");
         assert!(
-            verify_pseudonym_derived_proof(&reveal, &pseudonym_pk(), VERIFIER_ID).unwrap(),
+            verify_pseudonym_derived_proof_default(&reveal, &pseudonym_pk(), VERIFIER_ID).unwrap(),
             "failed to verify the W3C reference pseudonym derived proof"
         );
     }
@@ -2084,8 +2055,12 @@ mod tests {
         // A different verifier id ⇒ different OP ⇒ pseudonym binding fails to
         // verify (returns false, or errors).
         assert!(
-            !verify_pseudonym_derived_proof(&reveal, &pseudonym_pk(), "https://other.example/")
-                .unwrap_or(false)
+            !verify_pseudonym_derived_proof_default(
+                &reveal,
+                &pseudonym_pk(),
+                "https://other.example/"
+            )
+            .unwrap_or(false)
         );
     }
 
@@ -2118,7 +2093,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            verify_pseudonym_derived_proof(&reveal, &pk, VERIFIER_ID).unwrap(),
+            verify_pseudonym_derived_proof_default(&reveal, &pk, VERIFIER_ID).unwrap(),
             "round-trip pseudonym derived proof failed to verify"
         );
 
@@ -2167,7 +2142,8 @@ mod tests {
         let pk = bbs::PublicKey::from_bytes(&pk_bytes).unwrap();
 
         let reveal = json("derivedRevealDocument.json");
-        let ok = verify_derived_proof(&reveal, &pk).unwrap();
+        let ok =
+            verify_derived_proof_with(&reveal, &pk, &DerivedProofVerifyOptions::default()).unwrap();
         assert!(ok, "must verify the reference-generated derived proof");
     }
 
@@ -2184,7 +2160,7 @@ mod tests {
 
         let mut reveal = json("derivedRevealDocument.json");
         reveal["credentialSubject"]["sailNumber"] = Value::String("Tampered".into());
-        let r = verify_derived_proof(&reveal, &pk);
+        let r = verify_derived_proof_with(&reveal, &pk, &DerivedProofVerifyOptions::default());
         assert!(
             !matches!(r, Ok(true)),
             "tampered claim must not verify: {r:?}"
@@ -2214,7 +2190,7 @@ mod tests {
 
         // Round-trip: our own verifier accepts our derived proof.
         assert!(
-            verify_derived_proof(&reveal, &pk).unwrap(),
+            verify_derived_proof_with(&reveal, &pk, &DerivedProofVerifyOptions::default()).unwrap(),
             "round-trip derive→verify must hold"
         );
 
@@ -2297,7 +2273,9 @@ mod tests {
                 .unwrap();
 
         // Verifier accepts; mandatory + disclosed present, others hidden.
-        assert!(verify_derived_proof(&reveal, &pk).unwrap());
+        assert!(
+            verify_derived_proof_with(&reveal, &pk, &DerivedProofVerifyOptions::default()).unwrap()
+        );
         let cs = &reveal["credentialSubject"];
         assert_eq!(cs["sailNumber"], "Earth101"); // mandatory
         assert!(
@@ -2313,7 +2291,10 @@ mod tests {
         // Tampering with a disclosed claim fails.
         let mut bad = reveal.clone();
         bad["credentialSubject"]["sailNumber"] = Value::String("Mallory".into());
-        assert!(!matches!(verify_derived_proof(&bad, &pk), Ok(true)));
+        assert!(!matches!(
+            verify_derived_proof_with(&bad, &pk, &DerivedProofVerifyOptions::default()),
+            Ok(true)
+        ));
     }
 
     /// Base document whose proof configuration carries `expires`, signed the
@@ -2350,31 +2331,36 @@ mod tests {
         let reveal =
             create_derived_proof(&base, &["/credentialSubject/sailNumber"], b"ph", &pk).unwrap();
         assert_eq!(reveal["proof"]["expires"], "2999-01-01T00:00:00Z");
-        assert!(verify_derived_proof(&reveal, &pk).unwrap());
+        assert!(
+            verify_derived_proof_with(&reveal, &pk, &DerivedProofVerifyOptions::default()).unwrap()
+        );
 
         // `expires` is in the hashed proof configuration.
         let mut later = reveal.clone();
         later["proof"]["expires"] = Value::String("2999-06-01T00:00:00Z".into());
-        assert!(!matches!(verify_derived_proof(&later, &pk), Ok(true)));
+        assert!(!matches!(
+            verify_derived_proof_with(&later, &pk, &DerivedProofVerifyOptions::default()),
+            Ok(true)
+        ));
 
         let (base, pk) =
             sign_base_document_expiring("2000-01-01T00:00:00Z", "2001-01-01T00:00:00+02:00");
         let reveal =
             create_derived_proof(&base, &["/credentialSubject/sailNumber"], b"ph", &pk).unwrap();
         assert!(matches!(
-            verify_derived_proof(&reveal, &pk),
+            verify_derived_proof_with(&reveal, &pk, &DerivedProofVerifyOptions::default()),
             Err(DataIntegrityError::ProofExpired { .. })
         ));
 
         let mut malformed = reveal.clone();
         malformed["proof"]["expires"] = Value::String("2999-02-30T00:00:00Z".into());
         assert!(matches!(
-            verify_derived_proof(&malformed, &pk),
+            verify_derived_proof_with(&malformed, &pk, &DerivedProofVerifyOptions::default()),
             Err(DataIntegrityError::MalformedProof(_))
         ));
         malformed["proof"]["expires"] = serde_json::json!(4102444800u64);
         assert!(matches!(
-            verify_derived_proof(&malformed, &pk),
+            verify_derived_proof_with(&malformed, &pk, &DerivedProofVerifyOptions::default()),
             Err(DataIntegrityError::MalformedProof(_))
         ));
     }
@@ -2408,7 +2394,7 @@ mod tests {
         // The fixture's `created` is 2023-08-15T23:36:38Z.
         reveal["proof"]["expires"] = Value::String("2024-01-01T00:00:00Z".into());
         assert!(matches!(
-            verify_pseudonym_derived_proof(&reveal, &pk, VERIFIER_ID),
+            verify_pseudonym_derived_proof_default(&reveal, &pk, VERIFIER_ID),
             Err(DataIntegrityError::ProofExpired { .. })
         ));
     }
@@ -2481,7 +2467,7 @@ mod tests {
         // A context with no catch-all @vocab — so the injected term is undefined.
         reveal["@context"] = serde_json::json!(["https://www.w3.org/ns/credentials/v2"]);
         reveal["credentialSubject"]["forgedAttribute"] = Value::String("anything".into());
-        let r = verify_derived_proof(&reveal, &pk);
+        let r = verify_derived_proof_with(&reveal, &pk, &DerivedProofVerifyOptions::default());
         assert!(
             r.is_err(),
             "verifier must reject a reveal document carrying an undefined term; got {r:?}"
@@ -2516,7 +2502,7 @@ mod tests {
         let honest =
             create_derived_proof(&base, &["/credentialSubject/boards/0"], b"nonce", &pk).unwrap();
         assert!(
-            verify_derived_proof(&honest, &pk).unwrap(),
+            verify_derived_proof_with(&honest, &pk, &DerivedProofVerifyOptions::default()).unwrap(),
             "control: honest re-derivation must verify"
         );
 
@@ -2545,7 +2531,14 @@ mod tests {
             // a successful derive that then verifies is a soundness break.
             if let Ok(reveal) = create_derived_proof(&tampered, &[ptr], b"nonce", &pk) {
                 assert!(
-                    !matches!(verify_derived_proof(&reveal, &pk), Ok(true)),
+                    !matches!(
+                        verify_derived_proof_with(
+                            &reveal,
+                            &pk,
+                            &DerivedProofVerifyOptions::default()
+                        ),
+                        Ok(true)
+                    ),
                     "SOUNDNESS: forged {ptr} = {forged} re-derived and verified"
                 );
             }
@@ -2649,7 +2642,7 @@ mod tests {
             Err(DataIntegrityError::Conformance(_))
         ));
         assert!(matches!(
-            verify_derived_proof(&wrong_type, &pk),
+            verify_derived_proof_with(&wrong_type, &pk, &DerivedProofVerifyOptions::default()),
             Err(DataIntegrityError::Conformance(_))
         ));
 

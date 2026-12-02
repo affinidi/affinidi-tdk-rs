@@ -30,8 +30,9 @@ Dependencies (crypto-relevant): `bls12_381_plus` (scalar/point arithmetic,
 `subtle` constant-time), `rand` (CSPRNG), `zeroize`, `sha2`, `ciborium`,
 `multibase`, `hmac`.
 
-The legacy `affinidi_data_integrity::bbs_2023` module is **deprecated** and
-out of scope (it is being removed; not interoperable, no production use).
+The legacy affinidi-internal `affinidi_data_integrity::bbs_2023` module (not
+interoperable, no production use) was removed after affinidi-data-integrity
+0.9.2; it is out of scope.
 
 ## 2. Trust model
 

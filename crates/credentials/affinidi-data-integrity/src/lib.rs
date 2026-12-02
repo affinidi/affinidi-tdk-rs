@@ -88,18 +88,12 @@ pub use conformance::{verify_conformance, verify_conformance_with_skew};
 pub use did_vm::{DidKeyResolver, ResolvedKey, VerificationMethodResolver};
 pub use multi::{MultiVerifyResult, VerifyPolicy, verify_multi};
 
-/// **Deprecated** — the legacy affinidi-internal `bbs-2023` encoding (not
-/// interoperable with other vc-di-bbs implementations). Use
-/// [`bbs_2023_transform`] instead. Enabled via the `bbs-2023` feature flag.
-#[cfg(feature = "bbs-2023")]
-pub mod bbs_2023;
-
 /// W3C vc-di-bbs `bbs-2023` cryptosuite (RDF-canonical, standards-interoperable)
 /// — **the** `bbs-2023` implementation. Pinned byte-for-byte to the official
 /// `w3c/vc-di-bbs` vectors: issuer ([`bbs_2023_transform::sign_base_document`]),
 /// holder ([`bbs_2023_transform::create_derived_proof`]), verifier
 /// ([`bbs_2023_transform::verify_derived_proof_with`]), plus per-verifier pseudonym /
-/// holder binding. Supersedes the legacy [`bbs_2023`] module.
+/// holder binding. Enabled via the `bbs-2023` feature flag.
 #[cfg(feature = "bbs-2023")]
 pub mod bbs_2023_transform;
 
