@@ -156,35 +156,15 @@ pub fn decode_compact_jws_verified_with_algs(
     verifier: &dyn JwtVerifier,
     allowed_algs: &[&str],
 ) -> Result<(Value, Value), JwtError> {
-    decode_compact_jws_checked(jws, verifier, Some(allowed_algs))
+    decode_compact_jws_checked(jws, verifier, allowed_algs)
 }
 
-/// Decode and verify a compact JWS string.
-///
-/// Returns the header and payload if the signature is valid.
-///
-/// **Deprecated:** this entry point accepts any algorithm except `none`, which
-/// leaves the caller open to algorithm-substitution. Prefer
-/// [`decode_compact_jws_verified_with_algs`], which enforces a per-context
-/// allowlist before verifying the signature.
-#[deprecated(
-    since = "0.1.4",
-    note = "use decode_compact_jws_verified_with_algs to enforce a per-context algorithm allowlist; this entry point accepts any alg except `none`"
-)]
-pub fn decode_compact_jws_verified(
-    jws: &str,
-    verifier: &dyn JwtVerifier,
-) -> Result<(Value, Value), JwtError> {
-    decode_compact_jws_checked(jws, verifier, None)
-}
-
-/// Shared decode-and-verify core. `allowed_algs == None` accepts any algorithm
-/// except `none` (the legacy behaviour); `Some(list)` enforces the allowlist
-/// before signature verification.
+/// Shared decode-and-verify core: rejects `alg: none` and enforces the
+/// allowlist before signature verification.
 fn decode_compact_jws_checked(
     jws: &str,
     verifier: &dyn JwtVerifier,
-    allowed_algs: Option<&[&str]>,
+    allowed_algs: &[&str],
 ) -> Result<(Value, Value), JwtError> {
     let parts = split_compact_jws(jws)?;
     let header = decode_json_segment(parts[0], "header")?;
@@ -204,11 +184,9 @@ fn decode_compact_jws_checked(
 
     // Per-context allowlist: reject a disallowed `alg` before touching the
     // signature, so the attacker-controlled header can't steer verification.
-    if let Some(allowed) = allowed_algs
-        && !allowed.contains(&alg)
-    {
+    if !allowed_algs.contains(&alg) {
         return Err(JwtError::Verification(format!(
-            "JWS alg \"{alg}\" is not in the allowed set {allowed:?}"
+            "JWS alg \"{alg}\" is not in the allowed set {allowed_algs:?}"
         )));
     }
 
@@ -408,15 +386,6 @@ mod tests {
 
         // An empty allowlist rejects everything.
         assert!(decode_compact_jws_verified_with_algs(&jws, &verifier, &[]).is_err());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn deprecated_decode_still_accepts_any_alg() {
-        let signer = HmacTestSigner::new(b"legacy-path-key-still-supported");
-        let verifier = HmacTestVerifier::new(b"legacy-path-key-still-supported");
-        let jws = encode_compact_jws(&json!({"alg": "HS256"}), &json!({"x": 1}), &signer).unwrap();
-        assert!(decode_compact_jws_verified(&jws, &verifier).is_ok());
     }
 
     #[test]
