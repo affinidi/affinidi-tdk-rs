@@ -1,5 +1,15 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.10.1] - 2026-12-04
+
+requires didwebvh-rs 0.8.6
+
+Patch: no source change. 0.8.5's affinidi ranges started at the previous TDK
+generation, so a lock that already held it kept that generation for
+didwebvh-rs after upgrading, and the graph carried two copies of each TDK
+crate. 0.8.6 (decentralized-identity/didwebvh-rs#61) raises those floors to the
+0.53 generation.
+
 ## [0.10.0] - 2026-12-02
 
 the inert `did-cheqd` feature is gone (#1203)
