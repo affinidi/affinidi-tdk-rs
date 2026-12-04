@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.54.1] - 2026-12-04
+
+requires affinidi-messaging-delivery 0.3.5
+
+Patch: the requirement was `0.3`, which 0.3.4 satisfies. 0.3.4 is on the
+previous generation (affinidi-did-common 0.5, affinidi-crypto 0.4), so a lock
+that already held it kept it after upgrading to this SDK, and the graph carried
+a second copy of each of those crates. 0.3.5 is the delivery release on the
+0.53 generation. No source change.
+
 ## [0.54.0] - 2026-12-02
 
 the deprecated `Protocols` facade and unused leftovers are gone (#1202, #1203)
