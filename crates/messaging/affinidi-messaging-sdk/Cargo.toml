@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.54.0"
+version = "0.54.1"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -38,7 +38,7 @@ affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version =
 affinidi-messaging-core = { path = "../affinidi-messaging-core", version = "0.1.13" }
 ## The delivery layer's receipt contract (`ReceiptPacker`), which
 ## `delivery::AtmReceiptPacker` implements over this SDK.
-affinidi-messaging-delivery = { path = "../affinidi-messaging-delivery", version = "0.3" }
+affinidi-messaging-delivery = { path = "../affinidi-messaging-delivery", version = "0.3.5" }
 ## Trust Tasks runtime. The task types themselves are generated at build time
 ## from the versions pinned in trust-tasks.lock (see build.rs and `crate::tasks`),
 ## so no prebuilt specification module is compiled.
@@ -100,7 +100,7 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 # A did:scid sender, from a signed did:webvh log served on loopback.
-didwebvh-rs = "0.8.5"
+didwebvh-rs = "0.8.6"
 affinidi-did-resolver-cache-sdk = { version = "0.10.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 clap = { workspace = true, features = ["derive"] }
 console = "0.16"

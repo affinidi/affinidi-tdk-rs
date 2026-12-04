@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.54.1] - 2026-12-04
+
+requires affinidi-messaging-delivery 0.3.5 and didwebvh-rs 0.8.6
+
+Patch: no source change.
+
+- **affinidi-messaging-delivery 0.3.5.** The requirement was `0.3`, which
+  0.3.4 satisfies. 0.3.4 is on the previous generation (affinidi-did-common
+  0.5, affinidi-crypto 0.4), so a lock that already held it kept it after
+  upgrading to this SDK, and the graph carried a second copy of each of those
+  crates. 0.3.5 is the delivery release on the 0.53 generation.
+- **didwebvh-rs 0.8.6.** 0.8.5's affinidi ranges started at the previous
+  generation, so a lock holding it kept that generation for didwebvh-rs and
+  built two copies of each TDK crate. 0.8.6 raises those floors to the 0.53
+  generation.
+
 ## [0.54.0] - 2026-12-02
 
 the deprecated `Protocols` facade and unused leftovers are gone (#1202, #1203)
