@@ -74,7 +74,8 @@ let body = client.read_body_capped(response).await?;
 
 * [`EgressPolicy::allow_cidrs`] re-admits explicit private ranges for internal
   deployments. It never re-admits loopback, link-local, unspecified,
-  multicast or broadcast addresses.
+  multicast or broadcast addresses, nor the cloud-metadata addresses outside
+  link-local (`100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`).
 * [`EgressPolicy::with_dev_loopback`] admits loopback hosts, and plain
   `http`/`ws` to them. It takes a [`DevLoopback`] token that can only be
   constructed with the `dev-loopback` feature, so a release build without the

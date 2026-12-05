@@ -61,7 +61,9 @@ The guard also has to be consumable by crates this workspace depends on, such as
    `*.local`, `*.internal`, `*.home.arpa` and single-label names. The
    allow-list, scheme and port settings only narrow. Internal deployments name
    explicit CIDRs with `allow_cidrs`, which never re-admits loopback,
-   link-local, unspecified, multicast or broadcast addresses, and name internal
+   link-local, unspecified, multicast or broadcast addresses, nor the
+   cloud-metadata addresses that sit in re-admittable classes
+   (`100.100.100.200`, `192.0.0.192`, `fd00:ec2::254`), and name internal
    hosts with an allow-list entry, whose resolved addresses are still checked.
 
 4. **Loopback for development is compile-gated.** It needs a `DevLoopback`
