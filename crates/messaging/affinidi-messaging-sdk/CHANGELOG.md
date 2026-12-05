@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.54.2] - 2026-12-05
+
+`access_list_update` splits a change over 100 entries into several updates
+
+- **`TrustTasksOps::access_list_update` batches.** Mediators now refuse a
+  `messaging/access-list/update` naming more than 100 `add` and `remove`
+  entries together, with `malformedRequest` (affinidi-messaging-mediator #360).
+  The SDK used to send any change in one update, so a caller passing more
+  would now be refused. A change over the limit is now sent as several updates
+  of at most 100, in the order the mediator applies them: `clear` with the
+  first, every `add` entry before any `remove` entry. Every entry is checked
+  before anything is sent. The answers are merged: `added` and `removed`
+  concatenated, and the last update's `accessListCount`. A change of 100
+  entries or fewer is sent exactly as before.
+- **Not atomic across updates.** Each update is atomic, but a split change is
+  not: if one update fails, the earlier ones stay applied and that update's
+  error is returned.
+- **Added: `protocols::trust_tasks::ACCESS_LIST_UPDATE_MAX_ENTRIES`** (100).
+
 ## [0.54.1] - 2026-12-04
 
 requires affinidi-messaging-delivery 0.3.5 and didwebvh-rs 0.8.6
