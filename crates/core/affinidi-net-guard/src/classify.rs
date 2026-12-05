@@ -39,9 +39,12 @@ pub enum IpClass {
     /// IETF protocol assignments: `192.0.0.0/24`, and `2001::/23` apart from
     /// the assignments in it that are globally reachable.
     ProtocolAssignment,
-    /// `240.0.0.0/4` (apart from broadcast), discard-only `100::/64`, SRv6
-    /// SIDs `5f00::/16`, and local-use NAT64 addresses that are not in the
-    /// `/96` form.
+    /// `240.0.0.0/4` (apart from broadcast), the deprecated 6to4 relay
+    /// anycast prefix `192.88.99.0/24` (RFC 7526), discard-only `100::/64`,
+    /// the dummy prefix `100:0:0:1::/64` (RFC 9780), SRv6 SIDs `5f00::/16`,
+    /// local-use NAT64 addresses that are not in the `/96` form, and IPv6
+    /// space outside global unicast `2000::/3` that no other class covers
+    /// (unassigned, "Reserved by IETF").
     Reserved,
     /// `fc00::/7`, which holds the AWS IMDSv6 address `fd00:ec2::254`.
     UniqueLocal,
@@ -157,6 +160,9 @@ fn classify_v4(addr: Ipv4Addr) -> IpClass {
         [172, second, ..] if (16..32).contains(&second) => IpClass::Private,
         [192, 0, 0, _] => IpClass::ProtocolAssignment,
         [192, 0, 2, _] => IpClass::Documentation,
+        // Deprecated 6to4 relay anycast (RFC 7526); IANA: not globally
+        // reachable. Includes the 6a44 relay 192.88.99.2.
+        [192, 88, 99, _] => IpClass::Reserved,
         [192, 168, ..] => IpClass::Private,
         [198, 18 | 19, ..] => IpClass::Benchmarking,
         [198, 51, 100, _] => IpClass::Documentation,
@@ -187,7 +193,8 @@ fn classify_v6(addr: Ipv6Addr) -> IpClass {
         // IPv4 address at another RFC 6052 offset, so there is no single
         // destination to classify.
         [0x64, 0xff9b, 1, ..] => IpClass::Reserved,
-        [0x100, 0, 0, 0, ..] => IpClass::Reserved,
+        // 100::/64 discard-only (RFC 6666), 100:0:0:1::/64 dummy (RFC 9780).
+        [0x100, 0, 0, 0 | 1, ..] => IpClass::Reserved,
         [0x2001, second, ..] if second < 0x200 => classify_2001_23(s),
         [0x2001, 0xdb8, ..] => IpClass::Documentation,
         [0x3fff, second, ..] if second < 0x1000 => IpClass::Documentation,
@@ -196,7 +203,11 @@ fn classify_v6(addr: Ipv6Addr) -> IpClass {
         [first, ..] if first & 0xffc0 == 0xfe80 => IpClass::LinkLocal,
         [first, ..] if first & 0xffc0 == 0xfec0 => IpClass::SiteLocal,
         [first, ..] if first & 0xff00 == 0xff00 => IpClass::Multicast,
-        _ => IpClass::Global,
+        // Global unicast. Everything outside it that is not matched above is
+        // unassigned ("Reserved by IETF" in the IANA IPv6 address space
+        // registry) and not routable: refuse it rather than call it global.
+        [first, ..] if first & 0xe000 == 0x2000 => IpClass::Global,
+        _ => IpClass::Reserved,
     }
 }
 
