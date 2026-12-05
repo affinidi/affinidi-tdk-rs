@@ -61,7 +61,7 @@ fn narrowing_composes_and_never_widens() {
 }
 
 #[test]
-fn allow_cidrs_never_readmit_loopback_link_local_unspecified_multicast_or_broadcast() {
+fn allow_cidrs_never_readmit_loopback_link_local_unspecified_multicast_broadcast_or_metadata() {
     let policy =
         public().allow_cidrs(["0.0.0.0/0", "::/0"].map(|cidr| Cidr::from_str(cidr).unwrap()));
     for raw in [
@@ -73,6 +73,11 @@ fn allow_cidrs_never_readmit_loopback_link_local_unspecified_multicast_or_broadc
         "https://[::1]/",
         "https://[fe80::1]/",
         "https://[::ffff:169.254.169.254]/",
+        "https://100.100.100.200/",
+        "https://[::ffff:100.100.100.200]/",
+        "https://[64:ff9b::6464:64c8]/",
+        "https://192.0.0.192/",
+        "https://[fd00:ec2::254]/",
     ] {
         assert!(
             matches!(policy.vet(raw), Err(EgressError::BlockedAddress { .. })),
@@ -80,7 +85,8 @@ fn allow_cidrs_never_readmit_loopback_link_local_unspecified_multicast_or_broadc
         );
     }
     assert!(policy.vet("https://10.1.2.3/").is_ok());
-    assert!(policy.vet("https://[fd00:ec2::254]/").is_ok());
+    assert!(policy.vet("https://100.100.100.201/").is_ok());
+    assert!(policy.vet("https://[fd00:ec2::253]/").is_ok());
 }
 
 #[test]

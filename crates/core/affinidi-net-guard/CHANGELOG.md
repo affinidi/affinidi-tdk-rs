@@ -4,6 +4,20 @@ All notable changes to `affinidi-net-guard` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this crate
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-04
+
+### Changed
+
+- `EgressPolicy::allow_cidrs` no longer re-admits the cloud-metadata
+  addresses that sit outside link-local: `100.100.100.200` (Alibaba Cloud, in
+  carrier-grade NAT), `192.0.0.192` (Oracle Cloud) and `fd00:ec2::254` (AWS
+  IMDS over IPv6, in unique-local space), nor an IPv6 form embedding one of
+  the IPv4 ones. A range covering them, such as `100.64.0.0/10` or
+  `fd00::/8`, still admits the rest of its addresses. No other address class
+  changes, and a policy without `allow_cidrs` behaves as before.
+- `conformance/egress-vectors.v1.json` pins this with new `allowCidrs`
+  vectors, and its `allowCidrs` field description names the addresses.
+
 ## [0.1.2] - 2026-11-15
 
 Workspace lint and dependency housekeeping. No API or behaviour change.

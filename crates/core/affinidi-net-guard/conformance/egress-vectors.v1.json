@@ -6,7 +6,7 @@
   "policyFields": {
     "devLoopback": "true admits loopback hosts (the literals 127.0.0.0/8 and ::1, the names localhost and *.localhost) and plain http/ws to them. A non-localhost name resolving to loopback stays blocked.",
     "allowList": "Array of {\"exact\": host} | {\"suffix\": domain} | {\"origin\": \"scheme://host:port\"}. Narrows; never re-admits an address class; is the only way to name a special-use host other than localhost.",
-    "allowCidrs": "Array of CIDR strings re-admitted. Never re-admits loopback, link-local, this-network, multicast or broadcast. An IPv4 range also covers that address's embedded IPv6 forms.",
+    "allowCidrs": "Array of CIDR strings re-admitted. Never re-admits loopback, link-local, this-network, multicast or broadcast, nor the cloud-metadata addresses 100.100.100.200, 192.0.0.192 and fd00:ec2::254 (or an IPv6 form embedding one of the IPv4 ones). An IPv4 range also covers that address's embedded IPv6 forms.",
     "ports": "Array of admitted ports (narrows).",
     "schemes": "Array of admitted schemes (narrows)."
   },
@@ -144,6 +144,12 @@
         { "input": "https://10.21.0.5/", "policy": { "allowCidrs": ["10.20.0.0/16"] }, "expect": "block", "reason": "address" },
         { "input": "https://127.0.0.1/", "policy": { "allowCidrs": ["127.0.0.0/8"] }, "expect": "block", "reason": "address" },
         { "input": "https://169.254.169.254/", "policy": { "allowCidrs": ["169.254.0.0/16"] }, "expect": "block", "reason": "address" },
+        { "input": "https://100.100.100.200/", "policy": { "allowCidrs": ["100.64.0.0/10"] }, "expect": "block", "reason": "address", "note": "Alibaba Cloud metadata: no range re-admits it" },
+        { "input": "https://[::ffff:100.100.100.200]/", "policy": { "allowCidrs": ["100.64.0.0/10"] }, "expect": "block", "reason": "address" },
+        { "input": "https://100.100.100.201/", "policy": { "allowCidrs": ["100.64.0.0/10"] }, "expect": "allow" },
+        { "input": "https://192.0.0.192/", "policy": { "allowCidrs": ["192.0.0.0/24"] }, "expect": "block", "reason": "address", "note": "Oracle Cloud metadata" },
+        { "input": "https://[fd00:ec2::254]/", "policy": { "allowCidrs": ["fd00::/8"] }, "expect": "block", "reason": "address", "note": "AWS IMDSv6: no range re-admits it" },
+        { "input": "https://[fd00:ec2::253]/", "policy": { "allowCidrs": ["fd00::/8"] }, "expect": "allow" },
         { "input": "https://example.com:8443/", "policy": { "ports": [443] }, "expect": "block", "reason": "port" },
         { "input": "https://example.com/", "policy": { "ports": [443] }, "expect": "allow" },
         { "input": "https://example.com/", "policy": { "allowList": [{ "exact": "example.com" }] }, "expect": "allow" },
@@ -248,6 +254,7 @@
         { "name": "rebind.test", "answers": ["127.0.0.1"], "policy": { "devLoopback": true }, "expect": "block", "note": "dev loopback admits localhost names, not any name that resolves to loopback" },
         { "name": "internal.test", "answers": ["10.20.0.5"], "policy": { "allowCidrs": ["10.20.0.0/16"] }, "expect": "allow" },
         { "name": "internal.test", "answers": ["10.20.0.5", "10.30.0.5"], "policy": { "allowCidrs": ["10.20.0.0/16"] }, "expect": "block" },
+        { "name": "internal.test", "answers": ["fd00:ec2::254"], "policy": { "allowCidrs": ["fd00::/8"] }, "expect": "block", "note": "a name resolving to a metadata address is refused even inside an allowed range" },
         { "name": "localtest.me", "requires": ["dns-online"], "expect": "block" },
         { "name": "127.0.0.1.nip.io", "requires": ["dns-online"], "expect": "block" }
       ]

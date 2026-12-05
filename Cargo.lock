@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-net-guard"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "rcgen",
  "reqwest",

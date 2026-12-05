@@ -2,7 +2,7 @@
 //! the guard.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Once};
 
 use url::{Host, Url};
@@ -268,8 +268,11 @@ impl EgressPolicy {
     ///
     /// A range never re-admits loopback, link-local (cloud metadata),
     /// unspecified, multicast or broadcast addresses, even if it covers them:
-    /// `0.0.0.0/0` admits private space but not `169.254.169.254`. An IPv4
-    /// range also covers that address's embedded IPv6 forms.
+    /// `0.0.0.0/0` admits private space but not `169.254.169.254`. Nor does it
+    /// re-admit the cloud-metadata addresses that sit outside link-local:
+    /// `100.100.100.200` (carrier-grade NAT), `fd00:ec2::254` (unique-local)
+    /// and `192.0.0.192`, or their embedded IPv6 forms. An IPv4 range also
+    /// covers that address's embedded IPv6 forms.
     pub fn allow_cidrs(mut self, cidrs: impl IntoIterator<Item = Cidr>) -> Self {
         Arc::make_mut(&mut self.inner).allow_cidrs.extend(cidrs);
         self
@@ -413,6 +416,7 @@ impl EgressPolicy {
             return Ok(());
         }
         if readmittable(&class)
+            && !is_cloud_metadata(addr)
             && policy
                 .allow_cidrs
                 .iter()
@@ -458,6 +462,28 @@ fn readmittable(class: &IpClass) -> bool {
         IpClass::Embedded { inner, .. } => readmittable(inner),
         _ => true,
     }
+}
+
+/// Cloud-metadata endpoints in address classes a range can otherwise
+/// re-admit. Link-local ones (`169.254.169.254`, `fe80::/10`) are covered by
+/// [`readmittable`].
+const CLOUD_METADATA: [IpAddr; 3] = [
+    // Alibaba Cloud, in carrier-grade NAT `100.64.0.0/10`.
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    // Oracle Cloud, in the IETF protocol assignments `192.0.0.0/24`.
+    IpAddr::V4(Ipv4Addr::new(192, 0, 0, 192)),
+    // AWS IMDS over IPv6, in unique-local `fc00::/7`.
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
+];
+
+/// Whether `addr`, or the IPv4 address embedded in it, is in
+/// [`CLOUD_METADATA`].
+fn is_cloud_metadata(addr: IpAddr) -> bool {
+    let embedded = match addr {
+        IpAddr::V6(v6) => embedded_v4(v6).map(|(_, v4)| IpAddr::V4(v4)),
+        IpAddr::V4(_) => None,
+    };
+    CLOUD_METADATA.contains(&addr) || embedded.is_some_and(|v4| CLOUD_METADATA.contains(&v4))
 }
 
 fn cidr_covers(cidr: &Cidr, addr: IpAddr) -> bool {
