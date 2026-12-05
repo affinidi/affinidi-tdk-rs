@@ -73,6 +73,32 @@ pub const ERROR_FORMAT_MEMBER: &str = "x-errorFormat";
 /// documents.
 pub const ERROR_FORMAT_DOCUMENT: &str = "trust-task-error";
 
+/// The most `add` and `remove` entries, together, a mediator accepts in one
+/// `messaging/access-list/update`. [`TrustTasksOps::access_list_update`] splits a
+/// larger change into updates of at most this many.
+pub const ACCESS_LIST_UPDATE_MAX_ENTRIES: usize = 100;
+
+/// Split an access-list change into updates of at most
+/// [`ACCESS_LIST_UPDATE_MAX_ENTRIES`] entries each, keeping the order the
+/// mediator applies them in: every `add` entry before any `remove` entry.
+/// Always at least one batch, so a bare `clear` is still sent.
+fn access_list_batches<T>(add: Vec<T>, remove: Vec<T>) -> Vec<(Vec<T>, Vec<T>)> {
+    let mut batches = Vec::new();
+    let mut add = add.into_iter().peekable();
+    let mut remove = remove.into_iter().peekable();
+    loop {
+        let batch_add: Vec<T> = add.by_ref().take(ACCESS_LIST_UPDATE_MAX_ENTRIES).collect();
+        let batch_remove: Vec<T> = remove
+            .by_ref()
+            .take(ACCESS_LIST_UPDATE_MAX_ENTRIES - batch_add.len())
+            .collect();
+        batches.push((batch_add, batch_remove));
+        if add.peek().is_none() && remove.peek().is_none() {
+            return batches;
+        }
+    }
+}
+
 /// Trust Tasks client operations, obtained from [`crate::ATM::trust_tasks`].
 pub struct TrustTasksOps<'a> {
     pub(crate) atm: &'a ATM,
@@ -403,6 +429,15 @@ impl TrustTasksOps<'_> {
     /// `access-list/add` / `remove` / `clear`. Members are applied in the fixed
     /// order **`clear`, `add`, `remove`**, so `clear + add` replaces the list
     /// wholesale. Returns the entries actually added and removed plus the new count.
+    ///
+    /// A mediator accepts at most [`ACCESS_LIST_UPDATE_MAX_ENTRIES`] `add` and
+    /// `remove` entries in one update, so a larger change is sent as several
+    /// updates, in the same order: `clear` with the first, every `add` entry
+    /// before any `remove` entry. Every entry is checked before the first is
+    /// sent. Each update is atomic, but the change as a whole is not: if one
+    /// fails, the ones before it stay applied and its error is returned. The
+    /// result merges the answers (`added` and `removed` concatenated, the last
+    /// update's `accessListCount`).
     pub async fn access_list_update(
         &self,
         profile: &Arc<ATMProfile>,
@@ -422,19 +457,35 @@ impl TrustTasksOps<'_> {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| ATMError::MsgSendError(format!("invalid access-list entry: {e}")))
         };
-        let p: access_list::update::v0_1::Payload = payload(
-            access_list::update::v0_1::Payload::builder()
-                .add(non_empty(to_vids(add)?))
-                .clear(clear.then_some(true))
-                .did(did)
-                .remove(non_empty(to_vids(remove)?)),
-        )?;
-        let mut task = TrustTask::for_payload(new_id(), p);
-        task.issuer = Some(profile_did.to_string());
-        task.recipient = Some(mediator_did.to_string());
-        let response: TrustTask<access_list::update::v0_1::Response> =
-            self.exchange(profile, task).await?;
-        Ok(response.payload)
+        let (add, remove) = (to_vids(add)?, to_vids(remove)?);
+        let mut merged: Option<access_list::update::v0_1::Response> = None;
+        for (i, (add, remove)) in access_list_batches(add, remove).into_iter().enumerate() {
+            let p: access_list::update::v0_1::Payload = payload(
+                access_list::update::v0_1::Payload::builder()
+                    .add(non_empty(add))
+                    .clear((clear && i == 0).then_some(true))
+                    .did(did.clone())
+                    .remove(non_empty(remove)),
+            )?;
+            let mut task = TrustTask::for_payload(new_id(), p);
+            task.issuer = Some(profile_did.to_string());
+            task.recipient = Some(mediator_did.to_string());
+            let response: TrustTask<access_list::update::v0_1::Response> =
+                self.exchange(profile, task).await?;
+            let answer = response.payload;
+            merged = Some(match merged {
+                None => answer,
+                Some(mut so_far) => {
+                    so_far.added.extend(answer.added);
+                    so_far.removed.extend(answer.removed);
+                    so_far.access_list_count = answer.access_list_count;
+                    so_far.ext = answer.ext;
+                    so_far
+                }
+            });
+        }
+        // `access_list_batches` always yields at least one batch.
+        merged.ok_or_else(|| ATMError::MsgSendError("empty access-list update".into()))
     }
 
     /// `messaging/access-list/list` — page through an account's access list (self-or-
@@ -3494,5 +3545,47 @@ mod tests {
             serde_json::to_value(&set).unwrap()["wakeHandle"]["handle"],
             "wh_7Q2kR9vXb3LmT0pN"
         );
+    }
+}
+
+#[cfg(test)]
+mod access_list_batch_tests {
+    use super::{ACCESS_LIST_UPDATE_MAX_ENTRIES, access_list_batches};
+
+    fn sizes(add: usize, remove: usize) -> Vec<(usize, usize)> {
+        access_list_batches((0..add).collect(), (0..remove).map(|i| i + add).collect())
+            .iter()
+            .map(|(a, r)| (a.len(), r.len()))
+            .collect()
+    }
+
+    #[test]
+    fn a_change_within_the_cap_is_one_update() {
+        assert_eq!(sizes(0, 0), [(0, 0)], "a bare clear is still sent");
+        assert_eq!(sizes(100, 0), [(100, 0)]);
+        assert_eq!(sizes(60, 40), [(60, 40)]);
+        assert_eq!(sizes(0, 100), [(0, 100)]);
+    }
+
+    #[test]
+    fn a_larger_change_is_split_with_adds_first() {
+        assert_eq!(sizes(60, 41), [(60, 40), (0, 1)]);
+        assert_eq!(sizes(101, 0), [(100, 0), (1, 0)]);
+        assert_eq!(sizes(150, 90), [(100, 0), (50, 50), (0, 40)]);
+    }
+
+    #[test]
+    fn every_entry_is_sent_once_in_order() {
+        let batches = access_list_batches((0..250).collect(), (250..400).collect());
+        assert!(
+            batches
+                .iter()
+                .all(|(a, r)| a.len() + r.len() <= ACCESS_LIST_UPDATE_MAX_ENTRIES)
+        );
+        let flat: Vec<i32> = batches
+            .into_iter()
+            .flat_map(|(a, r)| a.into_iter().chain(r))
+            .collect();
+        assert_eq!(flat, (0..400).collect::<Vec<_>>());
     }
 }
