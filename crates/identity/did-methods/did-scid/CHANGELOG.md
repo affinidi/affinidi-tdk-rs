@@ -1,5 +1,12 @@
 # did:scid
 
+## [0.6.2] - 2026-12-06
+
+requires affinidi-keri 0.9 and affinidi-did-webs 0.16
+
+Patch: no source change. Picks up affinidi-keri 0.9's SEC-4254 hardening
+(bounded CESR nesting, witness-threshold replay, fail-closed direct mode).
+
 ## [0.6.1] - 2026-12-04
 
 requires didwebvh-rs 0.8.6

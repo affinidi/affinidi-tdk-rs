@@ -1,5 +1,12 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.10.2] - 2026-12-06
+
+requires affinidi-did-webs 0.16 and did-scid 0.6.2
+
+Patch: no source change. The `did-webs` and `did-scid` features resolve on
+affinidi-keri 0.9 (SEC-4254 hardening).
+
 ## [0.10.1] - 2026-12-04
 
 requires didwebvh-rs 0.8.6

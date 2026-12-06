@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.1"
+version = "0.10.2"
 description = "Affinidi DID Resolver SDK"
 edition.workspace = true
 authors.workspace = true
@@ -63,13 +63,13 @@ affinidi-task-utils = { version = "0.1", path = "../../core/affinidi-task-utils"
 did-example = { version = "0.7.0", path = "../did-methods/did-example", optional = true }
 # `default-features = false` leaves out did-scid's `did-webs` backend
 # (`did:scid:ke`); 0.4.9: `DIDSCIDError::network_error`.
-did-scid = { version = "0.6.0", path = "../did-methods/did-scid", optional = true, default-features = false, features = [
+did-scid = { version = "0.6.2", path = "../did-methods/did-scid", optional = true, default-features = false, features = [
   "did-webvh",
 ] }
 # 0.1.10: `EbsiResolver` is an `AsyncResolver` (`resolver-traits`).
 did-ebsi = { version = "0.3.0", path = "../did-methods/did-ebsi", optional = true }
 # 0.13.8: `WebsResolver` is an `AsyncResolver` (`resolver-traits`).
-affinidi-did-webs = { version = "0.15.0", path = "../did-methods/did-webs", optional = true }
+affinidi-did-webs = { version = "0.16.0", path = "../did-methods/did-webs", optional = true }
 
 # External Crates
 ahash.workspace = true

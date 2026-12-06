@@ -1,5 +1,12 @@
 # Changelog — `affinidi-tdk`
 
+## [0.53.1] - 2026-12-06
+
+requires affinidi-did-webs 0.16 and did-scid 0.6.2
+
+Patch: no source change. The `did-webs` and `did-scid` features resolve on
+affinidi-keri 0.9 (SEC-4254 hardening).
+
 ## [0.53.0] - 2026-12-02
 
 `meeting-place` is no longer a default feature; the deprecated secrets helpers are gone (#1202, #1203)
