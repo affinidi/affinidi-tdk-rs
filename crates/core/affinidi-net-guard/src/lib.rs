@@ -60,7 +60,8 @@ let body = client.read_body_capped(response).await?;
 * Every address that [`classify`] does not report as globally routable:
   loopback, RFC 1918, link-local (cloud metadata), CGNAT, `0.0.0.0/8`,
   broadcast, multicast, documentation, benchmarking, protocol assignments,
-  reserved, unique-local and site-local; and the IPv4-mapped,
+  reserved (including `192.88.99.0/24` and unassigned IPv6 outside
+  `2000::/3`), unique-local and site-local; and the IPv4-mapped,
   IPv4-compatible, NAT64, 6to4 and Teredo spellings of any of those.
 * Special-use names: `localhost`, `*.localhost`, `*.local`, `*.internal`,
   `*.home.arpa` and single-label names, with or without a trailing dot.

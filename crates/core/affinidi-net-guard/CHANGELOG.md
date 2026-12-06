@@ -4,6 +4,30 @@ All notable changes to `affinidi-net-guard` are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this crate
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-05
+
+### Fixed
+
+- `192.88.99.0/24`, the deprecated 6to4 relay anycast prefix (RFC 7526,
+  not globally reachable per IANA), now classifies as `IpClass::Reserved`
+  instead of `Global`, and so do its IPv4-mapped, IPv4-compatible, NAT64
+  (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002:c058:63xx::/40`) and
+  Teredo forms. `public_internet()` refuses them.
+- The RFC 9780 dummy prefix `100:0:0:1::/64` now classifies as `Reserved`
+  (previously `Global`), alongside the discard-only `100::/64`.
+- IPv6 addresses outside global unicast `2000::/3` that no other class
+  covers (unassigned, "Reserved by IETF" in the IANA IPv6 address space
+  registry, such as `1::1`, `4000::/2`, `fe00::/9` or the SIIT
+  `::ffff:0:0:0/96`) now classify as `Reserved` instead of `Global`: the
+  classifier fails closed for unassigned space.
+
+### Added
+
+- Table-driven tests of every IANA IPv4 and IPv6 special-purpose range,
+  with addresses at both ends inside each range and just outside it.
+- `conformance/egress-vectors.v1.json` pins the changes above with new `ip`
+  vectors.
+
 ## [0.1.3] - 2026-12-04
 
 ### Changed
