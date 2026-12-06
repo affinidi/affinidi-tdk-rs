@@ -2,6 +2,27 @@
 
 All notable changes to this crate are documented here.
 
+## [0.16.0] - 2026-12-06
+
+on affinidi-keri 0.9 (SEC-4254 security hardening)
+
+**Breaking.** `affinidi-keri`, `affinidi-keri-core` and `affinidi-keri-crypto`
+move to 0.9, and their types appear in this crate's API (`KeyState`,
+`IssuerLog`, `LoggedEvent`, `CoreError`), so a consumer that names them moves
+to 0.9 too. No source change here.
+
+What 0.9 changes for did:webs resolution:
+
+- The CESR parser bounds attachment-group nesting (`CoreError::NestingTooDeep`)
+  and CBOR / MessagePack bodies at 128 levels: a deeply nested KEL fails to
+  parse instead of overflowing the stack.
+- `IssuerLog::replay` enforces the witness threshold: an event whose key state
+  has `bt > 0` needs valid signatures from `bt` of its backers.
+- Digest-only anchors count for the anti-omission check, a non-transferable
+  basic prefix with next keys is refused, and a malformed signature verifies as
+  invalid rather than aborting a threshold the others meet.
+- Unknown message types are refused (`CoreError::UnexpectedIlk`).
+
 ## [0.15.0] - 2026-12-02
 
 the deprecated `reqwest::Client` constructor is gone (#1202)

@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-webs"
-version = "0.15.0"
+version = "0.16.0"
 description = "Implementation of the did:webs DID method: did:web discovery with KERI-verified key state"
 repository.workspace = true
 edition.workspace = true
@@ -28,14 +28,14 @@ resolver-traits = ["dep:affinidi-did-resolver-traits"]
 [dependencies]
 affinidi-cesr = { version = "0.1.4", path = "../../../core/affinidi-cesr" }
 base64.workspace = true
-affinidi-keri = { version = "0.8.1", optional = true, default-features = false }
+affinidi-keri = { version = "0.9.0", optional = true, default-features = false }
 # Resolution parses the `dt` of KERI replies, which BADA orders by; creation
 # also stamps them, which needs the clock.
 chrono = { workspace = true, features = ["std"] }
 # >= 0.3.2: a public JWK serializes without a `d` member (it was `"d": null`).
 affinidi-crypto = { version = "0.5.0", path = "../../../core/affinidi-crypto" }
-affinidi-keri-core = "0.8"
-affinidi-keri-crypto = "0.8"
+affinidi-keri-core = "0.9"
+affinidi-keri-crypto = "0.9"
 # 0.4.8: `NetworkError` and `Document::from_json_with_base`.
 affinidi-did-common = { version = "0.6.0", path = "../../affinidi-did-common" }
 # 0.1.6: `NetworkFetchError` converts from `NetworkError`.

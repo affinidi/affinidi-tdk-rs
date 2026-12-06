@@ -1,7 +1,7 @@
 
 [package]
 name = "did-scid"
-version = "0.6.1"
+version = "0.6.2"
 description = "Implementation of did:scid in Rust"
 repository.workspace = true
 edition.workspace = true
@@ -42,7 +42,7 @@ affinidi-did-common = { version = "0.6.0", path = "../../affinidi-did-common" }
 # 0.1.6: `NetworkFetchError` converts from `NetworkError`.
 affinidi-did-resolver-traits = { version = "0.3.0", path = "../../affinidi-did-resolver-traits", optional = true }
 # 0.13.6: `DidWebsError::Network`.
-affinidi-did-webs = { version = "0.15.0", path = "../did-webs", optional = true }
+affinidi-did-webs = { version = "0.16.0", path = "../did-webs", optional = true }
 didwebvh-rs = "0.8.6"
 reqwest = { workspace = true, optional = true }
 serde_json.workspace = true
@@ -51,8 +51,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 # Creating and deactivating a did:webs identifier for the `ke` tests.
-affinidi-did-webs = { version = "0.15.0", path = "../did-webs", features = ["create"] }
-affinidi-keri = { version = "0.8.1", default-features = false }
+affinidi-did-webs = { version = "0.16.0", path = "../did-webs", features = ["create"] }
+affinidi-keri = { version = "0.9.0", default-features = false }
 tokio = { workspace = true, features = ["full"] }
 
 [lints]

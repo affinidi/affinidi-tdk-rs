@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -378,9 +378,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b009ddbfd19f6d61b2ee7bd89602ecd2af21b953dc812dc7e6db8e41ba97ee9"
+checksum = "88951f0d35e2228d25c0bd0238b5a749e2a656a3720d8940f7b9aa2c2afaa4b0"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-core",
@@ -388,14 +388,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
 name = "affinidi-keri-core"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df34f1230bf3053e981ad0fb3512f85cef36462812615d8011314fe70cc98b7"
+checksum = "9604a0632c6db888ac9cbc664f67fcce4b533bfcda6ca69580ab84f318e5f0b4"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-crypto",
@@ -406,14 +405,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
 name = "affinidi-keri-crypto"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce6bd958ef704a793e890759c8083edd3875e0a801fa143dfd9176a886e969e3"
+checksum = "1e5709323671506618c8e801bce16adb3da7ac3fe757fd700aabbde22502e86d"
 dependencies = [
  "affinidi-cesr",
  "argon2",
@@ -865,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.53.0"
+version = "0.53.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -2390,7 +2388,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.7",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -2581,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
