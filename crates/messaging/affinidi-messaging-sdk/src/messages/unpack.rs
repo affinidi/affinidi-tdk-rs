@@ -401,6 +401,17 @@ impl SharedState {
             })?;
             match pq_kid {
                 Some(pq_kid) => {
+                    // The ML-KEM key must be the same identity's as the
+                    // X25519 key this envelope is addressed to.
+                    if Self::base_did(&pq_kid) != Self::base_did(&recipient_kid_str) {
+                        return Err(ATMError::DidcommError(
+                            "Couldn't unpack incoming message".into(),
+                            format!(
+                                "post-quantum envelope: pq_kid '{pq_kid}' is not a key of the \
+                                 recipient '{recipient_kid_str}'"
+                            ),
+                        ));
+                    }
                     let pq_private = self.ml_kem_secret(&pq_kid).await?;
                     decrypt_bound_pq(
                         jwe_str,
