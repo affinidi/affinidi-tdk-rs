@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.54.2"
+version = "0.54.3"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -13,7 +13,17 @@ rust-version.workspace = true
 repository.workspace = true
 
 [features]
-default = []
+default = ["post-quantum"]
+## Opt-in hybrid post-quantum DIDComm (ECDH + ML-KEM-768). Compiled in by
+## default, but used only when both parties' DID documents advertise an
+## ML-KEM-768 key and the `didcomm/v2;env=pq-hybrid` accept profile; every other
+## message is standard DIDComm v2.1. Turn off to drop the ML-KEM / ML-DSA code.
+post-quantum = [
+  "affinidi-messaging-didcomm/post-quantum",
+  "affinidi-did-common/post-quantum",
+  "affinidi-secrets-resolver/ml-kem",
+  "affinidi-crypto/ml-kem",
+]
 ## Trust Spanning Protocol (TSP) client support — the `atm.tsp()` ops (pack / send /
 ## send_routed / send_nested / send_control / unpack), alongside the always-on DIDComm
 ## support. Supported; pure-TSP client auth (`/tsp/authenticate`) is still pending, so
@@ -31,8 +41,8 @@ trust-tasks-build = "0.3.1"
 [dependencies]
 # Affinidi Crates
 affinidi-tdk-common = { version = "0.9.0", path = "../../tdk/affinidi-tdk-common" }
-affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto", features = ["jose"] }
-affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.0" }
+affinidi-crypto = { version = "0.5.1", path = "../../core/affinidi-crypto", features = ["jose"] }
+affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.1" }
 # Protocol-agnostic messaging vocabulary (ConnState, the future MessageTransport
 # trait). The websocket transport publishes ConnState over a watch channel.
 affinidi-messaging-core = { path = "../affinidi-messaging-core", version = "0.1.13" }
@@ -67,9 +77,9 @@ reqwest = { workspace = true, features = ["default", "rustls", "json"] }
 ## SDK depends on nothing from the mediator.
 affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-types", version = "0.2" }
 affinidi-did-authentication = { version = "0.5.0", path = "../../identity/affinidi-did-authentication" }
-affinidi-did-common = { version = "0.6.0", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
-affinidi-encoding = { version = "0.2.0", path = "../../core/affinidi-encoding" }
-affinidi-secrets-resolver = { version = "0.7.0", path = "../../core/affinidi-secrets-resolver" }
+affinidi-did-common = { version = "0.6.1", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
+affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding" }
+affinidi-secrets-resolver = { version = "0.7.1", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
 affinidi-task-utils = { version = "0.1", path = "../../core/affinidi-task-utils" }
 

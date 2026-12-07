@@ -174,6 +174,150 @@ pub fn anoncrypt(
     serde_json::to_string(&jwe).map_err(|e| DIDCommError::Serialization(format!("JWE: {e}")))
 }
 
+/// One recipient of a hybrid post-quantum envelope: its classical
+/// key-agreement key and its ML-KEM-768 key, each with the key id the DID
+/// document lists it under.
+#[cfg(feature = "post-quantum")]
+#[derive(Clone, Copy, Debug)]
+pub struct PqRecipient<'a> {
+    /// Classical key-agreement key id (goes in the header's `kid`).
+    pub kid: &'a str,
+    /// Classical key-agreement public key.
+    pub public: &'a PublicKeyAgreement,
+    /// ML-KEM-768 key id (goes in the header's `pq_kid`).
+    pub pq_kid: &'a str,
+    /// ML-KEM-768 public key.
+    pub pq_public: &'a affinidi_crypto::ml_kem::MlKem768PublicKey,
+}
+
+/// Encrypt for one or more recipients with hybrid post-quantum authcrypt
+/// (`ECDH-1PU+MLKEM768+A256KW`).
+///
+/// Not part of DIDComm v2.1: only send this to recipients that advertise an
+/// ML-KEM-768 key and the `didcomm/v2;env=pq-hybrid` profile. The sender is
+/// authenticated by the classical ECDH-1PU term, as in [`authcrypt`]; the
+/// content key is confidential while either the curve or ML-KEM holds.
+#[cfg(feature = "post-quantum")]
+pub fn authcrypt_pq(
+    plaintext: &[u8],
+    sender_kid: &str,
+    sender_private: &PrivateKeyAgreement,
+    recipients: &[PqRecipient<'_>],
+) -> Result<String, DIDCommError> {
+    if sender_kid.is_empty() {
+        return Err(DIDCommError::InvalidMessage(
+            "sender KID must not be empty".into(),
+        ));
+    }
+    encrypt_pq(plaintext, Some((sender_kid, sender_private)), recipients)
+}
+
+/// Encrypt for one or more recipients with hybrid post-quantum anoncrypt
+/// (`ECDH-ES+MLKEM768+A256KW`). See [`authcrypt_pq`] for when to use it.
+#[cfg(feature = "post-quantum")]
+pub fn anoncrypt_pq(
+    plaintext: &[u8],
+    recipients: &[PqRecipient<'_>],
+) -> Result<String, DIDCommError> {
+    encrypt_pq(plaintext, None, recipients)
+}
+
+#[cfg(feature = "post-quantum")]
+fn encrypt_pq(
+    plaintext: &[u8],
+    sender: Option<(&str, &PrivateKeyAgreement)>,
+    recipients: &[PqRecipient<'_>],
+) -> Result<String, DIDCommError> {
+    use affinidi_crypto::jose::hybrid;
+
+    let first = recipients
+        .first()
+        .ok_or_else(|| DIDCommError::InvalidMessage("no recipients".into()))?;
+    let curve = first.public.curve();
+    for r in recipients {
+        if r.kid.is_empty() || r.pq_kid.is_empty() {
+            return Err(DIDCommError::InvalidMessage(
+                "recipient KID and PQ KID must not be empty".into(),
+            ));
+        }
+        if r.public.curve() != curve {
+            return Err(DIDCommError::KeyAgreement(format!(
+                "all recipients must use the same curve; expected {curve:?} but '{}' uses {:?}",
+                r.kid,
+                r.public.curve()
+            )));
+        }
+    }
+    let ephemeral = EphemeralKeyPair::generate(curve);
+
+    // PartyVInfo binds every recipient's classical and ML-KEM key id.
+    let apv_raw = compute_apv(recipients.iter().flat_map(|r| [r.kid, r.pq_kid]));
+    let apu_raw = sender.map(|(kid, _)| kid.as_bytes()).unwrap_or_default();
+
+    let cek = Zeroizing::new(content_encryption::generate_cek());
+    let iv = content_encryption::generate_iv();
+
+    let protected_header = ProtectedHeader {
+        typ: Some("application/didcomm-encrypted+json".into()),
+        alg: if sender.is_some() {
+            ALG_AUTHCRYPT_PQ
+        } else {
+            ALG_ANONCRYPT_PQ
+        }
+        .into(),
+        enc: "A256CBC-HS512".into(),
+        skid: sender.map(|(kid, _)| kid.to_string()),
+        apu: sender.map(|(kid, _)| Base64UrlUnpadded::encode_string(kid.as_bytes())),
+        apv: Base64UrlUnpadded::encode_string(&apv_raw),
+        epk: ephemeral.public.to_jwk(),
+    };
+    let protected_str = serde_json::to_string(&protected_header)
+        .map_err(|e| DIDCommError::Serialization(format!("protected header: {e}")))?;
+    let protected_b64 = Base64UrlUnpadded::encode_string(protected_str.as_bytes());
+
+    let (ciphertext, tag) =
+        content_encryption::encrypt(plaintext, &cek, &iv, protected_b64.as_bytes())?;
+
+    let mut jwe_recipients = Vec::with_capacity(recipients.len());
+    for r in recipients {
+        let (mlkem_ct, pq_secret) = r.pq_public.encapsulate();
+        let kek = match sender {
+            Some((_, sender_private)) => hybrid::derive_sender_key_1pu_pq(
+                &ephemeral,
+                sender_private,
+                r.public,
+                &pq_secret,
+                &mlkem_ct,
+                apu_raw,
+                &apv_raw,
+                &tag,
+            )?,
+            None => hybrid::derive_sender_key_es_pq(
+                &ephemeral, r.public, &pq_secret, &mlkem_ct, apu_raw, &apv_raw,
+            )?,
+        };
+        let wrapped = aes_kw::wrap(&kek, cek.as_slice())?;
+        jwe_recipients.push(HybridRecipient {
+            header: HybridRecipientHeader {
+                kid: r.kid.to_string(),
+                pq_kid: Some(r.pq_kid.to_string()),
+                ek: Some(Base64UrlUnpadded::encode_string(&mlkem_ct)),
+            },
+            encrypted_key: Base64UrlUnpadded::encode_string(&wrapped),
+        });
+    }
+
+    let jwe = HybridJwe {
+        protected: protected_b64,
+        recipients: jwe_recipients,
+        iv: Base64UrlUnpadded::encode_string(&iv),
+        ciphertext: Base64UrlUnpadded::encode_string(&ciphertext),
+        tag: Base64UrlUnpadded::encode_string(&tag),
+    };
+
+    serde_json::to_string(&jwe).map_err(|e| DIDCommError::Serialization(format!("JWE: {e}")))
+}
+
 /// Test-only sender-side `ECDH-1PU+A256KW` KEK, written out by hand. With
 /// `length_prefixed_tag = false` it reproduces the pre-#322 KEK, which fed
 /// the cc_tag into the Concat KDF without its 32-bit length prefix. It lives

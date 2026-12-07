@@ -9,6 +9,8 @@
 //! - Post-quantum signatures (FIPS 204 ML-DSA, FIPS 205 SLH-DSA) behind
 //!   the `post-quantum` feature (off by default; also available
 //!   individually as `ml-dsa` / `slh-dsa`)
+//! - Post-quantum key encapsulation (FIPS 203 ML-KEM-768) behind `ml-kem`
+//!   (also in `post-quantum`), for the opt-in hybrid DIDComm envelope
 
 /// Gives a key-pair struct a `Debug` that leaves `private_bytes` out, a
 /// `Zeroize` that wipes the private material, and `ZeroizeOnDrop`: the
@@ -185,6 +187,9 @@ pub mod ml_dsa;
 
 #[cfg(feature = "slh-dsa")]
 pub mod slh_dsa;
+
+#[cfg(feature = "ml-kem")]
+pub mod ml_kem;
 
 pub use error::CryptoError;
 pub use jwk::{ECParams, JWK, OctectParams, Params};

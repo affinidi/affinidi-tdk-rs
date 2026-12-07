@@ -45,6 +45,12 @@ pub enum KeyType {
     /// Unrecognised or unsupported key type. Produced by parsing paths
     /// on unknown curve identifiers; should never be constructed directly.
     Unknown,
+    // Declared after `Unknown` so existing discriminants do not move.
+    /// ML-KEM-768 (FIPS 203) — post-quantum key encapsulation. Not an ECDH
+    /// curve: classical DIDComm key selection skips it, and only the opt-in
+    /// hybrid envelope uses it, beside a classical key-agreement key.
+    #[cfg(feature = "ml-kem")]
+    MlKem768,
 }
 
 impl TryFrom<&str> for KeyType {
@@ -67,6 +73,8 @@ impl TryFrom<&str> for KeyType {
             "ML-DSA-87" => Ok(KeyType::MlDsa87),
             #[cfg(feature = "slh-dsa")]
             "SLH-DSA-SHA2-128s" => Ok(KeyType::SlhDsaSha2_128s),
+            #[cfg(feature = "ml-kem")]
+            "ML-KEM-768" => Ok(KeyType::MlKem768),
             _ => Err(CryptoError::UnsupportedKeyType(value.to_string())),
         }
     }
@@ -90,6 +98,8 @@ impl fmt::Display for KeyType {
             KeyType::MlDsa87 => write!(f, "ML-DSA-87"),
             #[cfg(feature = "slh-dsa")]
             KeyType::SlhDsaSha2_128s => write!(f, "SLH-DSA-SHA2-128s"),
+            #[cfg(feature = "ml-kem")]
+            KeyType::MlKem768 => write!(f, "ML-KEM-768"),
             KeyType::Unknown => write!(f, "Unknown"),
         }
     }
@@ -131,6 +141,9 @@ impl KeyType {
             KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => None,
             #[cfg(feature = "slh-dsa")]
             KeyType::SlhDsaSha2_128s => None,
+            // A KEM, not an ECDH curve: only the hybrid envelope uses it.
+            #[cfg(feature = "ml-kem")]
+            KeyType::MlKem768 => None,
         }
     }
 }

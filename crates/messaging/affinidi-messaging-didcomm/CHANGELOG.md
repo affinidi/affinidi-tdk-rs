@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.17.1] - 2026-12-07
+
+Opt-in hybrid post-quantum envelopes and ML-DSA-65 signatures, behind a new `post-quantum` feature
+
+An Affinidi extension, outside DIDComm v2.1. Classical envelopes are
+byte-for-byte unchanged, and no public type changes shape.
+
+- **Added: `jwe::encrypt::{authcrypt_pq, anoncrypt_pq, PqRecipient}`.** Each
+  recipient is wrapped with X25519 *and* ML-KEM-768 (`alg`
+  `ECDH-1PU+MLKEM768+A256KW` / `ECDH-ES+MLKEM768+A256KW`, `enc` unchanged
+  `A256CBC-HS512`). The recipient entry carries `pq_kid` and `ek` (the
+  ML-KEM ciphertext). Sender authentication stays X25519 ECDH-1PU.
+- **Added: `jwe::decrypt::{decrypt_bound_pq, recipient_pq_kid}` and
+  `DecryptedJwe::is_post_quantum`.** `decrypt_bound_pq` opens hybrid and
+  classical envelopes, with `decrypt_bound`'s sender binding. `decrypt_bound`
+  refuses a hybrid envelope (it has no ML-KEM key), and without the feature a
+  hybrid `alg` is `UnsupportedAlgorithm`.
+- **Added: `jws::sign::{sign_ml_dsa_65, ALG_ML_DSA_65}` and
+  `jws::verify::verify_ml_dsa_65_bound`**, with `verify_bound`'s kid binding.
+  `parse_jws` / `verify_bound` still accept only 64-byte signatures, so they
+  refuse an ML-DSA-65 JWS as before.
+- **Added: `jwe::envelope::{ALG_AUTHCRYPT_PQ, ALG_ANONCRYPT_PQ,
+  PQ_HYBRID_PROFILE, is_post_quantum_alg}`**; `authcrypt_sender_kid` accepts
+  the hybrid authcrypt `alg`.
+- A hybrid envelope parsed into the public `Jwe` type loses `pq_kid` and `ek`:
+  forward it as the string it arrived as.
+- Added the `pq_vs_classical` criterion bench and the `pq_sizes` example.
+- Requires affinidi-crypto 0.5.1.
+
 ## [0.17.0] - 2026-12-02
 
 the deprecated unbound unpack / decrypt / verify entry points are gone (#1200)

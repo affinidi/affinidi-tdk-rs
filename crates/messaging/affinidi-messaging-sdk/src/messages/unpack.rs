@@ -207,6 +207,8 @@ impl SharedState {
         let mut encrypted_to_kids: Vec<String> = Vec::new();
         let mut signers: Vec<String> = Vec::new();
         let mut unverified_signers: Vec<String> = Vec::new();
+        // Every encryption layer so far was hybrid post-quantum.
+        let mut all_layers_pq = true;
 
         loop {
             let value: serde_json::Value = serde_json::from_str(&current).map_err(|e| {
@@ -229,9 +231,10 @@ impl SharedState {
 
             if is_jwe {
                 // JWE — decrypt one encryption layer.
-                let (plaintext, kind, skid, recipient_kid) =
+                let (plaintext, kind, skid, recipient_kid, post_quantum) =
                     self.decrypt_layer(&current, &value, policy, budget).await?;
                 encrypted = true;
+                all_layers_pq &= post_quantum;
                 if kind == EncLayerKind::Authcrypt {
                     authenticated = true;
                     // The first (outermost) authcrypt layer sets the sender
@@ -280,6 +283,7 @@ impl SharedState {
                     signers,
                     unverified_signers,
                     sha256_hash: sha256_hash.to_string(),
+                    post_quantum: encrypted && all_layers_pq,
                     ..Default::default()
                 };
                 return Ok((msg, metadata, layers));
@@ -296,14 +300,15 @@ impl SharedState {
     /// Decrypt a single JWE encryption layer, returning the decrypted payload
     /// (as a UTF-8 string, which may itself be another envelope), the layer's
     /// authentication kind, the authcrypt sender `skid` (`None` for anoncrypt),
-    /// and the recipient `kid` that decrypted it.
+    /// the recipient `kid` that decrypted it, and whether the layer was a
+    /// hybrid post-quantum envelope.
     async fn decrypt_layer(
         &self,
         jwe_str: &str,
         value: &serde_json::Value,
         policy: &UnpackPolicy,
         budget: &mut usize,
-    ) -> Result<(String, EncLayerKind, Option<String>, String), ATMError> {
+    ) -> Result<(String, EncLayerKind, Option<String>, String, bool), ATMError> {
         use affinidi_crypto::jose::key_agreement::PrivateKeyAgreement;
         use affinidi_messaging_didcomm::jwe::decrypt::{
             SenderKey, authcrypt_sender_kid, decrypt_bound,
@@ -370,10 +375,35 @@ impl SharedState {
             .zip(sender_public.as_ref())
             .map(|(kid, public)| SenderKey::new(kid, public));
 
-        let decrypted = decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender)
-            .map_err(|e| {
+        // A hybrid post-quantum envelope names this recipient's ML-KEM-768
+        // key (`pq_kid`); load exactly that secret. A classical envelope has
+        // none and decrypts as before.
+        #[cfg(feature = "post-quantum")]
+        let decrypted = {
+            use affinidi_messaging_didcomm::jwe::decrypt::{decrypt_bound_pq, recipient_pq_kid};
+            let pq_kid = recipient_pq_kid(jwe_str, &recipient_kid_str).map_err(|e| {
                 ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
             })?;
+            match pq_kid {
+                Some(pq_kid) => {
+                    let pq_private = self.ml_kem_secret(&pq_kid).await?;
+                    decrypt_bound_pq(
+                        jwe_str,
+                        &recipient_kid_str,
+                        &recipient_private,
+                        &pq_private,
+                        sender,
+                    )
+                }
+                None => decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender),
+            }
+        };
+        #[cfg(not(feature = "post-quantum"))]
+        let decrypted = decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender);
+        let decrypted = decrypted.map_err(|e| {
+            ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
+        })?;
+        let post_quantum = decrypted.is_post_quantum();
         if decrypted.sender_kid != skid {
             return Err(ATMError::DidcommError(
                 "Couldn't unpack incoming message".into(),
@@ -396,7 +426,34 @@ impl SharedState {
             kind,
             decrypted.sender_kid,
             decrypted.recipient_kid,
+            post_quantum,
         ))
+    }
+
+    /// The ML-KEM-768 private key held for `pq_kid`, for a hybrid
+    /// post-quantum envelope addressed to us.
+    #[cfg(feature = "post-quantum")]
+    async fn ml_kem_secret(
+        &self,
+        pq_kid: &str,
+    ) -> Result<affinidi_crypto::ml_kem::MlKem768PrivateKey, ATMError> {
+        let refuse = |why: &str| {
+            ATMError::DidcommError(
+                "Couldn't unpack incoming message".into(),
+                format!("post-quantum envelope: {why}"),
+            )
+        };
+        let secret = self
+            .tdk_common
+            .secrets_resolver()
+            .get_secret(pq_kid)
+            .await
+            .ok_or_else(|| refuse("no local ML-KEM-768 secret for the recipient's PQ key"))?;
+        if secret.get_key_type() != affinidi_crypto::KeyType::MlKem768 {
+            return Err(refuse("the recipient's PQ key is not an ML-KEM-768 key"));
+        }
+        affinidi_crypto::ml_kem::MlKem768PrivateKey::from_bytes(secret.get_private_bytes())
+            .map_err(|_| refuse("the local ML-KEM-768 secret is unusable"))
     }
 
     /// Resolve the key-agreement public key an authcrypt `skid` names.

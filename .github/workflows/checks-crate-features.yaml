@@ -54,7 +54,11 @@ jobs:
           - crate: affinidi-tsp
             features: pq
           - crate: affinidi-crypto
-            features: post-quantum,slh-dsa
+            features: post-quantum,slh-dsa,jose
+          - crate: affinidi-secrets-resolver
+            features: post-quantum
+          - crate: affinidi-did-common
+            features: post-quantum
           - crate: affinidi-mdoc
             features: es384,mdl
     steps:

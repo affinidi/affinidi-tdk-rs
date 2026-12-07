@@ -1,0 +1,288 @@
+//! Hybrid post-quantum envelope (ECDH + ML-KEM-768) and ML-DSA-65 JWS.
+#![cfg(feature = "post-quantum")]
+
+use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
+use affinidi_crypto::ml_kem::MlKem768PrivateKey;
+use affinidi_messaging_didcomm::DIDCommError;
+use affinidi_messaging_didcomm::jwe::decrypt::{
+    SenderKey, authcrypt_sender_kid, decrypt_bound, decrypt_bound_pq, recipient_pq_kid,
+};
+use affinidi_messaging_didcomm::jwe::encrypt::{self, PqRecipient};
+use affinidi_messaging_didcomm::jwe::envelope::{
+    ALG_ANONCRYPT_PQ, ALG_AUTHCRYPT_PQ, Jwe, ProtectedHeader,
+};
+use affinidi_messaging_didcomm::jws::sign;
+use affinidi_messaging_didcomm::jws::verify::{
+    SignerKey, VerifyKey, verify_bound, verify_ml_dsa_65_bound,
+};
+use base64ct::{Base64UrlUnpadded, Encoding};
+
+const ALICE: &str = "did:example:alice#key-x25519";
+const BOB: &str = "did:example:bob#key-x25519";
+const BOB_PQ: &str = "did:example:bob#key-mlkem768";
+
+struct Party {
+    ka: PrivateKeyAgreement,
+    pq: MlKem768PrivateKey,
+}
+
+fn party() -> Party {
+    Party {
+        ka: PrivateKeyAgreement::generate(Curve::X25519),
+        pq: MlKem768PrivateKey::generate(),
+    }
+}
+
+fn header(jwe: &str) -> ProtectedHeader {
+    let jwe: Jwe = serde_json::from_str(jwe).unwrap();
+    ProtectedHeader::from_base64url(&jwe.protected).unwrap()
+}
+
+#[test]
+fn authcrypt_pq_round_trip() {
+    let alice = party();
+    let bob = party();
+    let (bob_pub, bob_pq_pub) = (bob.ka.public_key(), bob.pq.public_key());
+
+    let jwe = encrypt::authcrypt_pq(
+        b"quantum-safe hello",
+        ALICE,
+        &alice.ka,
+        &[PqRecipient {
+            kid: BOB,
+            public: &bob_pub,
+            pq_kid: BOB_PQ,
+            pq_public: &bob_pq_pub,
+        }],
+    )
+    .unwrap();
+
+    assert_eq!(header(&jwe).alg, ALG_AUTHCRYPT_PQ);
+    assert_eq!(authcrypt_sender_kid(&jwe).unwrap().as_deref(), Some(ALICE));
+    assert_eq!(
+        recipient_pq_kid(&jwe, BOB).unwrap().as_deref(),
+        Some(BOB_PQ)
+    );
+
+    let alice_pub = alice.ka.public_key();
+    let out = decrypt_bound_pq(
+        &jwe,
+        BOB,
+        &bob.ka,
+        &bob.pq,
+        Some(SenderKey::new(ALICE, &alice_pub)),
+    )
+    .unwrap();
+    assert_eq!(out.plaintext, b"quantum-safe hello");
+    assert!(out.authenticated);
+    assert!(out.is_post_quantum());
+    assert_eq!(out.sender_kid.as_deref(), Some(ALICE));
+}
+
+#[test]
+fn anoncrypt_pq_round_trip_multi_recipient() {
+    let bob = party();
+    let carol = party();
+    let (bp, bq) = (bob.ka.public_key(), bob.pq.public_key());
+    let (cp, cq) = (carol.ka.public_key(), carol.pq.public_key());
+
+    let jwe = encrypt::anoncrypt_pq(
+        b"to both",
+        &[
+            PqRecipient {
+                kid: BOB,
+                public: &bp,
+                pq_kid: BOB_PQ,
+                pq_public: &bq,
+            },
+            PqRecipient {
+                kid: "did:example:carol#x",
+                public: &cp,
+                pq_kid: "did:example:carol#pq",
+                pq_public: &cq,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(header(&jwe).alg, ALG_ANONCRYPT_PQ);
+    assert_eq!(authcrypt_sender_kid(&jwe).unwrap(), None);
+
+    for (kid, p) in [(BOB, &bob), ("did:example:carol#x", &carol)] {
+        let out = decrypt_bound_pq(&jwe, kid, &p.ka, &p.pq, None).unwrap();
+        assert_eq!(out.plaintext, b"to both");
+        assert!(!out.authenticated);
+        assert!(out.is_post_quantum());
+    }
+}
+
+#[test]
+fn classical_envelopes_carry_no_pq_fields_and_still_decrypt_through_the_pq_entry_point() {
+    let bob = party();
+    let jwe = encrypt::anoncrypt(b"classic", &[(BOB, &bob.ka.public_key())]).unwrap();
+    assert!(!jwe.contains("pq_kid") && !jwe.contains("\"ek\""));
+    assert_eq!(recipient_pq_kid(&jwe, BOB).unwrap(), None);
+
+    let out = decrypt_bound_pq(&jwe, BOB, &bob.ka, &bob.pq, None).unwrap();
+    assert_eq!(out.plaintext, b"classic");
+    assert!(!out.is_post_quantum());
+}
+
+fn bob_pq_anoncrypt(bob: &Party) -> String {
+    let (bp, bq) = (bob.ka.public_key(), bob.pq.public_key());
+    encrypt::anoncrypt_pq(
+        b"secret",
+        &[PqRecipient {
+            kid: BOB,
+            public: &bp,
+            pq_kid: BOB_PQ,
+            pq_public: &bq,
+        }],
+    )
+    .unwrap()
+}
+
+#[test]
+fn pq_envelope_without_the_ml_kem_key_is_refused() {
+    let bob = party();
+    let jwe = bob_pq_anoncrypt(&bob);
+    let Err(err) = decrypt_bound(&jwe, BOB, &bob.ka, None) else {
+        panic!("decrypted without the ML-KEM key")
+    };
+    assert!(matches!(err, DIDCommError::KeyAgreement(_)), "{err:?}");
+}
+
+#[test]
+fn the_classical_key_alone_cannot_open_a_pq_envelope() {
+    // Breaking X25519 is not enough: the wrong ML-KEM key gives a different
+    // shared secret and the key unwrap fails.
+    let bob = party();
+    let jwe = bob_pq_anoncrypt(&bob);
+    let mallory_pq = MlKem768PrivateKey::generate();
+    assert!(decrypt_bound_pq(&jwe, BOB, &bob.ka, &mallory_pq, None).is_err());
+}
+
+#[test]
+fn the_ml_kem_key_alone_cannot_open_a_pq_envelope() {
+    let bob = party();
+    let jwe = bob_pq_anoncrypt(&bob);
+    let wrong_ka = PrivateKeyAgreement::generate(Curve::X25519);
+    assert!(decrypt_bound_pq(&jwe, BOB, &wrong_ka, &bob.pq, None).is_err());
+}
+
+fn tamper_recipient(jwe: &str, f: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(jwe).unwrap();
+    f(&mut v["recipients"][0]["header"]);
+    v.to_string()
+}
+
+#[test]
+fn tampered_or_missing_ml_kem_ciphertext_is_refused() {
+    let bob = party();
+    let jwe = bob_pq_anoncrypt(&bob);
+
+    let flipped = tamper_recipient(&jwe, |h| {
+        let mut ct = Base64UrlUnpadded::decode_vec(h["ek"].as_str().unwrap()).unwrap();
+        ct[10] ^= 1;
+        h["ek"] = Base64UrlUnpadded::encode_string(&ct).into();
+    });
+    assert!(decrypt_bound_pq(&flipped, BOB, &bob.ka, &bob.pq, None).is_err());
+
+    let truncated = tamper_recipient(&jwe, |h| h["ek"] = "AAAA".into());
+    assert!(decrypt_bound_pq(&truncated, BOB, &bob.ka, &bob.pq, None).is_err());
+
+    let missing = tamper_recipient(&jwe, |h| {
+        h.as_object_mut().unwrap().remove("ek");
+    });
+    assert!(decrypt_bound_pq(&missing, BOB, &bob.ka, &bob.pq, None).is_err());
+}
+
+#[test]
+fn pq_authcrypt_enforces_sender_binding() {
+    let alice = party();
+    let bob = party();
+    let mallory = party();
+    let (bp, bq) = (bob.ka.public_key(), bob.pq.public_key());
+    let jwe = encrypt::authcrypt_pq(
+        b"from alice",
+        ALICE,
+        &alice.ka,
+        &[PqRecipient {
+            kid: BOB,
+            public: &bp,
+            pq_kid: BOB_PQ,
+            pq_public: &bq,
+        }],
+    )
+    .unwrap();
+
+    // No sender key supplied.
+    let Err(err) = decrypt_bound_pq(&jwe, BOB, &bob.ka, &bob.pq, None) else {
+        panic!("decrypted without a sender key")
+    };
+    assert!(matches!(err, DIDCommError::SenderKeyBinding(_)), "{err:?}");
+
+    // A key resolved for someone else.
+    let mp = mallory.ka.public_key();
+    let Err(err) = decrypt_bound_pq(
+        &jwe,
+        BOB,
+        &bob.ka,
+        &bob.pq,
+        Some(SenderKey::new("did:example:mallory#k", &mp)),
+    ) else {
+        panic!("decrypted under another sender's key")
+    };
+    assert!(matches!(err, DIDCommError::SenderKeyBinding(_)), "{err:?}");
+
+    // The right kid but the wrong key fails the unwrap.
+    assert!(
+        decrypt_bound_pq(
+            &jwe,
+            BOB,
+            &bob.ka,
+            &bob.pq,
+            Some(SenderKey::new(ALICE, &mp))
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn ml_dsa_65_jws_round_trip_and_alg_binding() {
+    const KID: &str = "did:example:alice#mldsa";
+    let kp = affinidi_crypto::ml_dsa::generate_ml_dsa_65(None);
+    let seed: [u8; 32] = kp.private_bytes.as_slice().try_into().unwrap();
+    let jws = sign::sign_ml_dsa_65(b"{\"type\":\"pq\"}", KID, &seed).unwrap();
+
+    let verified = verify_ml_dsa_65_bound(&jws, KID, &kp.public_bytes).unwrap();
+    assert_eq!(verified.payload, b"{\"type\":\"pq\"}");
+    assert_eq!(verified.signer_kid.as_deref(), Some(KID));
+
+    // Another signer's kid is refused before any verification.
+    let Err(err) = verify_ml_dsa_65_bound(&jws, "did:example:mallory#k", &kp.public_bytes) else {
+        panic!("verified for another kid")
+    };
+    assert!(matches!(err, DIDCommError::SignerKeyBinding(_)), "{err:?}");
+
+    // Another ML-DSA key does not verify it.
+    let other = affinidi_crypto::ml_dsa::generate_ml_dsa_65(None);
+    assert!(verify_ml_dsa_65_bound(&jws, KID, &other.public_bytes).is_err());
+
+    // The classical verifier refuses it: its signature is not 64 bytes.
+    let ed = VerifyKey::Ed25519([0u8; 32]);
+    assert!(verify_bound(&jws, SignerKey::new(KID, &ed)).is_err());
+}
+
+#[test]
+fn the_ml_dsa_verifier_refuses_a_classical_signature() {
+    const KID: &str = "did:example:alice#ed";
+    let jws = sign::sign_ed25519(b"{}", KID, &[7u8; 32]).unwrap();
+    let ml = affinidi_crypto::ml_dsa::generate_ml_dsa_65(None);
+    let Err(err) = verify_ml_dsa_65_bound(&jws, KID, &ml.public_bytes) else {
+        panic!("accepted an EdDSA signature as ML-DSA-65")
+    };
+    assert!(
+        matches!(err, DIDCommError::UnsupportedAlgorithm(_)),
+        "{err:?}"
+    );
+}

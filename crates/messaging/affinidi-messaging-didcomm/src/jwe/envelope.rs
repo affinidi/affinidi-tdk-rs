@@ -12,6 +12,24 @@ pub const ALG_AUTHCRYPT: &str = "ECDH-1PU+A256KW";
 /// JOSE `alg` for DIDComm anoncrypt.
 pub const ALG_ANONCRYPT: &str = "ECDH-ES+A256KW";
 
+/// JOSE `alg` for hybrid post-quantum authcrypt (ECDH-1PU + ML-KEM-768).
+///
+/// An Affinidi extension, not part of DIDComm v2.1: sent only to recipients
+/// whose DID document advertises an ML-KEM-768 key and the
+/// [`PQ_HYBRID_PROFILE`] accept profile. Every other message keeps the
+/// standard `alg` values above.
+pub const ALG_AUTHCRYPT_PQ: &str = "ECDH-1PU+MLKEM768+A256KW";
+/// JOSE `alg` for hybrid post-quantum anoncrypt (ECDH-ES + ML-KEM-768).
+pub const ALG_ANONCRYPT_PQ: &str = "ECDH-ES+MLKEM768+A256KW";
+/// The `accept` entry on a `DIDCommMessaging` service that says the
+/// endpoint opens hybrid post-quantum envelopes.
+pub const PQ_HYBRID_PROFILE: &str = "didcomm/v2;env=pq-hybrid";
+
+/// Whether `alg` is one of the hybrid post-quantum key-management algorithms.
+pub fn is_post_quantum_alg(alg: &str) -> bool {
+    alg == ALG_AUTHCRYPT_PQ || alg == ALG_ANONCRYPT_PQ
+}
+
 /// JWE in JSON Serialization (General form).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Jwe {
@@ -60,8 +78,8 @@ impl ProtectedHeader {
         })
     }
 
-    /// The sender key id of an authcrypt (ECDH-1PU) header, `None` for any
-    /// other `alg`.
+    /// The sender key id of an authcrypt (ECDH-1PU, classical or hybrid
+    /// post-quantum) header, `None` for any other `alg`.
     ///
     /// For ECDH-1PU the header must carry both `skid` and `apu`, `skid` must be
     /// a DID URL with a `#fragment` naming one key, and `apu` must be exactly
@@ -70,7 +88,7 @@ impl ProtectedHeader {
     /// header where they differ names two senders and is refused with
     /// [`DIDCommError::SenderKeyBinding`].
     pub fn authcrypt_sender_kid(&self) -> Result<Option<&str>, DIDCommError> {
-        if self.alg != ALG_AUTHCRYPT {
+        if self.alg != ALG_AUTHCRYPT && self.alg != ALG_AUTHCRYPT_PQ {
             return Ok(None);
         }
         let skid = self.skid.as_deref().ok_or_else(|| {
@@ -112,4 +130,39 @@ pub struct Recipient {
 pub struct PerRecipientHeader {
     /// Recipient KID as DID URL
     pub kid: String,
+}
+
+/// The wire shape of a hybrid post-quantum JWE: [`Jwe`] whose per-recipient
+/// headers may also carry `pq_kid` and `ek`.
+///
+/// Crate-private so [`Jwe`] and [`PerRecipientHeader`] keep their public
+/// shape. A hybrid envelope parsed into [`Jwe`] loses `pq_kid` and `ek`, so
+/// one is forwarded as the string it arrived as, never re-serialized.
+/// Decryption reads every envelope through this type: for a classical
+/// envelope the two fields are `None`.
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct HybridJwe {
+    pub protected: String,
+    pub recipients: Vec<HybridRecipient>,
+    pub iv: String,
+    pub ciphertext: String,
+    pub tag: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct HybridRecipient {
+    pub header: HybridRecipientHeader,
+    pub encrypted_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct HybridRecipientHeader {
+    /// Recipient KID as DID URL (the classical key-agreement key).
+    pub kid: String,
+    /// Hybrid envelopes only: the recipient's ML-KEM-768 key id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kid: Option<String>,
+    /// Hybrid envelopes only: BASE64URL(ML-KEM-768 ciphertext), 1088 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ek: Option<String>,
 }

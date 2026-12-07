@@ -1,5 +1,15 @@
 # Affinidi Encoding Changelog
 
+## [0.2.1] - 2026-12-07
+
+Multicodec constants for ML-KEM-768 keys
+
+- **Added: `ML_KEM_768_PUB` (`0x120c`), `ML_KEM_768_PRIV` (`0x1314`) and
+  `ML_KEM_768_PUB_LEN` (1184)**, the registry's `mlkem-768-pub` and
+  `mlkem-768-priv` (draft) code points, for the opt-in hybrid post-quantum
+  DIDComm envelope. They are constants only: `Codec` gains no variant, so
+  `Codec::from_u64(0x120c)` is still `Codec::Unknown(0x120c)`.
+
 ## [0.2.0] - 2026-11-17
 
 `MultiEncoded` loses its no-op `Zeroize` / `ZeroizeOnDrop` impls (#1143)

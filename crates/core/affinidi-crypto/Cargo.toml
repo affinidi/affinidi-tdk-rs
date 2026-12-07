@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-crypto"
-version = "0.5.0"
+version = "0.5.1"
 description = "Cryptographic primitives and JWK types for Affinidi TDK"
 edition.workspace = true
 authors.workspace = true
@@ -22,8 +22,11 @@ ed25519 = ["dep:ed25519-dalek"]
 # Post-quantum cryptography (experimental — W3C di-quantum-safe v0.3).
 # `post-quantum` is the umbrella flag; `ml-dsa` and `slh-dsa` can be enabled
 # individually. Off by default.
-post-quantum = ["ml-dsa", "slh-dsa"]
+post-quantum = ["ml-dsa", "slh-dsa", "ml-kem"]
 ml-dsa = ["dep:ml-dsa"]
+# ML-KEM-768 (FIPS 203) key encapsulation, for the opt-in hybrid PQ DIDComm
+# envelope. With `jose` it also adds `jose::hybrid`.
+ml-kem = ["dep:ml-kem"]
 slh-dsa = ["dep:slh-dsa"]
 # JOSE primitives (#327): ECDH-ES / ECDH-1PU Concat KDF, A256KW key wrap,
 # A256CBC-HS512 content encryption, EdDSA signing, and ECDH key agreement
@@ -52,6 +55,8 @@ hmac = { version = "0.13", optional = true }
 subtle = { version = "2", optional = true }
 ml-dsa = { version = "0.1.0", features = ["rand_core", "zeroize"], optional = true }
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"], optional = true }
+# Approved 2026-12-07 for PQ DIDComm; already in the workspace lockfile via hpke.
+ml-kem = { version = "0.3.2", features = ["zeroize"], optional = true }
 # rand 0.10 / rand_core 0.10 is shared by every primitive here (dalek 3,
 # RustCrypto 0.14 curves, ml-dsa, slh-dsa via `signature` v3).
 rand_10 = { package = "rand", version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng", "thread_rng"] }

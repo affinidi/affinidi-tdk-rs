@@ -1,0 +1,224 @@
+//! Opt-in hybrid post-quantum DIDComm through the SDK.
+//!
+//! Each party is a did:webvh served on loopback whose document lists an X25519
+//! key and, when it opts in, an ML-KEM-768 key in `keyAgreement` plus the
+//! `didcomm/v2;env=pq-hybrid` accept profile on its DIDCommMessaging service.
+//! `pack_encrypted` uses the hybrid envelope only when the documents opt in
+//! (both for authcrypt, the recipient for anoncrypt) and standard DIDComm v2.1
+//! otherwise; `unpack` reports which one it opened.
+#![cfg(feature = "post-quantum")]
+
+use std::sync::Arc;
+
+use affinidi_did_resolver_cache_sdk::{
+    DIDCacheClient, config::DIDCacheConfigBuilder, network_resolvers::HostPolicy,
+};
+use affinidi_messaging_didcomm::jwe::envelope::{
+    ALG_ANONCRYPT_PQ, ALG_AUTHCRYPT_PQ, Jwe, ProtectedHeader,
+};
+use affinidi_messaging_didcomm::message::Message;
+use affinidi_messaging_sdk::ATM;
+use affinidi_messaging_sdk::config::{ATMConfig, UnpackPolicy};
+use affinidi_messaging_sdk::messages::wrapping::MessageWrappingType;
+use affinidi_secrets_resolver::SecretsResolver;
+use affinidi_secrets_resolver::secrets::Secret;
+use affinidi_tdk_common::TDKSharedState;
+use affinidi_tdk_common::config::TDKConfig;
+use didwebvh_rs::{DIDWebVHState, Multibase, log_entry::LogEntryMethods, parameters::Parameters};
+use serde_json::json;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+/// Serves `body` as `did.jsonl` to every request on a loopback port.
+async fn serve(listener: TcpListener, body: String) {
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let body = body.clone();
+        tokio::spawn(async move {
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/jsonl\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+    }
+}
+
+/// How far a party opts in to hybrid post-quantum DIDComm.
+#[derive(Clone, Copy)]
+enum OptIn {
+    /// ML-KEM-768 key and the pq-hybrid accept profile.
+    Full,
+    /// ML-KEM-768 key but no accept profile: not opted in.
+    KeyOnly,
+    /// Neither: a classical DIDComm v2.1 party.
+    None,
+}
+
+struct Party {
+    did: String,
+    atm: ATM,
+}
+
+/// A did:webvh party on loopback, with its secrets loaded into its own ATM.
+async fn party(opt_in: OptIn) -> Party {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut update_key = Secret::generate_ed25519(None, None);
+    let update_pk = update_key.get_public_keymultibase().unwrap();
+    update_key.id = format!("did:key:{update_pk}#{update_pk}");
+    let mut x25519 = Secret::generate_x25519(None, None).unwrap();
+    let mut mlkem = Secret::generate_ml_kem_768(None, None);
+
+    let template = format!("did:webvh:{{SCID}}:localhost%3A{port}");
+    let mut methods = vec![json!({
+        "id": format!("{template}#key-1"),
+        "type": "Multikey",
+        "publicKeyMultibase": x25519.get_public_keymultibase().unwrap(),
+        "controller": template
+    })];
+    let mut key_agreement = vec![json!(format!("{template}#key-1"))];
+    if !matches!(opt_in, OptIn::None) {
+        methods.push(json!({
+            "id": format!("{template}#key-pq"),
+            "type": "Multikey",
+            "publicKeyMultibase": mlkem.get_public_keymultibase().unwrap(),
+            "controller": template
+        }));
+        key_agreement.push(json!(format!("{template}#key-pq")));
+    }
+    let accept = match opt_in {
+        OptIn::Full => json!(["didcomm/v2;env=pq-hybrid", "didcomm/v2"]),
+        _ => json!(["didcomm/v2"]),
+    };
+    let doc = json!({
+        "id": template,
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "verificationMethod": methods,
+        "keyAgreement": key_agreement,
+        "service": [{
+            "id": format!("{template}#didcomm"),
+            "type": "DIDCommMessaging",
+            "serviceEndpoint": { "uri": "https://example.com/didcomm", "accept": accept }
+        }],
+    });
+    let params = Parameters {
+        update_keys: Some(Arc::new(vec![Multibase::new(update_pk)])),
+        portable: Some(false),
+        ..Default::default()
+    };
+    let mut state = DIDWebVHState::default();
+    state
+        .create_log_entry(None, &doc, &params, &update_key)
+        .await
+        .unwrap();
+    let jsonl = state
+        .log_entries()
+        .iter()
+        .map(|entry| serde_json::to_string(&entry.log_entry).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    tokio::spawn(serve(listener, jsonl));
+
+    let did = state.log_entries()[0].log_entry.get_did_document().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    x25519.id = format!("{did}#key-1");
+    mlkem.id = format!("{did}#key-pq");
+
+    let resolver = DIDCacheClient::new(
+        DIDCacheConfigBuilder::default()
+            .with_host_policy(HostPolicy::AllowPrivate)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let tdk_config = TDKConfig::builder()
+        .with_load_environment(false)
+        .with_did_resolver(resolver)
+        .build()
+        .unwrap();
+    let tdk = Arc::new(TDKSharedState::new(tdk_config).await.unwrap());
+    tdk.secrets_resolver().insert(x25519).await;
+    tdk.secrets_resolver().insert(mlkem).await;
+    // Accept anonymous envelopes too, so anoncrypt can be exercised.
+    let mut policy = UnpackPolicy::default();
+    policy
+        .expected
+        .push(MessageWrappingType::AnoncryptPlaintext);
+    let config = ATMConfig::builder()
+        .with_unpack_policy(policy)
+        .build()
+        .unwrap();
+    let atm = ATM::new(config, tdk).await.unwrap();
+    Party { did, atm }
+}
+
+fn alg(packed: &str) -> String {
+    let jwe: Jwe = serde_json::from_str(packed).unwrap();
+    ProtectedHeader::from_base64url(&jwe.protected).unwrap().alg
+}
+
+async fn send(from: &Party, to: &Party, authcrypt: bool) -> (String, bool, bool) {
+    let mut message = Message::build("m-1", "example/v1", json!({"k": 1}));
+    if authcrypt {
+        message = message.from(from.did.clone());
+    }
+    let message = message.to(to.did.clone()).finalize();
+    let (packed, _) = from
+        .atm
+        .pack_encrypted(
+            &message,
+            &to.did,
+            authcrypt.then_some(from.did.as_str()),
+            None,
+        )
+        .await
+        .expect("packs");
+    let (received, meta) = to.atm.unpack(&packed).await.expect("unpacks");
+    assert_eq!(received.body, json!({"k": 1}));
+    (alg(&packed), meta.authenticated, meta.post_quantum)
+}
+
+#[tokio::test]
+async fn authcrypt_is_hybrid_when_both_documents_opt_in() {
+    let (alice, bob) = (party(OptIn::Full).await, party(OptIn::Full).await);
+    let (alg, authenticated, pq) = send(&alice, &bob, true).await;
+    assert_eq!(alg, ALG_AUTHCRYPT_PQ);
+    assert!(authenticated);
+    assert!(pq);
+}
+
+#[tokio::test]
+async fn anoncrypt_is_hybrid_when_the_recipient_opts_in() {
+    let (alice, bob) = (party(OptIn::None).await, party(OptIn::Full).await);
+    let (alg, authenticated, pq) = send(&alice, &bob, false).await;
+    assert_eq!(alg, ALG_ANONCRYPT_PQ);
+    assert!(!authenticated);
+    assert!(pq);
+}
+
+#[tokio::test]
+async fn authcrypt_stays_classical_unless_the_sender_also_opts_in() {
+    let (alice, bob) = (party(OptIn::None).await, party(OptIn::Full).await);
+    let (alg, authenticated, pq) = send(&alice, &bob, true).await;
+    assert_eq!(alg, "ECDH-1PU+A256KW");
+    assert!(authenticated);
+    assert!(!pq);
+}
+
+#[tokio::test]
+async fn an_ml_kem_key_without_the_accept_profile_is_not_an_opt_in() {
+    let (alice, bob) = (party(OptIn::Full).await, party(OptIn::KeyOnly).await);
+    let (alg, _, pq) = send(&alice, &bob, true).await;
+    assert_eq!(alg, "ECDH-1PU+A256KW");
+    assert!(!pq);
+    let (alg, _, pq) = send(&alice, &bob, false).await;
+    assert_eq!(alg, "ECDH-ES+A256KW");
+    assert!(!pq);
+}

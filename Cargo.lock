@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -114,6 +114,7 @@ dependencies = [
  "hmac 0.13.0",
  "k256",
  "ml-dsa",
+ "ml-kem",
  "p256",
  "p384",
  "p521",
@@ -182,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -367,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bs58",
  "serde",
@@ -508,14 +509,16 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
  "affinidi-messaging-core",
+ "affinidi-messaging-didcomm",
  "arbitrary",
  "async-trait",
  "base64ct",
+ "criterion",
  "ed25519-dalek",
  "k256",
  "p256",
@@ -619,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.54.2"
+version = "0.54.3"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -800,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -4281,6 +4284,7 @@ dependencies = [
  "hybrid-array",
  "kem",
  "module-lattice",
+ "pkcs8",
  "rand_core 0.10.1",
  "sha3 0.11.0",
  "zeroize",

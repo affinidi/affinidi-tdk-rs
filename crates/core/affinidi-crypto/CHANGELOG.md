@@ -1,5 +1,25 @@
 # Affinidi Crypto Changelog
 
+## [0.5.1] - 2026-12-07
+
+ML-KEM-768 and the hybrid post-quantum JOSE key derivation, behind a new `ml-kem` feature
+
+- **Added: the `ml-kem` feature** (in `post-quantum`), on the `ml-kem` 0.3
+  crate (FIPS 203).
+- **Added: `ml_kem`**: `generate_ml_kem_768`, `MlKem768PublicKey`
+  (`from_bytes` validates the key, `encapsulate`) and `MlKem768PrivateKey`
+  (from the 64-byte seed or the 2400-byte expanded key; `decapsulate` checks
+  the 1088-byte ciphertext length). Private keys are zeroized and their
+  `Debug` output is redacted.
+- **Added: `jose::hybrid`**, the KEK derivation of the
+  `ECDH-ES+MLKEM768+A256KW` and `ECDH-1PU+MLKEM768+A256KW` envelopes: the
+  ML-KEM shared secret is appended to the ECDH secret (`Z = Ze ‖ Zs ‖ K`,
+  NIST SP 800-56C r2) and SHA-256 of the ML-KEM ciphertext is bound into the
+  Concat KDF. Breaking either X25519 or ML-KEM alone does not recover the KEK.
+- **Added: `KeyType::MlKem768`** (`"ML-KEM-768"`). It is not a key-agreement
+  curve, so `key_agreement_curve()` is `None` and classical DIDComm never
+  selects it. It is declared after `Unknown` so no discriminant moves.
+
 ## [0.5.0] - 2026-12-02
 
 the pre-#322 ECDH-1PU KEK functions are gone (#1200)

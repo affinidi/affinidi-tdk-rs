@@ -127,12 +127,40 @@ impl SharedState {
                     None => sender_kid.to_string(),
                 };
 
-                let packed = pack::pack_encrypted_authcrypt(
-                    message,
-                    &sender_kid,
-                    sender_private,
-                    &[(pairing.recipient_kid, &pairing.recipient_pub)],
-                )
+                // Hybrid post-quantum authcrypt only when both DID documents
+                // opt in (an ML-KEM-768 key plus the pq-hybrid accept
+                // profile); otherwise standard DIDComm v2.1.
+                #[cfg(feature = "post-quantum")]
+                let pq = pq_pairing(&recipient_doc.doc, &recipient_ka_kids)
+                    .filter(|_| pq_pairing(&sender_doc.doc, &sender_ka_kids).is_some());
+                #[cfg(not(feature = "post-quantum"))]
+                let pq: Option<()> = None;
+
+                let packed = match pq {
+                    #[cfg(feature = "post-quantum")]
+                    Some((pq_kid, pq_pub)) => {
+                        debug!("pack_encrypted: hybrid post-quantum authcrypt to {pq_kid}");
+                        affinidi_messaging_didcomm::jwe::encrypt::authcrypt_pq(
+                            &message.to_json().map_err(|e| {
+                                ATMError::DidcommError("SDK".to_string(), e.to_string())
+                            })?,
+                            &sender_kid,
+                            sender_private,
+                            &[affinidi_messaging_didcomm::jwe::encrypt::PqRecipient {
+                                kid: pairing.recipient_kid,
+                                public: &pairing.recipient_pub,
+                                pq_kid,
+                                pq_public: &pq_pub,
+                            }],
+                        )
+                    }
+                    _ => pack::pack_encrypted_authcrypt(
+                        message,
+                        &sender_kid,
+                        sender_private,
+                        &[(pairing.recipient_kid, &pairing.recipient_pub)],
+                    ),
+                }
                 .map_err(|e| {
                     ATMError::DidcommError(
                         "SDK".to_string(),
@@ -157,14 +185,38 @@ impl SharedState {
                             ATMError::DidcommError("pack_encrypted".into(), e.to_string())
                         })?;
 
-                let packed =
-                    pack::pack_encrypted_anoncrypt(message, &[(recipient_kid, &recipient_pub)])
-                        .map_err(|e| {
-                            ATMError::DidcommError(
-                                "SDK".to_string(),
-                                format!("pack_encrypted() anoncrypt failed. Reason: {e}"),
-                            )
-                        })?;
+                // Anoncrypt has no sender, so the recipient opting in is enough.
+                #[cfg(feature = "post-quantum")]
+                let pq = pq_pairing(&recipient_doc.doc, &recipient_ka_kids);
+                #[cfg(not(feature = "post-quantum"))]
+                let pq: Option<()> = None;
+
+                let packed = match pq {
+                    #[cfg(feature = "post-quantum")]
+                    Some((pq_kid, pq_pub)) => {
+                        debug!("pack_encrypted: hybrid post-quantum anoncrypt to {pq_kid}");
+                        affinidi_messaging_didcomm::jwe::encrypt::anoncrypt_pq(
+                            &message.to_json().map_err(|e| {
+                                ATMError::DidcommError("SDK".to_string(), e.to_string())
+                            })?,
+                            &[affinidi_messaging_didcomm::jwe::encrypt::PqRecipient {
+                                kid: recipient_kid,
+                                public: &recipient_pub,
+                                pq_kid,
+                                pq_public: &pq_pub,
+                            }],
+                        )
+                    }
+                    _ => {
+                        pack::pack_encrypted_anoncrypt(message, &[(recipient_kid, &recipient_pub)])
+                    }
+                }
+                .map_err(|e| {
+                    ATMError::DidcommError(
+                        "SDK".to_string(),
+                        format!("pack_encrypted() anoncrypt failed. Reason: {e}"),
+                    )
+                })?;
 
                 let metadata = PackEncryptedMetadata {
                     from_kid: None,
@@ -178,4 +230,15 @@ impl SharedState {
         .instrument(_span)
         .await
     }
+}
+
+/// The ML-KEM-768 key a DID document opts in to hybrid post-quantum DIDComm
+/// with, or `None` when it does not (no ML-KEM key in `keyAgreement`, or no
+/// `didcomm/v2;env=pq-hybrid` accept profile).
+#[cfg(feature = "post-quantum")]
+fn pq_pairing<'a>(
+    doc: &affinidi_did_common::Document,
+    ka_kids: &[&'a str],
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKem768PublicKey)> {
+    affinidi_did_common::key_negotiation::recipient_pq_key(doc, ka_kids)
 }

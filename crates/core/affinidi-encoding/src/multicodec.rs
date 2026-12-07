@@ -51,6 +51,23 @@ pub const ML_DSA_87_PUB: u64 = 0x1212;
 pub const ML_DSA_87_PRIV_SEED: u64 = 0x131c;
 pub const SLH_DSA_SHA2_128S_PUB: u64 = 0x1220;
 
+// ML-KEM-768 (FIPS 203) public key, the post-quantum key-agreement key that
+// the opt-in hybrid DIDComm envelope encapsulates to. `draft` upstream like
+// the ML-DSA codes; verified 2026-12-07 against `table.csv` on master.
+//
+// These are plain constants, not `Codec` variants: `Codec` is exhaustive, so
+// a new variant would be a breaking change. They decode as
+// `Codec::Unknown(0x120c)`, which every caller that matches on the raw code
+// already handles.
+//
+// The registry's `mlkem-768-priv` (0x1314) is the 2400-byte expanded FIPS 203
+// decapsulation key; there is no seed code. Keys are generated from a 64-byte
+// seed but persisted in this expanded form.
+pub const ML_KEM_768_PUB: u64 = 0x120c;
+pub const ML_KEM_768_PRIV: u64 = 0x1314;
+/// Length of an ML-KEM-768 public (encapsulation) key, FIPS 203.
+pub const ML_KEM_768_PUB_LEN: usize = 1184;
+
 /// Known codec types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
@@ -375,6 +392,11 @@ mod tests {
 
         // SLH-DSA (FIPS 205). Only the SHA2-128s parameter set is implemented.
         assert_eq!(SLH_DSA_SHA2_128S_PUB, 0x1220, "slhdsa-sha2-128s-pub");
+
+        // ML-KEM-768 (FIPS 203), the PQ DIDComm key-agreement key.
+        assert_eq!(ML_KEM_768_PUB, 0x120c, "mlkem-768-pub");
+        assert_eq!(ML_KEM_768_PRIV, 0x1314, "mlkem-768-priv");
+        assert_eq!(Codec::from_u64(ML_KEM_768_PUB), Codec::Unknown(0x120c));
 
         // Key lengths are the algorithms' own, and are the cheap check that
         // catches a truncated key without any base64 reasoning.
