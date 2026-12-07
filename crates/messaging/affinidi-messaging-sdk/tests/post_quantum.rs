@@ -16,6 +16,7 @@ use affinidi_did_resolver_cache_sdk::{
 use affinidi_messaging_didcomm::jwe::envelope::{
     ALG_ANONCRYPT_PQ, ALG_AUTHCRYPT_PQ, Jwe, ProtectedHeader,
 };
+use affinidi_messaging_didcomm::jws::sign;
 use affinidi_messaging_didcomm::message::Message;
 use affinidi_messaging_sdk::ATM;
 use affinidi_messaging_sdk::config::{ATMConfig, UnpackPolicy};
@@ -61,6 +62,8 @@ enum OptIn {
 struct Party {
     did: String,
     atm: ATM,
+    /// ML-DSA-65 signing key (`#key-sig`, in `authentication`).
+    signing: Secret,
 }
 
 /// A did:webvh party on loopback, with its secrets loaded into its own ATM.
@@ -73,14 +76,23 @@ async fn party(opt_in: OptIn) -> Party {
     update_key.id = format!("did:key:{update_pk}#{update_pk}");
     let mut x25519 = Secret::generate_x25519(None, None).unwrap();
     let mut mlkem = Secret::generate_ml_kem_768(None, None);
+    let signing = Secret::generate_ml_dsa_65(None, None);
 
     let template = format!("did:webvh:{{SCID}}:localhost%3A{port}");
-    let mut methods = vec![json!({
-        "id": format!("{template}#key-1"),
-        "type": "Multikey",
-        "publicKeyMultibase": x25519.get_public_keymultibase().unwrap(),
-        "controller": template
-    })];
+    let mut methods = vec![
+        json!({
+            "id": format!("{template}#key-1"),
+            "type": "Multikey",
+            "publicKeyMultibase": x25519.get_public_keymultibase().unwrap(),
+            "controller": template
+        }),
+        json!({
+            "id": format!("{template}#key-sig"),
+            "type": "Multikey",
+            "publicKeyMultibase": signing.get_public_keymultibase().unwrap(),
+            "controller": template
+        }),
+    ];
     let mut key_agreement = vec![json!(format!("{template}#key-1"))];
     if !matches!(opt_in, OptIn::None) {
         methods.push(json!({
@@ -100,6 +112,7 @@ async fn party(opt_in: OptIn) -> Party {
         "@context": ["https://www.w3.org/ns/did/v1"],
         "verificationMethod": methods,
         "keyAgreement": key_agreement,
+        "authentication": [format!("{template}#key-sig")],
         "service": [{
             "id": format!("{template}#didcomm"),
             "type": "DIDCommMessaging",
@@ -146,17 +159,19 @@ async fn party(opt_in: OptIn) -> Party {
     let tdk = Arc::new(TDKSharedState::new(tdk_config).await.unwrap());
     tdk.secrets_resolver().insert(x25519).await;
     tdk.secrets_resolver().insert(mlkem).await;
-    // Accept anonymous envelopes too, so anoncrypt can be exercised.
+    // Accept anonymous and signed-only envelopes too, so anoncrypt and
+    // ML-DSA-65 signatures can be exercised.
     let mut policy = UnpackPolicy::default();
-    policy
-        .expected
-        .push(MessageWrappingType::AnoncryptPlaintext);
+    policy.expected.extend([
+        MessageWrappingType::AnoncryptPlaintext,
+        MessageWrappingType::SignedPlaintext,
+    ]);
     let config = ATMConfig::builder()
         .with_unpack_policy(policy)
         .build()
         .unwrap();
     let atm = ATM::new(config, tdk).await.unwrap();
-    Party { did, atm }
+    Party { did, atm, signing }
 }
 
 fn alg(packed: &str) -> String {
@@ -221,4 +236,27 @@ async fn an_ml_kem_key_without_the_accept_profile_is_not_an_opt_in() {
     let (alg, _, pq) = send(&alice, &bob, false).await;
     assert_eq!(alg, "ECDH-ES+A256KW");
     assert!(!pq);
+}
+
+#[tokio::test]
+async fn an_ml_dsa_65_signed_message_verifies_against_the_signer_document() {
+    let (alice, bob) = (party(OptIn::None).await, party(OptIn::None).await);
+    let kid = format!("{}#key-sig", alice.did);
+    let message = Message::build("m-2", "example/v1", json!({"k": 2}))
+        .from(alice.did.clone())
+        .to(bob.did.clone())
+        .finalize();
+    let seed: [u8; 32] = alice.signing.get_private_bytes().try_into().unwrap();
+    let jws = sign::sign_ml_dsa_65(&message.to_json().unwrap(), &kid, &seed).unwrap();
+
+    let (received, meta) = bob.atm.unpack(&jws).await.expect("verifies");
+    assert_eq!(received.body, json!({"k": 2}));
+    assert!(meta.non_repudiation);
+    assert_eq!(meta.signers, vec![kid.clone()]);
+
+    // Signed by another ML-DSA-65 key under alice's kid: refused.
+    let mallory = Secret::generate_ml_dsa_65(None, None);
+    let seed: [u8; 32] = mallory.get_private_bytes().try_into().unwrap();
+    let forged = sign::sign_ml_dsa_65(&message.to_json().unwrap(), &kid, &seed).unwrap();
+    assert!(bob.atm.unpack(&forged).await.is_err());
 }

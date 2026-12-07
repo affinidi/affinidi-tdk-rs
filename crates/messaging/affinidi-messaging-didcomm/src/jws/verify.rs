@@ -175,48 +175,88 @@ pub fn parse_jws(jws_str: &str) -> Result<ParsedJws, DIDCommError> {
 /// [`parse_jws`] with caller-chosen bounds. The signature count and payload
 /// length are checked before any signature entry is decoded.
 pub fn parse_jws_with_limits(jws_str: &str, limits: &JwsLimits) -> Result<ParsedJws, DIDCommError> {
-    let (payload, raw) = parse_jws_raw(jws_str, limits)?;
-    let signatures =
-        raw.into_iter()
-            .map(|sig| {
-                let signature: [u8; 64] = sig.signature.try_into().map_err(|_| {
-                    DIDCommError::InvalidMessage("signature must be 64 bytes".into())
-                })?;
-                Ok(ParsedSignature {
-                    kid: sig.kid,
-                    kid_from_protected: sig.kid_from_protected,
-                    alg: sig.alg,
-                    signing_input: sig.signing_input,
-                    signature,
-                })
-            })
-            .collect::<Result<Vec<_>, DIDCommError>>()?;
+    let parsed = parse_jws_any_with_limits(jws_str, limits)?;
+    let signatures = parsed
+        .signatures
+        .into_iter()
+        .map(AnyParsedSignature::into_classical)
+        .collect::<Result<Vec<_>, DIDCommError>>()?;
     Ok(ParsedJws {
-        payload,
+        payload: parsed.payload,
         signatures,
     })
 }
 
-/// Largest signature [`parse_jws_raw`] decodes, in bytes: above an ML-DSA-87
+/// Largest signature [`parse_jws_any_with_limits`] decodes, in bytes: above an ML-DSA-87
 /// signature (4627), so it bounds the per-signature allocation.
 const MAX_SIGNATURE_LEN: usize = 8192;
 
-/// A signature entry with its signature at whatever length it has: 64 bytes
-/// for EdDSA / ECDSA, 3309 for ML-DSA-65.
-struct RawSignature {
-    kid: Option<String>,
-    kid_from_protected: bool,
-    alg: String,
-    signing_input: Vec<u8>,
-    signature: Vec<u8>,
+/// A signature entry parsed but **not yet verified**, with its signature at
+/// whatever length it has: 64 bytes for EdDSA / ECDSA, 3309 for ML-DSA-65.
+///
+/// [`ParsedSignature`] with a variable-length signature, for a verifier that
+/// also accepts the opt-in post-quantum `alg`s. Its fields mean what
+/// [`ParsedSignature`]'s do, including the security note on
+/// `kid_from_protected`.
+#[non_exhaustive]
+pub struct AnyParsedSignature {
+    pub kid: Option<String>,
+    pub kid_from_protected: bool,
+    pub alg: String,
+    pub signing_input: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
-/// The parse shared by [`parse_jws_with_limits`] (which then requires 64-byte
-/// signatures) and the post-quantum verifier.
-fn parse_jws_raw(
+impl AnyParsedSignature {
+    /// [`Self::into_classical`] on a borrowed entry.
+    pub fn to_classical(&self) -> Result<ParsedSignature, DIDCommError> {
+        let signature: [u8; 64] = self
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| DIDCommError::InvalidMessage("signature must be 64 bytes".into()))?;
+        Ok(ParsedSignature {
+            kid: self.kid.clone(),
+            kid_from_protected: self.kid_from_protected,
+            alg: self.alg.clone(),
+            signing_input: self.signing_input.clone(),
+            signature,
+        })
+    }
+
+    /// This entry as a classical [`ParsedSignature`], for
+    /// [`verify_parsed_signature`]. Refused unless the signature is 64 bytes.
+    pub fn into_classical(self) -> Result<ParsedSignature, DIDCommError> {
+        let signature: [u8; 64] = self
+            .signature
+            .try_into()
+            .map_err(|_| DIDCommError::InvalidMessage("signature must be 64 bytes".into()))?;
+        Ok(ParsedSignature {
+            kid: self.kid,
+            kid_from_protected: self.kid_from_protected,
+            alg: self.alg,
+            signing_input: self.signing_input,
+            signature,
+        })
+    }
+}
+
+/// A JWS parsed into its payload and every (unverified) signature, at any
+/// signature length.
+pub struct AnyParsedJws {
+    /// The decoded JWS payload bytes (the signed DIDComm message).
+    pub payload: Vec<u8>,
+    /// Every signature entry, in wire order.
+    pub signatures: Vec<AnyParsedSignature>,
+}
+
+/// [`parse_jws_with_limits`] without its 64-byte signature requirement: a
+/// signature up to 8192 bytes is kept as it is. For a verifier that accepts
+/// ML-DSA-65 next to the classical `alg`s; [`parse_jws`] stays classical-only.
+pub fn parse_jws_any_with_limits(
     jws_str: &str,
     limits: &JwsLimits,
-) -> Result<(Vec<u8>, Vec<RawSignature>), DIDCommError> {
+) -> Result<AnyParsedJws, DIDCommError> {
     let jws: Jws = serde_json::from_str(jws_str)
         .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWS JSON: {e}")))?;
 
@@ -287,7 +327,7 @@ fn parse_jws_raw(
             .kid
             .or_else(|| sig_entry.header.as_ref().and_then(|h| h.kid.clone()));
 
-        signatures.push(RawSignature {
+        signatures.push(AnyParsedSignature {
             kid_from_protected: kid_from_protected && kid.is_some(),
             kid,
             alg: header.alg,
@@ -296,7 +336,29 @@ fn parse_jws_raw(
         });
     }
 
-    Ok((payload, signatures))
+    Ok(AnyParsedJws {
+        payload,
+        signatures,
+    })
+}
+
+/// Verify one [`AnyParsedSignature`] under a 1952-byte ML-DSA-65 verifying
+/// key. Its `alg` must be `ML-DSA-65`, else
+/// [`DIDCommError::UnsupportedAlgorithm`], so a classical signature cannot be
+/// checked under a post-quantum key or the reverse.
+#[cfg(feature = "post-quantum")]
+pub fn verify_ml_dsa_65_signature(
+    sig: &AnyParsedSignature,
+    public_key: &[u8],
+) -> Result<(), DIDCommError> {
+    if sig.alg != crate::jws::sign::ALG_ML_DSA_65 {
+        return Err(DIDCommError::UnsupportedAlgorithm(format!(
+            "signature alg '{}' is not ML-DSA-65",
+            sig.alg
+        )));
+    }
+    affinidi_crypto::ml_dsa::verify_ml_dsa_65(public_key, &sig.signing_input, &sig.signature)
+        .map_err(|e| DIDCommError::Verification(format!("ML-DSA-65: {e}")))
 }
 
 /// Verify the ML-DSA-65 signature `kid` made on a JWS, under the 1952-byte
@@ -313,27 +375,17 @@ pub fn verify_ml_dsa_65_bound(
     kid: &str,
     public_key: &[u8],
 ) -> Result<VerifiedJws, DIDCommError> {
-    let (payload, signatures) = parse_jws_raw(jws_str, &JwsLimits::default())?;
-    let signature = signatures
+    let parsed = parse_jws_any_with_limits(jws_str, &JwsLimits::default())?;
+    let signature = parsed
+        .signatures
         .iter()
         .find(|sig| sig.kid.as_deref() == Some(kid))
         .ok_or_else(|| {
             DIDCommError::SignerKeyBinding(format!("no signature in the JWS is by {kid}"))
         })?;
-    if signature.alg != crate::jws::sign::ALG_ML_DSA_65 {
-        return Err(DIDCommError::UnsupportedAlgorithm(format!(
-            "signature alg '{}' is not ML-DSA-65",
-            signature.alg
-        )));
-    }
-    affinidi_crypto::ml_dsa::verify_ml_dsa_65(
-        public_key,
-        &signature.signing_input,
-        &signature.signature,
-    )
-    .map_err(|e| DIDCommError::Verification(format!("ML-DSA-65: {e}")))?;
+    verify_ml_dsa_65_signature(signature, public_key)?;
     Ok(VerifiedJws {
-        payload,
+        payload: parsed.payload,
         signer_kid: Some(kid.to_string()),
     })
 }

@@ -21,6 +21,12 @@ byte-for-byte unchanged, and no public type changes shape.
   `jws::verify::verify_ml_dsa_65_bound`**, with `verify_bound`'s kid binding.
   `parse_jws` / `verify_bound` still accept only 64-byte signatures, so they
   refuse an ML-DSA-65 JWS as before.
+- **Added: `jws::verify::{parse_jws_any_with_limits, AnyParsedJws,
+  AnyParsedSignature, verify_ml_dsa_65_signature}`**: the parse-then-verify
+  flow (`parse_jws` + `verify_parsed_signature`) at any signature length, for
+  a verifier that resolves keys between the two steps. `AnyParsedSignature::
+  to_classical` / `into_classical` give the `ParsedSignature` a classical key
+  verifies.
 - **Added: `jwe::envelope::{ALG_AUTHCRYPT_PQ, ALG_ANONCRYPT_PQ,
   PQ_HYBRID_PROFILE, is_post_quantum_alg}`**; `authcrypt_sender_kid` accepts
   the hybrid authcrypt `alg`.

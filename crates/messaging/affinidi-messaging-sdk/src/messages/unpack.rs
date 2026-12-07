@@ -111,6 +111,21 @@ enum KeyResolutionError {
     Unusable,
 }
 
+/// A resolved signer key: a classical one for `verify_parsed_signature`, or
+/// an opt-in ML-DSA-65 key (1952 bytes).
+enum SignerKeyMaterial {
+    Classical(affinidi_messaging_didcomm::jws::verify::VerifyKey),
+    #[cfg(feature = "post-quantum")]
+    MlDsa65(Vec<u8>),
+}
+
+/// Whether `alg` is ML-DSA-65, the one `alg` whose signature is not 64
+/// bytes. Without the `post-quantum` feature nothing is, so such a JWS is
+/// refused at parse as before.
+fn is_ml_dsa_65(alg: &str) -> bool {
+    cfg!(feature = "post-quantum") && alg == affinidi_messaging_didcomm::jws::sign::ALG_ML_DSA_65
+}
+
 /// One cryptographic layer removed while unwrapping a message, recorded
 /// outermost-first so the stack can be classified into a
 /// [`MessageWrappingType`] and checked for addressing consistency.
@@ -578,10 +593,28 @@ impl SharedState {
         policy: &UnpackPolicy,
         budget: &mut usize,
     ) -> Result<(String, Vec<String>, Vec<String>), ATMError> {
-        use affinidi_messaging_didcomm::jws::verify::{parse_jws, verify_parsed_signature};
+        use affinidi_messaging_didcomm::jws::verify::{
+            JwsLimits, parse_jws_any_with_limits, verify_parsed_signature,
+        };
 
-        let parsed = parse_jws(jws_str)
+        // Parsed at any signature length so an ML-DSA-65 signature survives
+        // to verification. Every other `alg` must still carry a 64-byte
+        // signature, refused here exactly as `parse_jws` would.
+        let parsed = parse_jws_any_with_limits(jws_str, &JwsLimits::default())
             .map_err(|e| ATMError::DidcommError("Invalid JWS".into(), e.to_string()))?;
+        if parsed
+            .signatures
+            .iter()
+            .any(|sig| sig.signature.len() != 64 && !is_ml_dsa_65(&sig.alg))
+        {
+            return Err(ATMError::DidcommError(
+                "Invalid JWS".into(),
+                affinidi_messaging_didcomm::DIDCommError::InvalidMessage(
+                    "signature must be 64 bytes".into(),
+                )
+                .to_string(),
+            ));
+        }
 
         // Enforce the policy's signature cap *before* resolving any signer key,
         // so a message stuffed with more signatures than the policy allows is
@@ -718,7 +751,16 @@ impl SharedState {
                     };
                 }
             };
-            match verify_parsed_signature(sig, &key) {
+            let outcome = match &key {
+                SignerKeyMaterial::Classical(key) => sig
+                    .to_classical()
+                    .and_then(|sig| verify_parsed_signature(&sig, key)),
+                #[cfg(feature = "post-quantum")]
+                SignerKeyMaterial::MlDsa65(public) => {
+                    affinidi_messaging_didcomm::jws::verify::verify_ml_dsa_65_signature(sig, public)
+                }
+            };
+            match outcome {
                 Ok(()) => verified.push(kid),
                 Err(e) => {
                     // A verification failure (bad signature or alg/key mismatch)
@@ -760,10 +802,7 @@ impl SharedState {
     /// (the key exists but this build cannot handle its curve, e.g. P-384). The
     /// two need opposite retry behaviour: re-queuing a deterministic failure
     /// poison-loops the pickup drain forever.
-    async fn resolve_verify_key(
-        &self,
-        kid: &str,
-    ) -> Result<affinidi_messaging_didcomm::jws::verify::VerifyKey, KeyResolutionError> {
+    async fn resolve_verify_key(&self, kid: &str) -> Result<SignerKeyMaterial, KeyResolutionError> {
         use affinidi_did_common::{
             document::DocumentExt, verification_method::VerificationRelationship,
         };
@@ -816,11 +855,16 @@ impl SharedState {
             .decode_public_key()
             .map_err(|_| KeyResolutionError::Unusable)?;
         match codec {
-            affinidi_encoding::ED25519_PUB => Ok(VerifyKey::Ed25519(
+            affinidi_encoding::ED25519_PUB => Ok(SignerKeyMaterial::Classical(VerifyKey::Ed25519(
                 bytes.try_into().map_err(|_| KeyResolutionError::Unusable)?,
-            )),
-            affinidi_encoding::P256_PUB => Ok(VerifyKey::P256(bytes)),
-            affinidi_encoding::SECP256K1_PUB => Ok(VerifyKey::Secp256k1(bytes)),
+            ))),
+            affinidi_encoding::P256_PUB => Ok(SignerKeyMaterial::Classical(VerifyKey::P256(bytes))),
+            affinidi_encoding::SECP256K1_PUB => {
+                Ok(SignerKeyMaterial::Classical(VerifyKey::Secp256k1(bytes)))
+            }
+            // Opt-in post-quantum signer (`alg: ML-DSA-65`).
+            #[cfg(feature = "post-quantum")]
+            affinidi_encoding::ML_DSA_65_PUB => Ok(SignerKeyMaterial::MlDsa65(bytes)),
             // A key this build cannot verify with (e.g. P-384/P-521). Real, but
             // permanently unusable here — never worth a retry.
             _ => Err(KeyResolutionError::Unusable),

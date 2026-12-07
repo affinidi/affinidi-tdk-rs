@@ -22,6 +22,7 @@ post-quantum = [
   "affinidi-messaging-didcomm/post-quantum",
   "affinidi-did-common/post-quantum",
   "affinidi-secrets-resolver/ml-kem",
+  "affinidi-secrets-resolver/ml-dsa",
   "affinidi-crypto/ml-kem",
 ]
 ## Trust Spanning Protocol (TSP) client support — the `atm.tsp()` ops (pack / send /
