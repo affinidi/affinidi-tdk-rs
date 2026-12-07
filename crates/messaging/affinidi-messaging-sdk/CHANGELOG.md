@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.54.3] - 2026-12-07
+
+`pack_encrypted` uses the hybrid post-quantum envelope when the DID documents opt in
+
+- **Added: the `post-quantum` feature, on by default.** It pulls in ML-KEM-768
+  (the `ml-kem` crate) through affinidi-crypto.
+- **`pack_encrypted`:** authcrypt is hybrid (`ECDH-1PU+MLKEM768+A256KW`) when
+  *both* the sender's and the recipient's DID documents opt in (an ML-KEM-768
+  key in `keyAgreement` plus the `didcomm/v2;env=pq-hybrid` accept profile);
+  anoncrypt is hybrid when the recipient's does. Otherwise nothing changes:
+  no document opts in today, so every existing message stays standard
+  DIDComm v2.1.
+- **`unpack` verifies ML-DSA-65 signatures** (`alg: ML-DSA-65`) against the
+  signer's ML-DSA-65 key (multicodec `0x1211`) in its DID
+  document. Every other `alg` still needs a 64-byte signature, refused at parse
+  as before.
+- The `post-quantum` feature also enables ML-DSA secrets in
+  affinidi-secrets-resolver (`Secret::generate_ml_dsa_65`).
+- **`unpack`** opens hybrid envelopes with the recipient's ML-KEM-768 secret
+  (named by the envelope's `pq_kid`), and **adds `UnpackMetadata::post_quantum`**,
+  `true` when every encryption layer was hybrid.
+- Requires affinidi-messaging-didcomm 0.17.1, affinidi-did-common 0.6.1,
+  affinidi-secrets-resolver 0.7.1, affinidi-crypto 0.5.1 and
+  affinidi-encoding 0.2.1.
+
 ## [0.54.2] - 2026-12-05
 
 `access_list_update` splits a change over 100 entries into several updates

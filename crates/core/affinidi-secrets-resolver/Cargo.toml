@@ -1,7 +1,7 @@
 [package]
 name = "affinidi-secrets-resolver"
 description = "Common utilities for Affinidi Trust Development Kit."
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 authors.workspace = true
 readme = "README.md"
@@ -20,13 +20,15 @@ p384 = ["affinidi-crypto/p384"]
 p521 = ["affinidi-crypto/p521"]
 ed25519 = ["affinidi-crypto/ed25519"]
 # Post-quantum cryptography (experimental). Off by default.
-post-quantum = ["ml-dsa", "slh-dsa"]
+post-quantum = ["ml-dsa", "slh-dsa", "ml-kem"]
 ml-dsa = ["affinidi-crypto/ml-dsa"]
+# ML-KEM-768 key-agreement secrets for the opt-in hybrid PQ DIDComm envelope.
+ml-kem = ["affinidi-crypto/ml-kem"]
 slh-dsa = ["affinidi-crypto/slh-dsa"]
 
 [dependencies]
-affinidi-crypto = { version = "0.5.0", path = "../affinidi-crypto" }
-affinidi-encoding = { version = "0.2.0", path = "../affinidi-encoding" }
+affinidi-crypto = { version = "0.5.1", path = "../affinidi-crypto" }
+affinidi-encoding = { version = "0.2.1", path = "../affinidi-encoding" }
 ahash.workspace = true
 base64.workspace = true
 rand.workspace = true

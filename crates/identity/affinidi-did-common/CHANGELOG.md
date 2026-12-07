@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.1] - 2026-12-07
+
+Detects DID documents that opt in to hybrid post-quantum DIDComm
+
+- **Added, behind a new `post-quantum` feature: `key_negotiation::{PQ_HYBRID_PROFILE,
+  advertises_pq_hybrid, select_pq_key, recipient_pq_key}`.** A document opts in
+  with an ML-KEM-768 key in `keyAgreement` *and* the `didcomm/v2;env=pq-hybrid`
+  accept profile on a `DIDCommMessaging` service (read from an endpoint
+  object, an endpoint array or the legacy service-level `accept`). A key
+  without the profile, or the profile without a key, is not an opt-in.
+- Classical key negotiation is unchanged and ignores ML-KEM keys.
+- Requires affinidi-crypto 0.5.1 and affinidi-encoding 0.2.1.
+
 ## [0.6.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-crypto's `KeyType` (`PeerKeyType::to_crypto_key_type`) and `KeyMaterial` types appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.

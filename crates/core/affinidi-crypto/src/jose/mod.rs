@@ -25,6 +25,8 @@ pub mod concat_kdf;
 pub mod content_encryption;
 pub mod ecdh;
 pub mod gcm;
+#[cfg(feature = "ml-kem")]
+pub mod hybrid;
 pub mod key_agreement;
 pub mod signing;
 pub mod traits;

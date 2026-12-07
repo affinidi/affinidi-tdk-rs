@@ -1,5 +1,18 @@
 # Affinidi Secrets Manager
 
+## [0.7.1] - 2026-12-07
+
+ML-KEM-768 secrets, behind a new `ml-kem` feature
+
+- **Added: the `ml-kem` feature** (in `post-quantum`).
+- **Added: `Secret::generate_ml_kem_768` and `Secret::from_ml_kem_768_bytes`**.
+  `private_bytes` is the 2400-byte expanded key (`mlkem-768-priv`), so a
+  generated secret and one reloaded from its multibase are byte-identical;
+  `from_bytes` also takes the 64-byte seed.
+- `Secret::from_multibase`, `get_public_keymultibase` and
+  `get_private_keymultibase` handle ML-KEM-768.
+- Requires affinidi-crypto 0.5.1 and affinidi-encoding 0.2.1.
+
 ## [0.7.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-crypto's `KeyType` (re-exported) and `CryptoError` appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.

@@ -220,6 +220,90 @@ pub fn select_anoncrypt_key<'a>(
     ))
 }
 
+/// The `accept` profile a `DIDCommMessaging` service lists to say its
+/// endpoint opens hybrid post-quantum envelopes (an Affinidi extension to
+/// DIDComm v2.1).
+#[cfg(feature = "post-quantum")]
+pub const PQ_HYBRID_PROFILE: &str = "didcomm/v2;env=pq-hybrid";
+
+/// Whether any `DIDCommMessaging` service in `doc` lists
+/// [`PQ_HYBRID_PROFILE`] in its `accept` list.
+///
+/// Reads `accept` from the endpoint object (DIDComm v2.1:
+/// `serviceEndpoint: { uri, accept }`, or an array of those) and from the
+/// service itself (the older DIDComm v2.0 / `did:peer` placement).
+#[cfg(feature = "post-quantum")]
+pub fn advertises_pq_hybrid(doc: &Document) -> bool {
+    use serde_json::Value;
+
+    fn lists_profile(v: Option<&Value>) -> bool {
+        v.and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|e| e.as_str() == Some(PQ_HYBRID_PROFILE)))
+    }
+
+    doc.service
+        .iter()
+        .filter(|s| s.type_.iter().any(|t| t == "DIDCommMessaging"))
+        .any(|s| {
+            if lists_profile(s.property_set.get("accept")) {
+                return true;
+            }
+            match &s.service_endpoint {
+                crate::service::Endpoint::Map(Value::Object(o)) => lists_profile(o.get("accept")),
+                crate::service::Endpoint::Map(Value::Array(items)) => {
+                    items.iter().any(|item| lists_profile(item.get("accept")))
+                }
+                _ => false,
+            }
+        })
+}
+
+/// The first `keyAgreement` key in `recipient_ka_kids` (document order) that
+/// is an ML-KEM-768 public key, with the key decoded and validated.
+///
+/// Keys that fail to decode or validate are skipped, as undecodable classical
+/// keys are in [`select_anoncrypt_key`].
+#[cfg(feature = "post-quantum")]
+pub fn select_pq_key<'a>(
+    doc: &Document,
+    recipient_ka_kids: &[&'a str],
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKem768PublicKey)> {
+    recipient_ka_kids.iter().copied().find_map(|kid| {
+        let vm = doc
+            .key_agreement
+            .iter()
+            .find_map(|ka| match ka {
+                VerificationRelationship::VerificationMethod(vm) if vm.id.as_str() == kid => {
+                    Some(vm.as_ref())
+                }
+                _ => None,
+            })
+            .or_else(|| doc.get_verification_method(kid))?;
+        let (codec, bytes) = vm.decode_public_key().ok()?;
+        if codec != affinidi_encoding::ML_KEM_768_PUB {
+            return None;
+        }
+        affinidi_crypto::ml_kem::MlKem768PublicKey::from_bytes(&bytes)
+            .ok()
+            .map(|pk| (kid, pk))
+    })
+}
+
+/// The recipient's ML-KEM-768 key, if and only if its DID document opts in
+/// to the hybrid post-quantum envelope: it lists an ML-KEM-768 key under
+/// `keyAgreement` **and** a `DIDCommMessaging` service accepts
+/// [`PQ_HYBRID_PROFILE`]. `None` means "use standard DIDComm v2.1".
+#[cfg(feature = "post-quantum")]
+pub fn recipient_pq_key<'a>(
+    doc: &Document,
+    recipient_ka_kids: &[&'a str],
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKem768PublicKey)> {
+    if !advertises_pq_hybrid(doc) {
+        return None;
+    }
+    select_pq_key(doc, recipient_ka_kids)
+}
+
 /// Deduplicate curves preserving first-seen order, for stable, readable
 /// error messages. Unlike the preference filter, this names *every* offered
 /// curve (even ones outside the active preference) so a mismatch error shows
@@ -457,5 +541,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.curve, Curve::P256);
+    }
+
+    #[cfg(feature = "post-quantum")]
+    mod post_quantum {
+        use super::*;
+        use affinidi_crypto::ml_kem::MlKem768PrivateKey;
+
+        const X: &str = "did:web:example#x25519";
+        const PQ: &str = "did:web:example#mlkem768";
+
+        fn mlkem_vm(kid: &str, bytes: &[u8]) -> Value {
+            json!({
+                "id": kid,
+                "type": "Multikey",
+                "controller": "did:web:example",
+                "publicKeyMultibase":
+                    affinidi_encoding::encode_multikey(affinidi_encoding::ML_KEM_768_PUB, bytes),
+            })
+        }
+
+        fn doc(with_pq_key: bool, service: Option<Value>) -> Document {
+            let mut vms = vec![ka_vm(X, Curve::X25519)];
+            if with_pq_key {
+                vms.push(mlkem_vm(
+                    PQ,
+                    &MlKem768PrivateKey::generate().public_key().to_bytes(),
+                ));
+            }
+            let mut v = json!({
+                "id": "did:web:example",
+                "keyAgreement": vms,
+            });
+            if let Some(service) = service {
+                v["service"] = json!([service]);
+            }
+            serde_json::from_value(v).unwrap()
+        }
+
+        fn didcomm_service(accept: &[&str]) -> Value {
+            json!({
+                "id": "did:web:example#didcomm",
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": { "uri": "https://example.com/didcomm", "accept": accept },
+            })
+        }
+
+        #[test]
+        fn needs_both_the_key_and_the_accept_profile() {
+            let both = doc(
+                true,
+                Some(didcomm_service(&["didcomm/v2", PQ_HYBRID_PROFILE])),
+            );
+            let (kid, _) = recipient_pq_key(&both, &[X, PQ]).expect("opted in");
+            assert_eq!(kid, PQ);
+
+            let key_only = doc(true, Some(didcomm_service(&["didcomm/v2"])));
+            assert!(recipient_pq_key(&key_only, &[X, PQ]).is_none());
+            assert!(select_pq_key(&key_only, &[X, PQ]).is_some());
+
+            let profile_only = doc(false, Some(didcomm_service(&[PQ_HYBRID_PROFILE])));
+            assert!(recipient_pq_key(&profile_only, &[X]).is_none());
+
+            let no_service = doc(true, None);
+            assert!(recipient_pq_key(&no_service, &[X, PQ]).is_none());
+        }
+
+        #[test]
+        fn reads_accept_from_every_placement() {
+            // Endpoint as an array of objects.
+            let array = doc(
+                true,
+                Some(json!({
+                    "id": "did:web:example#didcomm",
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": [{ "uri": "https://a", "accept": [PQ_HYBRID_PROFILE] }],
+                })),
+            );
+            assert!(advertises_pq_hybrid(&array));
+
+            // DIDComm v2.0 / did:peer: `accept` on the service itself.
+            let legacy = doc(
+                true,
+                Some(json!({
+                    "id": "did:web:example#didcomm",
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": "https://a",
+                    "accept": [PQ_HYBRID_PROFILE],
+                })),
+            );
+            assert!(advertises_pq_hybrid(&legacy));
+        }
+
+        #[test]
+        fn ignores_the_profile_on_other_service_types() {
+            let other = doc(
+                true,
+                Some(json!({
+                    "id": "did:web:example#ld",
+                    "type": "LinkedDomains",
+                    "serviceEndpoint": { "uri": "https://a", "accept": [PQ_HYBRID_PROFILE] },
+                })),
+            );
+            assert!(!advertises_pq_hybrid(&other));
+        }
+
+        #[test]
+        fn skips_an_invalid_ml_kem_key_and_classical_negotiation_ignores_it() {
+            let mut v: Value = json!({
+                "id": "did:web:example",
+                "keyAgreement": [ka_vm(X, Curve::X25519), mlkem_vm(PQ, &[0xff; 1184])],
+                "service": [didcomm_service(&[PQ_HYBRID_PROFILE])],
+            });
+            let bad: Document = serde_json::from_value(v.take()).unwrap();
+            assert!(recipient_pq_key(&bad, &[X, PQ]).is_none());
+
+            // A classical sender still negotiates X25519 as before.
+            let good = doc(true, Some(didcomm_service(&[PQ_HYBRID_PROFILE])));
+            let m =
+                negotiate_authcrypt(&[Curve::X25519], &good, &[X, PQ], &DEFAULT_CURVE_PREFERENCE)
+                    .unwrap();
+            assert_eq!(m.recipient_kid, X);
+            let (kid, _) =
+                select_anoncrypt_key(&good, &[PQ, X], &DEFAULT_CURVE_PREFERENCE).unwrap();
+            assert_eq!(kid, X);
+        }
     }
 }

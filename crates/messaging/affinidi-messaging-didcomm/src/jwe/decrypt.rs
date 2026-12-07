@@ -22,6 +22,35 @@ pub struct DecryptedJwe {
     pub recipient_kid: String,
 }
 
+impl DecryptedJwe {
+    /// Whether the envelope used a hybrid post-quantum `alg`
+    /// (`ECDH-1PU+MLKEM768+A256KW` or `ECDH-ES+MLKEM768+A256KW`).
+    pub fn is_post_quantum(&self) -> bool {
+        is_post_quantum_alg(&self.header.alg)
+    }
+}
+
+/// The ML-KEM-768 key id a hybrid post-quantum JWE names for `recipient_kid`
+/// (its per-recipient `pq_kid`), or `None` for a classical JWE or a recipient
+/// entry without one. Look up exactly this key and pass it to
+/// [`decrypt_bound_pq`].
+pub fn recipient_pq_kid(
+    jwe_str: &str,
+    recipient_kid: &str,
+) -> Result<Option<String>, DIDCommError> {
+    let jwe: HybridJwe = serde_json::from_str(jwe_str)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
+    let header = ProtectedHeader::from_base64url(&jwe.protected)?;
+    if !is_post_quantum_alg(&header.alg) {
+        return Ok(None);
+    }
+    Ok(jwe
+        .recipients
+        .into_iter()
+        .find(|r| r.header.kid == recipient_kid)
+        .and_then(|r| r.header.pq_kid))
+}
+
 /// The sender key an authcrypt JWE is decrypted against: a key id and the
 /// public key that key id resolves to.
 ///
@@ -79,7 +108,48 @@ pub fn decrypt_bound(
     recipient_private: &PrivateKeyAgreement,
     sender: Option<SenderKey<'_>>,
 ) -> Result<DecryptedJwe, DIDCommError> {
-    let jwe: Jwe = serde_json::from_str(jwe_str)
+    decrypt_inner(jwe_str, recipient_kid, recipient_private, None, sender)
+}
+
+/// Decrypt a JWE that may be a hybrid post-quantum envelope.
+///
+/// Like [`decrypt_bound`], plus the recipient's ML-KEM-768 private key, used
+/// only when the JWE `alg` is `ECDH-1PU+MLKEM768+A256KW` or
+/// `ECDH-ES+MLKEM768+A256KW`. A classical JWE decrypts exactly as with
+/// [`decrypt_bound`] and the ML-KEM key is ignored. Find the key with
+/// [`recipient_pq_kid`].
+#[cfg(feature = "post-quantum")]
+pub fn decrypt_bound_pq(
+    jwe_str: &str,
+    recipient_kid: &str,
+    recipient_private: &PrivateKeyAgreement,
+    recipient_pq: &affinidi_crypto::ml_kem::MlKem768PrivateKey,
+    sender: Option<SenderKey<'_>>,
+) -> Result<DecryptedJwe, DIDCommError> {
+    decrypt_inner(
+        jwe_str,
+        recipient_kid,
+        recipient_private,
+        Some(recipient_pq),
+        sender,
+    )
+}
+
+#[cfg(feature = "post-quantum")]
+type PqPrivate<'a> = Option<&'a affinidi_crypto::ml_kem::MlKem768PrivateKey>;
+#[cfg(not(feature = "post-quantum"))]
+type PqPrivate<'a> = Option<&'a std::convert::Infallible>;
+
+fn decrypt_inner(
+    jwe_str: &str,
+    recipient_kid: &str,
+    recipient_private: &PrivateKeyAgreement,
+    recipient_pq: PqPrivate<'_>,
+    sender: Option<SenderKey<'_>>,
+) -> Result<DecryptedJwe, DIDCommError> {
+    // The hybrid wire shape is a superset of `Jwe`: a classical envelope
+    // parses with no `pq_kid` / `ek`, which only the post-quantum `alg`s read.
+    let jwe: HybridJwe = serde_json::from_str(jwe_str)
         .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
 
     let header = ProtectedHeader::from_base64url(&jwe.protected)?;
@@ -166,6 +236,44 @@ pub fn decrypt_bound(
             let cek = aes_kw::unwrap(&kek, &wrapped_key)?;
             (cek, false, None)
         }
+        ALG_AUTHCRYPT_PQ | ALG_ANONCRYPT_PQ => {
+            let authcrypt = header.alg == ALG_AUTHCRYPT_PQ;
+            let sender_binding = if authcrypt {
+                let skid = header.authcrypt_sender_kid()?.ok_or_else(|| {
+                    DIDCommError::SenderKeyBinding("authcrypt header has no `skid`".into())
+                })?;
+                let sender = sender.ok_or_else(|| {
+                    DIDCommError::SenderKeyBinding(format!(
+                        "authcrypt requires the public key of sender {skid}"
+                    ))
+                })?;
+                if sender.kid() != skid {
+                    return Err(DIDCommError::SenderKeyBinding(format!(
+                        "sender key supplied for {} but the message was sent by {skid}",
+                        sender.kid()
+                    )));
+                }
+                Some((skid, sender))
+            } else {
+                None
+            };
+            let cek = pq_unwrap(
+                &header,
+                &recipient.header,
+                recipient_private,
+                recipient_pq,
+                &epk,
+                sender_binding.map(|(_, s)| s),
+                &apv_raw,
+                &tag,
+                &wrapped_key,
+            )?;
+            (
+                cek,
+                authcrypt,
+                sender_binding.map(|(skid, _)| skid.to_string()),
+            )
+        }
         alg => {
             return Err(DIDCommError::UnsupportedAlgorithm(format!(
                 "unsupported alg: {alg}"
@@ -190,6 +298,89 @@ pub fn decrypt_bound(
         sender_kid,
         recipient_kid: recipient_kid.to_string(),
     })
+}
+
+/// Unwraps the CEK of a hybrid post-quantum recipient entry.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "post-quantum")]
+fn pq_unwrap(
+    header: &ProtectedHeader,
+    recipient: &HybridRecipientHeader,
+    recipient_private: &PrivateKeyAgreement,
+    recipient_pq: PqPrivate<'_>,
+    epk: &PublicKeyAgreement,
+    sender: Option<SenderKey<'_>>,
+    apv: &[u8],
+    tag: &[u8],
+    wrapped_key: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, DIDCommError> {
+    use affinidi_crypto::jose::hybrid;
+
+    let recipient_pq = recipient_pq.ok_or_else(|| {
+        DIDCommError::KeyAgreement(
+            "post-quantum envelope: the recipient's ML-KEM-768 key is required".into(),
+        )
+    })?;
+    let ek = recipient.ek.as_deref().ok_or_else(|| {
+        DIDCommError::InvalidMessage("post-quantum recipient entry has no `ek`".into())
+    })?;
+    if recipient.pq_kid.as_deref().is_none_or(str::is_empty) {
+        return Err(DIDCommError::InvalidMessage(
+            "post-quantum recipient entry has no `pq_kid`".into(),
+        ));
+    }
+    let mlkem_ct = Base64UrlUnpadded::decode_vec(ek)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid `ek`: {e}")))?;
+    let pq_secret = recipient_pq.decapsulate(&mlkem_ct)?;
+
+    let apu = header
+        .apu
+        .as_ref()
+        .map(|s| Base64UrlUnpadded::decode_vec(s))
+        .transpose()
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid apu: {e}")))?
+        .unwrap_or_default();
+
+    let kek = match sender {
+        Some(sender) => hybrid::derive_recipient_key_1pu_pq(
+            recipient_private,
+            sender.public(),
+            epk,
+            &pq_secret,
+            &mlkem_ct,
+            &apu,
+            apv,
+            tag,
+        )?,
+        None => hybrid::derive_recipient_key_es_pq(
+            recipient_private,
+            epk,
+            &pq_secret,
+            &mlkem_ct,
+            &apu,
+            apv,
+        )?,
+    };
+    Ok(aes_kw::unwrap(&kek, wrapped_key)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "post-quantum"))]
+fn pq_unwrap(
+    header: &ProtectedHeader,
+    _recipient: &HybridRecipientHeader,
+    _recipient_private: &PrivateKeyAgreement,
+    _recipient_pq: PqPrivate<'_>,
+    _epk: &PublicKeyAgreement,
+    _sender: Option<SenderKey<'_>>,
+    _apv: &[u8],
+    _tag: &[u8],
+    _wrapped_key: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, DIDCommError> {
+    Err(DIDCommError::UnsupportedAlgorithm(format!(
+        "{}: built without the `post-quantum` feature",
+        header.alg
+    )))
 }
 
 /// Copies a 256-bit KEK out of the derived bytes; both copies are wiped on

@@ -111,6 +111,21 @@ enum KeyResolutionError {
     Unusable,
 }
 
+/// A resolved signer key: a classical one for `verify_parsed_signature`, or
+/// an opt-in ML-DSA-65 key (1952 bytes).
+enum SignerKeyMaterial {
+    Classical(affinidi_messaging_didcomm::jws::verify::VerifyKey),
+    #[cfg(feature = "post-quantum")]
+    MlDsa65(Vec<u8>),
+}
+
+/// Whether `alg` is ML-DSA-65, the one `alg` whose signature is not 64
+/// bytes. Without the `post-quantum` feature nothing is, so such a JWS is
+/// refused at parse as before.
+fn is_ml_dsa_65(alg: &str) -> bool {
+    cfg!(feature = "post-quantum") && alg == affinidi_messaging_didcomm::jws::sign::ALG_ML_DSA_65
+}
+
 /// One cryptographic layer removed while unwrapping a message, recorded
 /// outermost-first so the stack can be classified into a
 /// [`MessageWrappingType`] and checked for addressing consistency.
@@ -207,6 +222,8 @@ impl SharedState {
         let mut encrypted_to_kids: Vec<String> = Vec::new();
         let mut signers: Vec<String> = Vec::new();
         let mut unverified_signers: Vec<String> = Vec::new();
+        // Every encryption layer so far was hybrid post-quantum.
+        let mut all_layers_pq = true;
 
         loop {
             let value: serde_json::Value = serde_json::from_str(&current).map_err(|e| {
@@ -229,9 +246,10 @@ impl SharedState {
 
             if is_jwe {
                 // JWE — decrypt one encryption layer.
-                let (plaintext, kind, skid, recipient_kid) =
+                let (plaintext, kind, skid, recipient_kid, post_quantum) =
                     self.decrypt_layer(&current, &value, policy, budget).await?;
                 encrypted = true;
+                all_layers_pq &= post_quantum;
                 if kind == EncLayerKind::Authcrypt {
                     authenticated = true;
                     // The first (outermost) authcrypt layer sets the sender
@@ -280,6 +298,7 @@ impl SharedState {
                     signers,
                     unverified_signers,
                     sha256_hash: sha256_hash.to_string(),
+                    post_quantum: encrypted && all_layers_pq,
                     ..Default::default()
                 };
                 return Ok((msg, metadata, layers));
@@ -296,14 +315,15 @@ impl SharedState {
     /// Decrypt a single JWE encryption layer, returning the decrypted payload
     /// (as a UTF-8 string, which may itself be another envelope), the layer's
     /// authentication kind, the authcrypt sender `skid` (`None` for anoncrypt),
-    /// and the recipient `kid` that decrypted it.
+    /// the recipient `kid` that decrypted it, and whether the layer was a
+    /// hybrid post-quantum envelope.
     async fn decrypt_layer(
         &self,
         jwe_str: &str,
         value: &serde_json::Value,
         policy: &UnpackPolicy,
         budget: &mut usize,
-    ) -> Result<(String, EncLayerKind, Option<String>, String), ATMError> {
+    ) -> Result<(String, EncLayerKind, Option<String>, String, bool), ATMError> {
         use affinidi_crypto::jose::key_agreement::PrivateKeyAgreement;
         use affinidi_messaging_didcomm::jwe::decrypt::{
             SenderKey, authcrypt_sender_kid, decrypt_bound,
@@ -370,10 +390,46 @@ impl SharedState {
             .zip(sender_public.as_ref())
             .map(|(kid, public)| SenderKey::new(kid, public));
 
-        let decrypted = decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender)
-            .map_err(|e| {
+        // A hybrid post-quantum envelope names this recipient's ML-KEM-768
+        // key (`pq_kid`); load exactly that secret. A classical envelope has
+        // none and decrypts as before.
+        #[cfg(feature = "post-quantum")]
+        let decrypted = {
+            use affinidi_messaging_didcomm::jwe::decrypt::{decrypt_bound_pq, recipient_pq_kid};
+            let pq_kid = recipient_pq_kid(jwe_str, &recipient_kid_str).map_err(|e| {
                 ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
             })?;
+            match pq_kid {
+                Some(pq_kid) => {
+                    // The ML-KEM key must be the same identity's as the
+                    // X25519 key this envelope is addressed to.
+                    if Self::base_did(&pq_kid) != Self::base_did(&recipient_kid_str) {
+                        return Err(ATMError::DidcommError(
+                            "Couldn't unpack incoming message".into(),
+                            format!(
+                                "post-quantum envelope: pq_kid '{pq_kid}' is not a key of the \
+                                 recipient '{recipient_kid_str}'"
+                            ),
+                        ));
+                    }
+                    let pq_private = self.ml_kem_secret(&pq_kid).await?;
+                    decrypt_bound_pq(
+                        jwe_str,
+                        &recipient_kid_str,
+                        &recipient_private,
+                        &pq_private,
+                        sender,
+                    )
+                }
+                None => decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender),
+            }
+        };
+        #[cfg(not(feature = "post-quantum"))]
+        let decrypted = decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender);
+        let decrypted = decrypted.map_err(|e| {
+            ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
+        })?;
+        let post_quantum = decrypted.is_post_quantum();
         if decrypted.sender_kid != skid {
             return Err(ATMError::DidcommError(
                 "Couldn't unpack incoming message".into(),
@@ -396,7 +452,34 @@ impl SharedState {
             kind,
             decrypted.sender_kid,
             decrypted.recipient_kid,
+            post_quantum,
         ))
+    }
+
+    /// The ML-KEM-768 private key held for `pq_kid`, for a hybrid
+    /// post-quantum envelope addressed to us.
+    #[cfg(feature = "post-quantum")]
+    async fn ml_kem_secret(
+        &self,
+        pq_kid: &str,
+    ) -> Result<affinidi_crypto::ml_kem::MlKem768PrivateKey, ATMError> {
+        let refuse = |why: &str| {
+            ATMError::DidcommError(
+                "Couldn't unpack incoming message".into(),
+                format!("post-quantum envelope: {why}"),
+            )
+        };
+        let secret = self
+            .tdk_common
+            .secrets_resolver()
+            .get_secret(pq_kid)
+            .await
+            .ok_or_else(|| refuse("no local ML-KEM-768 secret for the recipient's PQ key"))?;
+        if secret.get_key_type() != affinidi_crypto::KeyType::MlKem768 {
+            return Err(refuse("the recipient's PQ key is not an ML-KEM-768 key"));
+        }
+        affinidi_crypto::ml_kem::MlKem768PrivateKey::from_bytes(secret.get_private_bytes())
+            .map_err(|_| refuse("the local ML-KEM-768 secret is unusable"))
     }
 
     /// Resolve the key-agreement public key an authcrypt `skid` names.
@@ -521,10 +604,28 @@ impl SharedState {
         policy: &UnpackPolicy,
         budget: &mut usize,
     ) -> Result<(String, Vec<String>, Vec<String>), ATMError> {
-        use affinidi_messaging_didcomm::jws::verify::{parse_jws, verify_parsed_signature};
+        use affinidi_messaging_didcomm::jws::verify::{
+            JwsLimits, parse_jws_any_with_limits, verify_parsed_signature,
+        };
 
-        let parsed = parse_jws(jws_str)
+        // Parsed at any signature length so an ML-DSA-65 signature survives
+        // to verification. Every other `alg` must still carry a 64-byte
+        // signature, refused here exactly as `parse_jws` would.
+        let parsed = parse_jws_any_with_limits(jws_str, &JwsLimits::default())
             .map_err(|e| ATMError::DidcommError("Invalid JWS".into(), e.to_string()))?;
+        if parsed
+            .signatures
+            .iter()
+            .any(|sig| sig.signature.len() != 64 && !is_ml_dsa_65(&sig.alg))
+        {
+            return Err(ATMError::DidcommError(
+                "Invalid JWS".into(),
+                affinidi_messaging_didcomm::DIDCommError::InvalidMessage(
+                    "signature must be 64 bytes".into(),
+                )
+                .to_string(),
+            ));
+        }
 
         // Enforce the policy's signature cap *before* resolving any signer key,
         // so a message stuffed with more signatures than the policy allows is
@@ -661,7 +762,16 @@ impl SharedState {
                     };
                 }
             };
-            match verify_parsed_signature(sig, &key) {
+            let outcome = match &key {
+                SignerKeyMaterial::Classical(key) => sig
+                    .to_classical()
+                    .and_then(|sig| verify_parsed_signature(&sig, key)),
+                #[cfg(feature = "post-quantum")]
+                SignerKeyMaterial::MlDsa65(public) => {
+                    affinidi_messaging_didcomm::jws::verify::verify_ml_dsa_65_signature(sig, public)
+                }
+            };
+            match outcome {
                 Ok(()) => verified.push(kid),
                 Err(e) => {
                     // A verification failure (bad signature or alg/key mismatch)
@@ -703,10 +813,7 @@ impl SharedState {
     /// (the key exists but this build cannot handle its curve, e.g. P-384). The
     /// two need opposite retry behaviour: re-queuing a deterministic failure
     /// poison-loops the pickup drain forever.
-    async fn resolve_verify_key(
-        &self,
-        kid: &str,
-    ) -> Result<affinidi_messaging_didcomm::jws::verify::VerifyKey, KeyResolutionError> {
+    async fn resolve_verify_key(&self, kid: &str) -> Result<SignerKeyMaterial, KeyResolutionError> {
         use affinidi_did_common::{
             document::DocumentExt, verification_method::VerificationRelationship,
         };
@@ -759,11 +866,16 @@ impl SharedState {
             .decode_public_key()
             .map_err(|_| KeyResolutionError::Unusable)?;
         match codec {
-            affinidi_encoding::ED25519_PUB => Ok(VerifyKey::Ed25519(
+            affinidi_encoding::ED25519_PUB => Ok(SignerKeyMaterial::Classical(VerifyKey::Ed25519(
                 bytes.try_into().map_err(|_| KeyResolutionError::Unusable)?,
-            )),
-            affinidi_encoding::P256_PUB => Ok(VerifyKey::P256(bytes)),
-            affinidi_encoding::SECP256K1_PUB => Ok(VerifyKey::Secp256k1(bytes)),
+            ))),
+            affinidi_encoding::P256_PUB => Ok(SignerKeyMaterial::Classical(VerifyKey::P256(bytes))),
+            affinidi_encoding::SECP256K1_PUB => {
+                Ok(SignerKeyMaterial::Classical(VerifyKey::Secp256k1(bytes)))
+            }
+            // Opt-in post-quantum signer (`alg: ML-DSA-65`).
+            #[cfg(feature = "post-quantum")]
+            affinidi_encoding::ML_DSA_65_PUB => Ok(SignerKeyMaterial::MlDsa65(bytes)),
             // A key this build cannot verify with (e.g. P-384/P-521). Real, but
             // permanently unusable here — never worth a retry.
             _ => Err(KeyResolutionError::Unusable),

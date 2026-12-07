@@ -23,3 +23,6 @@ pub mod ml_dsa;
 
 #[cfg(feature = "slh-dsa")]
 pub mod slh_dsa;
+
+#[cfg(feature = "ml-kem")]
+pub mod ml_kem;

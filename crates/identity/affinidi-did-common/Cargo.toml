@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-common"
-version = "0.6.0"
+version = "0.6.1"
 description = "Affinidi DID Library"
 edition.workspace = true
 authors.workspace = true
@@ -22,10 +22,14 @@ k256 = ["affinidi-crypto/k256"]
 # Pulls in affinidi-crypto's JOSE key-agreement types; opt-in so the default
 # build of this foundational crate stays lean.
 key-agreement = ["affinidi-crypto/jose"]
+# Detection of the opt-in hybrid post-quantum DIDComm capability: an
+# ML-KEM-768 key in `keyAgreement` plus the `didcomm/v2;env=pq-hybrid` accept
+# profile on a DIDCommMessaging service.
+post-quantum = ["key-agreement", "affinidi-crypto/ml-kem"]
 
 [dependencies]
-affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto" }
-affinidi-encoding = { version = "0.2.0", path = "../../core/affinidi-encoding" }
+affinidi-crypto = { version = "0.5.1", path = "../../core/affinidi-crypto" }
+affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding" }
 
 # External Crates
 base64.workspace = true
