@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.54.4] - 2026-12-07
+
+Accepts trust-tasks-rs 0.45 as well as 0.44
+
+- `trust-tasks-rs` is now `>=0.44.3, <0.46` and `trust-tasks-proof`
+  `>=0.44.5, <0.47`, so an application can move to trust-tasks-rs 0.45
+  (trust-tasks-proof 0.46) without a second copy of trust-tasks in its build.
+  0.45 removes only the unused `DiscoveryRegistry::require_ext`, which the
+  SDK never called. An application that requires 0.44 still resolves 0.44.
+- No API or behaviour change.
+
 ## [0.54.3] - 2026-12-07
 
 `pack_encrypted` uses the hybrid post-quantum envelope when the DID documents opt in
