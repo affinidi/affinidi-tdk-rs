@@ -118,6 +118,25 @@ impl std::fmt::Display for CryptoSuite {
 }
 
 impl CryptoSuite {
+    /// Every cryptosuite compiled into this build. Keep in step with the enum.
+    pub(crate) const COMPILED: &'static [CryptoSuite] = &[
+        CryptoSuite::EddsaJcs2022,
+        CryptoSuite::EddsaRdfc2022,
+        CryptoSuite::EcdsaJcs2019,
+        #[cfg(feature = "bbs-2023")]
+        CryptoSuite::Bbs2023,
+        #[cfg(feature = "ml-dsa")]
+        CryptoSuite::MlDsa44Jcs2024,
+        #[cfg(feature = "ml-dsa")]
+        CryptoSuite::MlDsa44Rdfc2024,
+        #[cfg(feature = "ml-dsa")]
+        CryptoSuite::MlDsa87Jcs2024,
+        #[cfg(feature = "slh-dsa")]
+        CryptoSuite::SlhDsa128Jcs2024,
+        #[cfg(feature = "slh-dsa")]
+        CryptoSuite::SlhDsa128Rdfc2024,
+    ];
+
     /// Returns the `CryptoSuiteOps` implementation for this variant.
     /// All enum methods delegate through this — adding a new cryptosuite
     /// is one impl in [`crate::suite_ops`] + one new arm here.
@@ -172,15 +191,14 @@ impl CryptoSuite {
     /// Policy: prefer the **JCS** canonicalization variant where a choice
     /// exists — JCS produces smaller proofs, has no RDF canonicalization
     /// dependency, and is the W3C-recommended default for interop.
-    /// Returns `None` if the key type has no compatible suite compiled in.
+    /// Returns `None` if the key type has no compatible suite compiled in,
+    /// and for ML-DSA-87: `mldsa87-jcs-2024` is opt-in, chosen only by name.
     pub fn default_for_key_type(key_type: KeyType) -> Option<Self> {
         match key_type {
             KeyType::Ed25519 => Some(CryptoSuite::EddsaJcs2022),
             KeyType::P256 => Some(CryptoSuite::EcdsaJcs2019),
             #[cfg(feature = "ml-dsa")]
             KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
-            #[cfg(feature = "ml-dsa")]
-            KeyType::MlDsa87 => Some(CryptoSuite::MlDsa87Jcs2024),
             #[cfg(feature = "slh-dsa")]
             KeyType::SlhDsaSha2_128s => Some(CryptoSuite::SlhDsa128Jcs2024),
             _ => None,
@@ -195,8 +213,8 @@ impl CryptoSuite {
 
     /// The hash this suite applies to the canonical proof config and
     /// document. A [`crate::signer::Signer`] receives
-    /// `H(proofConfig) || H(doc)`, so `2 * hash_algorithm().output_len()`
-    /// bytes: 64 for SHA-256 suites, 128 for `mldsa87-jcs-2024`.
+    /// `H(proofConfig) || H(doc)`: 64 bytes for SHA-256 suites, 128 for
+    /// `mldsa87-jcs-2024` (SHA-512).
     pub fn hash_algorithm(&self) -> HashAlgorithm {
         self.ops().hash()
     }

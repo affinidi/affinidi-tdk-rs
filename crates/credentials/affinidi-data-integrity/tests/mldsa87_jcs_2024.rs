@@ -21,6 +21,11 @@ fn did_key_secret(seed: u8) -> Secret {
     secret
 }
 
+/// The suite is opt-in, so every signature here names it.
+fn opts() -> SignOptions {
+    SignOptions::new().with_cryptosuite(CryptoSuite::MlDsa87Jcs2024)
+}
+
 fn doc() -> serde_json::Value {
     json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
@@ -60,22 +65,36 @@ fn test_hash_algorithm_is_per_suite() {
     }
 }
 
+/// Opt-in: no key type defaults to this suite.
 #[test]
-fn test_default_for_ml_dsa_87_is_mldsa87_jcs_2024() {
-    assert_eq!(
-        CryptoSuite::default_for_key_type(KeyType::MlDsa87),
-        Some(CryptoSuite::MlDsa87Jcs2024)
-    );
-    // ML-DSA-65 (category 3, SHA-384) still has none.
+fn test_default_for_ml_dsa_87_is_none() {
+    assert_eq!(CryptoSuite::default_for_key_type(KeyType::MlDsa87), None);
+    // ML-DSA-65 (category 3, SHA-384) has none either.
     assert_eq!(CryptoSuite::default_for_key_type(KeyType::MlDsa65), None);
 }
 
-/// No suite named anywhere: the key type picks mldsa87-jcs-2024, and the proof
-/// verifies through the ordinary did:key path.
+/// With no suite named, an ML-DSA-87 key is refused, and the error points at
+/// the suite to name.
 #[tokio::test]
-async fn test_sign_without_suite_selects_mldsa87_and_verifies() {
+async fn test_sign_without_suite_is_refused() {
+    let err = DataIntegrityProof::sign(&doc(), &did_key_secret(30), SignOptions::new())
+        .await
+        .expect_err("ML-DSA-87 has no default suite");
+    match err {
+        DataIntegrityError::UnsupportedCryptoSuite { name } => {
+            assert!(name.contains("MlDsa87"), "{name}");
+            assert!(name.contains("mldsa87-jcs-2024"), "{name}");
+        }
+        other => panic!("expected UnsupportedCryptoSuite, got {other:?}"),
+    }
+}
+
+/// Named explicitly, the suite signs base58btc (`z`) and verifies through the
+/// ordinary did:key path.
+#[tokio::test]
+async fn test_sign_with_suite_writes_base58btc_and_verifies() {
     let secret = did_key_secret(31);
-    let proof = DataIntegrityProof::sign(&doc(), &secret, SignOptions::new())
+    let proof = DataIntegrityProof::sign(&doc(), &secret, opts())
         .await
         .expect("sign");
     assert_eq!(proof.cryptosuite, CryptoSuite::MlDsa87Jcs2024);
@@ -94,7 +113,7 @@ async fn test_sign_without_suite_selects_mldsa87_and_verifies() {
 #[tokio::test]
 async fn test_tampered_document_fails() {
     let secret = did_key_secret(32);
-    let proof = DataIntegrityProof::sign(&doc(), &secret, SignOptions::new())
+    let proof = DataIntegrityProof::sign(&doc(), &secret, opts())
         .await
         .expect("sign");
 
@@ -116,7 +135,7 @@ async fn test_tampered_document_fails() {
 async fn test_proof_under_another_key_fails() {
     let signer = did_key_secret(33);
     let other = did_key_secret(34);
-    let proof = DataIntegrityProof::sign(&doc(), &signer, SignOptions::new())
+    let proof = DataIntegrityProof::sign(&doc(), &signer, opts())
         .await
         .expect("sign");
 
@@ -175,7 +194,7 @@ async fn test_signer_receives_sha512_hash_data() {
         inner: did_key_secret(36),
         seen: Mutex::new(Vec::new()),
     };
-    let proof = DataIntegrityProof::sign(&doc(), &signer, SignOptions::new())
+    let proof = DataIntegrityProof::sign(&doc(), &signer, opts())
         .await
         .expect("sign");
     let seen = signer.seen.lock().unwrap().pop().expect("signer called");
@@ -237,11 +256,20 @@ async fn test_suite_relabel_between_mldsa87_and_mldsa44_fails() {
     let pk_mb = key_44.get_public_keymultibase().unwrap();
     key_44.id = format!("did:key:{pk_mb}#{pk_mb}");
 
-    for (secret, relabel) in [
-        (&key_87, CryptoSuite::MlDsa44Jcs2024),
-        (&key_44, CryptoSuite::MlDsa87Jcs2024),
+    for (secret, suite, relabel) in [
+        (
+            &key_87,
+            CryptoSuite::MlDsa87Jcs2024,
+            CryptoSuite::MlDsa44Jcs2024,
+        ),
+        (
+            &key_44,
+            CryptoSuite::MlDsa44Jcs2024,
+            CryptoSuite::MlDsa87Jcs2024,
+        ),
     ] {
-        let mut proof = DataIntegrityProof::sign(&doc(), secret, SignOptions::new())
+        let options = SignOptions::new().with_cryptosuite(suite);
+        let mut proof = DataIntegrityProof::sign(&doc(), secret, options)
             .await
             .expect("sign");
         assert_ne!(proof.cryptosuite, relabel);
