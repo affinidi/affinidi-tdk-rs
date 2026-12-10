@@ -68,7 +68,7 @@ use multibase::Base;
 use serde::{Deserialize, Serialize};
 use serde_json_canonicalizer::to_string;
 use signer::Signer;
-use suite_ops::{HashAlgorithm, ProofValueEncoding};
+use suite_ops::HashAlgorithm;
 use tracing::debug;
 
 pub mod caching_signer;
@@ -292,29 +292,20 @@ impl DataIntegrityProof {
                 //
                 // `Signer::cryptosuite()`'s default is
                 // `default_for_key_type(..).unwrap_or(EddsaJcs2022)`, so a key
-                // type with no suite compiled in arrives carrying an Ed25519
+                // type with no default suite arrives carrying an Ed25519
                 // suite the caller never asked for. Reporting that as
                 // `KeyTypeMismatch { expected: Ed25519, .. }` blames them for
                 // the library's own invention, and names an algorithm that
                 // appears nowhere in their configuration.
                 //
-                // The honest message for that case is that no cryptosuite
-                // exists for the key — which for ML-DSA-65 is a fact about
-                // W3C Quantum-Resistant Cryptosuites v1.0, which defines only
-                // the ML-DSA-44 variants, not a defect to be worked around. It
-                // is reachable: a VTA can mint an ML-DSA-65 key.
+                // The honest message for that case names the suites this
+                // build has for the key, or says there are none. It is
+                // reachable: a VTA can mint an ML-DSA-65 key.
                 if !caller_chose_the_suite
                     && CryptoSuite::default_for_key_type(signer.key_type()).is_none()
                 {
                     return DataIntegrityError::UnsupportedCryptoSuite {
-                        name: format!(
-                            "no Data Integrity cryptosuite is available for {:?}; W3C \
-                             Quantum-Resistant Cryptosuites v1.0 defines suites for ML-DSA-44 \
-                             only (this crate adds mldsa87-jcs-2024), so a credential proof \
-                             needs an ML-DSA-44 or ML-DSA-87 key (the key is usable for other \
-                             signing, just not for a Data Integrity proof)",
-                            signer.key_type(),
-                        ),
+                        name: no_default_suite_message(signer.key_type()),
                     };
                 }
                 // A genuine mismatch: the caller named a suite and handed it a
@@ -505,10 +496,10 @@ where
         .map_err(|e| DataIntegrityError::Canonicalization(format!("proof config: {e}")))?;
     debug!(len = proof_jcs.len(), "proof options canonicalized (JCS)");
 
-    let suite = proof_options.cryptosuite;
-    let hash_data = hashing_jcs(suite.hash_algorithm(), &jcs, &proof_jcs);
+    let hash = proof_options.cryptosuite.hash_algorithm();
+    let hash_data = hashing_jcs(hash, &jcs, &proof_jcs);
     let signed = signer.sign(&hash_data).await?;
-    proof_options.proof_value = Some(encode_proof_value(suite, &signed));
+    proof_options.proof_value = Some(multibase::encode(Base::Base58Btc, &signed));
 
     Ok(proof_options)
 }
@@ -557,10 +548,9 @@ where
         DataIntegrityError::Canonicalization(format!("proof config serialize: {e}"))
     })?;
 
-    let suite = proof_options.cryptosuite;
-    let hash_data = hashing_rdfc(suite, &doc_value, &proof_value)?;
+    let hash_data = hashing_rdfc(&doc_value, &proof_value)?;
     let signed = signer.sign(&hash_data).await?;
-    proof_options.proof_value = Some(encode_proof_value(suite, &signed));
+    proof_options.proof_value = Some(multibase::encode(Base::Base58Btc, &signed));
 
     Ok(proof_options)
 }
@@ -689,7 +679,6 @@ where
     // The document hash is the same for every proof over this document, so it
     // comes from (and is kept in) `doc_hashes`; only the proof config differs.
     let hash_data = if proof_config.cryptosuite.is_rdfc() {
-        rdfc_hash_is_supported(proof_config.cryptosuite)?;
         let doc_hash = doc_hashes.rdfc(signed_doc)?;
         let proof_value_json = serde_json::to_value(&proof_config).map_err(|e| {
             DataIntegrityError::Canonicalization(format!("proof config serialize: {e}"))
@@ -737,25 +726,26 @@ fn hashing_jcs(
     .concat()
 }
 
-/// The RDFC pipeline here hashes with SHA-256 only (RDFC-1.0's blank-node
-/// labelling included), so an RDFC suite declaring another hash is refused
-/// rather than silently signed with the wrong one.
-fn rdfc_hash_is_supported(suite: CryptoSuite) -> Result<(), DataIntegrityError> {
-    match suite.hash_algorithm() {
-        HashAlgorithm::Sha256 => Ok(()),
-        other => Err(DataIntegrityError::UnsupportedCryptoSuite {
-            name: format!("{suite} (RDFC with {other:?} is not implemented)"),
-        }),
+/// Why a key type with no default cryptosuite cannot sign, worded from the
+/// suites compiled into this build.
+fn no_default_suite_message(key_type: affinidi_secrets_resolver::secrets::KeyType) -> String {
+    let suites: Vec<String> = CryptoSuite::COMPILED
+        .iter()
+        .filter(|suite| suite.compatible_key_types().contains(&key_type))
+        .map(ToString::to_string)
+        .collect();
+    if suites.is_empty() {
+        format!(
+            "no Data Integrity cryptosuite in this build accepts {key_type:?} keys (the key is \
+             usable for other signing, just not for a Data Integrity proof)"
+        )
+    } else {
+        format!(
+            "{key_type:?} has no default Data Integrity cryptosuite; name one with \
+             SignOptions::with_cryptosuite: {}",
+            suites.join(", ")
+        )
     }
-}
-
-/// Multibase-encodes signature bytes as `suite`'s `proofValue`.
-fn encode_proof_value(suite: CryptoSuite, signature: &[u8]) -> String {
-    let base = match suite.ops().proof_value_encoding() {
-        ProofValueEncoding::Base58Btc => Base::Base58Btc,
-        ProofValueEncoding::Base64Url => Base::Base64Url,
-    };
-    multibase::encode(base, signature)
 }
 
 /// Hashing Algorithm for EDDSA RDFC.
@@ -771,11 +761,9 @@ fn encode_proof_value(suite: CryptoSuite, signature: &[u8]) -> String {
 /// dataset while it stays in the JSON, unsigned. Signing and verifying use the
 /// same pipeline, so a document this crate signs is one it can verify.
 fn hashing_rdfc(
-    suite: CryptoSuite,
     document: &serde_json::Value,
     proof_config: &serde_json::Value,
 ) -> Result<Vec<u8>, DataIntegrityError> {
-    rdfc_hash_is_supported(suite)?;
     let doc_hash = rdfc_hash_safe(document)
         .map_err(|e| DataIntegrityError::Canonicalization(format!("RDFC document hash: {e}")))?;
 
@@ -838,7 +826,7 @@ where
         let proof_value = serde_json::to_value(proof_config).map_err(|e| {
             DataIntegrityError::Canonicalization(format!("proof config serialize: {e}"))
         })?;
-        hashing_rdfc(cryptosuite, &doc_value, &proof_value)
+        hashing_rdfc(&doc_value, &proof_value)
     } else {
         let jcs_doc = to_string(data_doc)
             .map_err(|e| DataIntegrityError::Canonicalization(format!("document: {e}")))?;

@@ -7,7 +7,8 @@
 //!
 //! 1. Add an enum variant in `crypto_suites.rs`.
 //! 2. Add a new impl of `CryptoSuiteOps` here.
-//! 3. Add one arm to [`CryptoSuite::ops`] that routes to the new impl.
+//! 3. Add one arm to [`CryptoSuite::ops`] that routes to the new impl,
+//!    and list the variant in `CryptoSuite::COMPILED`.
 //!
 //! No registry and no dynamic dispatch in the hot path — the enum
 //! delegates to a static `&'static dyn CryptoSuiteOps` and the compiler
@@ -42,27 +43,6 @@ impl HashAlgorithm {
             HashAlgorithm::Sha512 => Sha512::digest(data).to_vec(),
         }
     }
-
-    /// Digest length in bytes. The sign input is twice this.
-    pub fn output_len(self) -> usize {
-        match self {
-            HashAlgorithm::Sha256 => 32,
-            HashAlgorithm::Sha512 => 64,
-        }
-    }
-}
-
-/// Multibase encoding a cryptosuite writes its `proofValue` in.
-///
-/// Verification accepts any multibase prefix, so this only governs what
-/// signing emits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ProofValueEncoding {
-    /// `z` — base58btc.
-    Base58Btc,
-    /// `u` — base64url, no padding.
-    Base64Url,
 }
 
 /// Canonicalization algorithm used by a cryptosuite.
@@ -111,11 +91,6 @@ pub trait CryptoSuiteOps: Send + Sync + 'static {
     /// SHA-256, which every suite before `mldsa87-jcs-2024` uses.
     fn hash(&self) -> HashAlgorithm {
         HashAlgorithm::Sha256
-    }
-
-    /// Encoding of the emitted `proofValue`. Default: base58btc (`z`).
-    fn proof_value_encoding(&self) -> ProofValueEncoding {
-        ProofValueEncoding::Base58Btc
     }
 
     /// Verifies a signature.
@@ -326,9 +301,9 @@ impl CryptoSuiteOps for MlDsa44Rdfc2024 {
 /// hashed with SHA-512.
 ///
 /// Not in W3C Quantum-Resistant Cryptosuites (its Table 5 stops at ML-DSA-44).
-/// The name follows that spec's pattern and the hash its Table 3 (category 5
-/// → SHA-512). `proofValue` is base58btc like this crate's other suites, not
-/// the spec's base64url.
+/// Experimental: the name follows that spec's pattern and the hash its Table 3
+/// (category 5 → SHA-512). `proofValue` is base58btc (`z`) like this crate's
+/// other suites, not the draft's base64url (`u`).
 pub struct MlDsa87Jcs2024;
 
 #[cfg(feature = "ml-dsa")]
@@ -344,11 +319,6 @@ impl CryptoSuiteOps for MlDsa87Jcs2024 {
     }
     fn hash(&self) -> HashAlgorithm {
         HashAlgorithm::Sha512
-    }
-    // W3C says base64url (`u`); `z` until consumers that accept only base58btc
-    // ML-DSA proofs move. Switching is this one line.
-    fn proof_value_encoding(&self) -> ProofValueEncoding {
-        ProofValueEncoding::Base58Btc
     }
     fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
         affinidi_crypto::ml_dsa::verify_ml_dsa_87(key, data, sig)

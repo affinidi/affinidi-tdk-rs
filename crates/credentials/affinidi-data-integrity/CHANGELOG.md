@@ -6,25 +6,26 @@ adds the `mldsa87-jcs-2024` cryptosuite (ML-DSA-87, JCS, SHA-512) and makes the 
 
 - **New: `CryptoSuite::MlDsa87Jcs2024`** (`"mldsa87-jcs-2024"`, `ml-dsa` feature):
   ML-DSA-87 over JCS, hashing with SHA-512 per W3C Quantum-Resistant
-  Cryptosuites Table 3 (category 5). Experimental: the W3C draft defines
-  ML-DSA-44 suites only, so this name follows its pattern but is not in it.
-  `proofValue` is base58btc (`z`) like the other suites here.
-- **Behaviour change:** an ML-DSA-87 key with no suite chosen now signs with
-  `mldsa87-jcs-2024`; it used to be refused with `UnsupportedCryptoSuite`.
-  `CryptoSuite::default_for_key_type(KeyType::MlDsa87)` returns it.
+  Cryptosuites Table 3 (category 5). Experimental and not defined by the W3C
+  draft, which has ML-DSA-44 suites only; the name follows its pattern.
+  `proofValue` is base58btc (`z`) like the other suites here, not the draft's
+  base64url (`u`).
+- **Opt-in:** the suite is used only when named
+  (`SignOptions::with_cryptosuite`). `CryptoSuite::default_for_key_type(KeyType::MlDsa87)`
+  stays `None`, so an ML-DSA-87 key with no suite chosen is still refused.
 - New `suite_ops::HashAlgorithm`, `CryptoSuiteOps::hash` (default SHA-256) and
   `CryptoSuite::hash_algorithm`. Every existing suite keeps SHA-256; their
   output is byte-identical.
-- New `suite_ops::ProofValueEncoding` and `CryptoSuiteOps::proof_value_encoding`
-  (default base58btc). Verification still accepts any multibase prefix.
 - **Signer contract:** `Signer::sign` receives `H(proofConfig) || H(doc)` with
   the suite's hash — still 64 bytes for every existing suite, 128 bytes for
   `mldsa87-jcs-2024`. A remote signer that assumed 64 bytes must accept 128 for
   this suite; `prepare_sign_input` returns the right bytes.
-- **Behaviour change:** `prepare_sign_input` returns
-  `DataIntegrityError::MalformedProof` when its `cryptosuite` argument differs
-  from `proof_config.cryptosuite`. It used to hash under the argument and
-  return bytes whose signature would never verify.
+- **Fix:** `prepare_sign_input` returns `DataIntegrityError::MalformedProof`
+  when its `cryptosuite` argument differs from `proof_config.cryptosuite`. It
+  used to hash under the argument and return bytes whose signature never
+  verified.
+- The "no cryptosuite for this key" error now names the suites compiled in
+  for the key type, or says there are none.
 
 ## [0.10.0] - 2026-12-02
 
