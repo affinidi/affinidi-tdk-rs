@@ -296,25 +296,21 @@ impl DataIntegrityProof {
                 //
                 // `Signer::cryptosuite()`'s default is
                 // `default_for_key_type(..).unwrap_or(EddsaJcs2022)`, so a key
-                // type with no suite compiled in arrives carrying an Ed25519
+                // type with no default suite arrives carrying an Ed25519
                 // suite the caller never asked for. Reporting that as
                 // `KeyTypeMismatch { expected: Ed25519, .. }` blames them for
                 // the library's own invention, and names an algorithm that
                 // appears nowhere in their configuration.
                 //
-                // The honest message for that case is that no cryptosuite
-                // exists for the key in this build. It is reachable: a VTA can
-                // mint an ML-DSA key while this crate's `ml-dsa` feature is off.
+                // The honest message for that case names the suites this
+                // build has for the key, or says there are none. It is
+                // reachable: a VTA can mint a P-384 key, or an ML-DSA key
+                // while this crate's `ml-dsa` feature is off.
                 if !caller_chose_the_suite
                     && CryptoSuite::default_for_key_type(signer.key_type()).is_none()
                 {
                     return DataIntegrityError::UnsupportedCryptoSuite {
-                        name: format!(
-                            "no Data Integrity cryptosuite is available for {:?} in this \
-                             build (the key is usable for other signing, just not for a Data \
-                             Integrity proof)",
-                            signer.key_type(),
-                        ),
+                        name: no_default_suite_message(signer.key_type()),
                     };
                 }
                 // A genuine mismatch: the caller named a suite and handed it a
@@ -803,6 +799,28 @@ fn hashing_jcs(
         hash.digest(transformed_document.as_bytes()),
     ]
     .concat()
+}
+
+/// Why a key type with no default cryptosuite cannot sign, worded from the
+/// suites compiled into this build.
+fn no_default_suite_message(key_type: affinidi_secrets_resolver::secrets::KeyType) -> String {
+    let suites: Vec<String> = CryptoSuite::COMPILED
+        .iter()
+        .filter(|suite| suite.compatible_key_types().contains(&key_type))
+        .map(ToString::to_string)
+        .collect();
+    if suites.is_empty() {
+        format!(
+            "no Data Integrity cryptosuite in this build accepts {key_type:?} keys (the key is \
+             usable for other signing, just not for a Data Integrity proof)"
+        )
+    } else {
+        format!(
+            "{key_type:?} has no default Data Integrity cryptosuite; name one with \
+             SignOptions::with_cryptosuite: {}",
+            suites.join(", ")
+        )
+    }
 }
 
 /// The RDFC hashing algorithm.

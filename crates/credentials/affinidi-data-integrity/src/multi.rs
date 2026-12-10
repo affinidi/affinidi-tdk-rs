@@ -327,16 +327,22 @@ mod tests {
         let classical = make_signer("ed25519", 12);
         let category2 = make_signer("ml-dsa-44", 12);
         let category5 = make_signer("ml-dsa-87", 12);
-        let signers: Vec<&dyn Signer> = vec![&classical, &category5, &category2];
         let doc = json!({"mixed": "hashes"});
 
-        let proofs = DataIntegrityProof::sign_multi(&doc, &signers, SignOptions::new())
-            .await
-            .unwrap();
-        assert_eq!(
-            proofs[1].cryptosuite,
-            crate::crypto_suites::CryptoSuite::MlDsa87Jcs2024
-        );
+        // Each proof names its suite, so the three hashes are certain.
+        let mut proofs = Vec::new();
+        for (signer, suite) in [
+            (&classical, crate::CryptoSuite::EddsaJcs2022),
+            (&category5, crate::CryptoSuite::MlDsa87Jcs2024),
+            (&category2, crate::CryptoSuite::MlDsa44Jcs2024),
+        ] {
+            let options = SignOptions::new().with_cryptosuite(suite);
+            proofs.push(
+                DataIntegrityProof::sign(&doc, signer, options)
+                    .await
+                    .unwrap(),
+            );
+        }
 
         let result = verify_multi(
             &proofs,

@@ -34,6 +34,8 @@ post-quantum (ML-DSA, SLH-DSA) algorithms.
 
 **Default choice**: `eddsa-jcs-2022` — it is produced automatically for any Ed25519 `Signer` unless overridden via `SignOptions::with_cryptosuite(...)`. Prefer JCS over RDFC for new designs; RDFC is ~4× slower and mainly needed for JSON-LD interop.
 
+`mldsa87-jcs-2024` is never chosen by default: name it with `SignOptions::with_cryptosuite(...)`. The W3C draft defines ML-DSA-44 suites only, so this name follows its pattern without being in it; it hashes with SHA-512 and writes `proofValue` as base58btc (`z`) like the other suites here, not the draft's base64url (`u`).
+
 ## Feature flags
 
 | Feature | Default | Enables |

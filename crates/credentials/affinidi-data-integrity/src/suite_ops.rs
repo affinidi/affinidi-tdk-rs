@@ -7,7 +7,8 @@
 //!
 //! 1. Add an enum variant in `crypto_suites.rs`.
 //! 2. Add a new impl of `CryptoSuiteOps` here.
-//! 3. Add one arm to [`CryptoSuite::ops`] that routes to the new impl.
+//! 3. Add one arm to [`CryptoSuite::ops`] that routes to the new impl,
+//!    and list the variant in `CryptoSuite::COMPILED`.
 //!
 //! No registry and no dynamic dispatch in the hot path — the enum
 //! delegates to a static `&'static dyn CryptoSuiteOps` and the compiler
@@ -395,10 +396,11 @@ impl CryptoSuiteOps for MlDsa65Rdfc2024 {
 /// `mldsa87-jcs-2024` — ML-DSA-87 signatures over JCS-canonicalized documents,
 /// hashed with SHA-512.
 ///
-/// Not defined by W3C Quantum-Resistant Cryptosuites v1.0, whose ML-DSA-87
-/// rows are commented out of the draft. The name follows that spec's pattern and the hash its Table 3 (category 5
-/// → SHA-512). `proofValue` is base58btc like this crate's other suites, not
-/// the spec's base64url.
+/// Experimental and not defined by W3C Quantum-Resistant Cryptosuites v1.0,
+/// whose ML-DSA-87 rows are commented out of the draft: the name follows that
+/// spec's pattern and the hash its Table 3 (category 5 → SHA-512).
+/// `proofValue` is base58btc (`z`) like this crate's other suites, not the
+/// draft's base64url (`u`).
 pub struct MlDsa87Jcs2024;
 
 #[cfg(feature = "ml-dsa")]
@@ -414,11 +416,6 @@ impl CryptoSuiteOps for MlDsa87Jcs2024 {
     }
     fn hash_algorithm(&self) -> HashAlgorithm {
         HashAlgorithm::Sha512
-    }
-    // W3C says base64url (`u`); `z` until consumers that accept only base58btc
-    // ML-DSA proofs move. Switching is this one line.
-    fn proof_value_encoding(&self) -> ProofValueEncoding {
-        ProofValueEncoding::Base58Btc
     }
     fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
         affinidi_crypto::ml_dsa::verify_ml_dsa_87(key, data, sig)

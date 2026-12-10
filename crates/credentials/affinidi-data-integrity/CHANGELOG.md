@@ -40,6 +40,8 @@
   `DataIntegrityError::MalformedProof` when its `cryptosuite` argument differs
   from `proof_config.cryptosuite`. It used to hash under the argument and
   return bytes whose signature would never verify.
+- The "no cryptosuite for this key" error now names the suites compiled in
+  for the key type, or says there are none.
 - Requires affinidi-rdf-encoding 0.1.13.
 
 ## [0.10.0] - 2026-12-02

@@ -75,7 +75,7 @@ pub trait Signer: Send + Sync {
     /// signer tied to RDFC-canonicalized VCs, or a future hybrid scheme.
     ///
     /// Falls back to [`CryptoSuite::EddsaJcs2022`] for key types that
-    /// have no compiled-in suite — callers must then override via
+    /// have no default suite — callers must then override via
     /// [`crate::SignOptions::with_cryptosuite`] or the library will error
     /// with a key-type mismatch.
     fn cryptosuite(&self) -> CryptoSuite {
