@@ -13,12 +13,16 @@
 //!
 //! 1. Canonicalize the document (JCS or RDFC, determined by cryptosuite).
 //! 2. Canonicalize the proof config (same algorithm).
-//! 3. Hash each with SHA-256 and concatenate (`proof_hash || doc_hash`).
-//! 4. Hand those 64 bytes to [`Signer::sign`].
+//! 3. Hash each with the cryptosuite's hash
+//!    ([`CryptoSuite::hash_algorithm`]) and concatenate
+//!    (`proof_hash || doc_hash`).
+//! 4. Hand those bytes to [`Signer::sign`]: 64 bytes for SHA-256 suites
+//!    (every suite except `mldsa87-jcs-2024`), 128 bytes for
+//!    `mldsa87-jcs-2024` (SHA-512).
 //!
-//! A remote signer must sign exactly those 64 bytes. The library-provided
-//! [`crate::prepare_sign_input`] helper returns that byte slice ahead of
-//! time for remote-signing protocols that need it.
+//! A remote signer must sign exactly those bytes, and must not assume a
+//! fixed length. The library-provided [`crate::prepare_sign_input`] helper
+//! returns them ahead of time for remote-signing protocols that need it.
 
 use affinidi_secrets_resolver::secrets::{KeyType, Secret};
 use async_trait::async_trait;

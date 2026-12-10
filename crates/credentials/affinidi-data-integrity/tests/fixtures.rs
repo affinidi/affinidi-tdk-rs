@@ -57,6 +57,8 @@ async fn build_secret(fixture: &Fixture) -> Option<Secret> {
         "mldsa44-jcs-2024" | "mldsa44-rdfc-2024" => {
             Some(Secret::generate_ml_dsa_44(kid, Some(&seed)))
         }
+        #[cfg(feature = "ml-dsa")]
+        "mldsa87-jcs-2024" => Some(Secret::generate_ml_dsa_87(kid, Some(&seed))),
         _ => None,
     }
 }
@@ -93,7 +95,10 @@ async fn run_fixture(path: &Path) {
         suite_name,
         "eddsa-jcs-2022" | "eddsa-rdfc-2022" | "bbs-2023"
     ) || (cfg!(feature = "ml-dsa")
-        && matches!(suite_name, "mldsa44-jcs-2024" | "mldsa44-rdfc-2024"))
+        && matches!(
+            suite_name,
+            "mldsa44-jcs-2024" | "mldsa44-rdfc-2024" | "mldsa87-jcs-2024"
+        ))
         || (cfg!(feature = "slh-dsa")
             && matches!(suite_name, "slhdsa128-jcs-2024" | "slhdsa128-rdfc-2024"));
     if !suite_supported {

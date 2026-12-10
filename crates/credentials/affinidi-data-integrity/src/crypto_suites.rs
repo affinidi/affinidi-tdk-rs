@@ -6,7 +6,7 @@ use affinidi_secrets_resolver::secrets::KeyType;
 use serde::{Deserialize, Serialize};
 
 use crate::DataIntegrityError;
-use crate::suite_ops::{self, Canonicalization, CryptoSuiteOps};
+use crate::suite_ops::{self, Canonicalization, CryptoSuiteOps, HashAlgorithm};
 
 /// Supported Data Integrity cryptosuites.
 ///
@@ -29,8 +29,8 @@ pub enum CryptoSuite {
     /// ECDSA JCS 2019 spec — ES256 over JCS-canonicalized documents.
     ///
     /// **P-256 only.** The spec also defines P-384, but pairs it with
-    /// SHA-384, and this pipeline hashes with SHA-256 unconditionally
-    /// (`prepare_sign_input`). Accepting a P-384 key here would emit
+    /// SHA-384, and this suite hashes with SHA-256
+    /// ([`CryptoSuiteOps::hash`]). Accepting a P-384 key here would emit
     /// proofs that no conformant verifier reproduces, so the key-type
     /// list is deliberately narrower than the spec's.
     ///
@@ -51,6 +51,13 @@ pub enum CryptoSuite {
     #[cfg(feature = "ml-dsa")]
     #[serde(rename = "mldsa44-rdfc-2024")]
     MlDsa44Rdfc2024,
+    /// ML-DSA-87 with JCS canonicalization and SHA-512 (experimental).
+    ///
+    /// Not defined by W3C `di-quantum-safe`, whose suites stop at ML-DSA-44;
+    /// named after its pattern, hashed per its Table 3 (category 5 → SHA-512).
+    #[cfg(feature = "ml-dsa")]
+    #[serde(rename = "mldsa87-jcs-2024")]
+    MlDsa87Jcs2024,
     /// SLH-DSA-SHA2-128s with JCS canonicalization — W3C `di-quantum-safe` v0.3 (experimental).
     #[cfg(feature = "slh-dsa")]
     #[serde(rename = "slhdsa128-jcs-2024")]
@@ -75,6 +82,8 @@ impl TryFrom<&str> for CryptoSuite {
             "mldsa44-jcs-2024" => Ok(CryptoSuite::MlDsa44Jcs2024),
             #[cfg(feature = "ml-dsa")]
             "mldsa44-rdfc-2024" => Ok(CryptoSuite::MlDsa44Rdfc2024),
+            #[cfg(feature = "ml-dsa")]
+            "mldsa87-jcs-2024" => Ok(CryptoSuite::MlDsa87Jcs2024),
             #[cfg(feature = "slh-dsa")]
             "slhdsa128-jcs-2024" => Ok(CryptoSuite::SlhDsa128Jcs2024),
             #[cfg(feature = "slh-dsa")]
@@ -123,6 +132,8 @@ impl CryptoSuite {
             CryptoSuite::MlDsa44Jcs2024 => &suite_ops::MlDsa44Jcs2024,
             #[cfg(feature = "ml-dsa")]
             CryptoSuite::MlDsa44Rdfc2024 => &suite_ops::MlDsa44Rdfc2024,
+            #[cfg(feature = "ml-dsa")]
+            CryptoSuite::MlDsa87Jcs2024 => &suite_ops::MlDsa87Jcs2024,
             #[cfg(feature = "slh-dsa")]
             CryptoSuite::SlhDsa128Jcs2024 => &suite_ops::SlhDsa128Jcs2024,
             #[cfg(feature = "slh-dsa")]
@@ -168,6 +179,8 @@ impl CryptoSuite {
             KeyType::P256 => Some(CryptoSuite::EcdsaJcs2019),
             #[cfg(feature = "ml-dsa")]
             KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa87 => Some(CryptoSuite::MlDsa87Jcs2024),
             #[cfg(feature = "slh-dsa")]
             KeyType::SlhDsaSha2_128s => Some(CryptoSuite::SlhDsa128Jcs2024),
             _ => None,
@@ -178,6 +191,14 @@ impl CryptoSuite {
     /// `false` for JCS or a custom scheme.
     pub fn is_rdfc(&self) -> bool {
         matches!(self.ops().canonicalization(), Canonicalization::Rdfc)
+    }
+
+    /// The hash this suite applies to the canonical proof config and
+    /// document. A [`crate::signer::Signer`] receives
+    /// `H(proofConfig) || H(doc)`, so `2 * hash_algorithm().output_len()`
+    /// bytes: 64 for SHA-256 suites, 128 for `mldsa87-jcs-2024`.
+    pub fn hash_algorithm(&self) -> HashAlgorithm {
+        self.ops().hash()
     }
 
     /// Verifies a signature against the data using this cryptosuite.
@@ -295,8 +316,8 @@ mod tests {
         );
     }
 
-    /// The spec defines P-384 for this suite, but pairs it with SHA-384 while
-    /// this pipeline hashes with SHA-256 unconditionally. Accepting a P-384 key
+    /// The spec defines P-384 for this suite, but pairs it with SHA-384, and
+    /// this suite's hash is SHA-256. Accepting a P-384 key
     /// would emit proofs no conformant verifier reproduces, so the narrowing is
     /// deliberate — assert it rather than let a later "completeness" patch
     /// widen it back.
