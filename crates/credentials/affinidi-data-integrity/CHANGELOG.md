@@ -2,7 +2,7 @@
 
 ## [0.10.1] - 2026-12-11
 
-`mldsa65-jcs-2024` and `mldsa65-rdfc-2024`, per W3C Quantum-Resistant Cryptosuites v1.0
+`mldsa65-jcs-2024` and `mldsa65-rdfc-2024`, per W3C Quantum-Resistant Cryptosuites v1.0, and `mldsa87-jcs-2024`; the hash and `proofValue` encoding are per-suite properties
 
 - **Added: `CryptoSuite::{MlDsa65Jcs2024, MlDsa65Rdfc2024}`** (feature
   `ml-dsa`). Both hash with SHA-384 (RDFC-1.0 too), encode `proofValue` as
@@ -11,16 +11,35 @@
   Verified against the specification's test vectors.
 - **Behaviour change: an ML-DSA-65 key now signs.** `default_for_key_type`
   gives it `mldsa65-jcs-2024`, where it used to be refused with
-  `UnsupportedCryptoSuite`. ML-DSA-87 still has no suite (the specification
-  defines none) and is still refused; the error now says so.
+  `UnsupportedCryptoSuite`.
+- **New: `CryptoSuite::MlDsa87Jcs2024`** (`"mldsa87-jcs-2024"`, `ml-dsa` feature):
+  ML-DSA-87 over JCS, hashing with SHA-512 per W3C Quantum-Resistant
+  Cryptosuites Table 3 (category 5). Experimental and **not defined by the W3C
+  Quantum-Resistant Cryptosuites draft**, which defines ML-DSA-44 and ML-DSA-65
+  suites and comments its ML-DSA-87 rows out; the name follows the draft's
+  pattern but is not in it.
+  `proofValue` is base58btc (`z`) like the other suites here.
+- **Behaviour change:** an ML-DSA-87 key with no suite chosen now signs with
+  `mldsa87-jcs-2024`; it used to be refused with `UnsupportedCryptoSuite`.
+  `CryptoSuite::default_for_key_type(KeyType::MlDsa87)` returns it.
 - **Fixed: an RDFC proof without its own `@context` is canonicalized under
   the document's**, as VC Data Integrity specifies, so such proofs from other
   implementations verify. Proofs this crate signs carry `@context` and are
   unaffected.
-- **Added: `suite_ops::{HashAlgorithm, ProofValueEncoding}`** and the
-  `CryptoSuiteOps` methods `hash_algorithm`, `proof_value_encoding` and
-  `hoists_context`, with defaults that keep every existing suite's output
-  unchanged.
+- **Added: `suite_ops::{HashAlgorithm, ProofValueEncoding}`**,
+  `CryptoSuite::hash_algorithm` and the `CryptoSuiteOps` methods
+  `hash_algorithm`, `proof_value_encoding` and `hoists_context`, with defaults
+  (SHA-256, base58btc, no hoisting) that keep every existing suite's output
+  byte-identical. Verification still accepts any multibase prefix.
+- **Signer contract:** `Signer::sign` receives `H(proofConfig) || H(doc)` with
+  the suite's hash — still 64 bytes for every existing suite, 96 for the
+  `mldsa65-*` suites (SHA-384) and 128 for `mldsa87-jcs-2024` (SHA-512). A
+  remote signer that assumed 64 bytes must accept the others;
+  `prepare_sign_input` returns the right bytes.
+- **Behaviour change:** `prepare_sign_input` returns
+  `DataIntegrityError::MalformedProof` when its `cryptosuite` argument differs
+  from `proof_config.cryptosuite`. It used to hash under the argument and
+  return bytes whose signature would never verify.
 - Requires affinidi-rdf-encoding 0.1.13.
 
 ## [0.10.0] - 2026-12-02

@@ -6,7 +6,7 @@ use affinidi_secrets_resolver::secrets::KeyType;
 use serde::{Deserialize, Serialize};
 
 use crate::DataIntegrityError;
-use crate::suite_ops::{self, Canonicalization, CryptoSuiteOps};
+use crate::suite_ops::{self, Canonicalization, CryptoSuiteOps, HashAlgorithm};
 
 /// Supported Data Integrity cryptosuites.
 ///
@@ -29,8 +29,8 @@ pub enum CryptoSuite {
     /// ECDSA JCS 2019 spec — ES256 over JCS-canonicalized documents.
     ///
     /// **P-256 only.** The spec also defines P-384, but pairs it with
-    /// SHA-384, and this pipeline hashes with SHA-256 unconditionally
-    /// (`prepare_sign_input`). Accepting a P-384 key here would emit
+    /// SHA-384, and this suite hashes with SHA-256
+    /// ([`CryptoSuiteOps::hash`]). Accepting a P-384 key here would emit
     /// proofs that no conformant verifier reproduces, so the key-type
     /// list is deliberately narrower than the spec's.
     ///
@@ -66,6 +66,15 @@ pub enum CryptoSuite {
     #[cfg(feature = "ml-dsa")]
     #[serde(rename = "mldsa65-rdfc-2024")]
     MlDsa65Rdfc2024,
+    /// ML-DSA-87 with JCS canonicalization and SHA-512 (experimental).
+    ///
+    /// Not defined by W3C Quantum-Resistant Cryptosuites v1.0, whose ML-DSA
+    /// suites stop at ML-DSA-65 (its ML-DSA-87 rows are commented out); the
+    /// name follows its pattern and the hash its Table 3 (category 5 →
+    /// SHA-512). `proofValue` is base58btc (`z`), not the draft's base64url.
+    #[cfg(feature = "ml-dsa")]
+    #[serde(rename = "mldsa87-jcs-2024")]
+    MlDsa87Jcs2024,
     /// SLH-DSA-SHA2-128s with JCS canonicalization — W3C `di-quantum-safe` v0.3 (experimental).
     #[cfg(feature = "slh-dsa")]
     #[serde(rename = "slhdsa128-jcs-2024")]
@@ -94,6 +103,8 @@ impl TryFrom<&str> for CryptoSuite {
             "mldsa65-jcs-2024" => Ok(CryptoSuite::MlDsa65Jcs2024),
             #[cfg(feature = "ml-dsa")]
             "mldsa65-rdfc-2024" => Ok(CryptoSuite::MlDsa65Rdfc2024),
+            #[cfg(feature = "ml-dsa")]
+            "mldsa87-jcs-2024" => Ok(CryptoSuite::MlDsa87Jcs2024),
             #[cfg(feature = "slh-dsa")]
             "slhdsa128-jcs-2024" => Ok(CryptoSuite::SlhDsa128Jcs2024),
             #[cfg(feature = "slh-dsa")]
@@ -146,6 +157,8 @@ impl CryptoSuite {
             CryptoSuite::MlDsa65Jcs2024 => &suite_ops::MlDsa65Jcs2024,
             #[cfg(feature = "ml-dsa")]
             CryptoSuite::MlDsa65Rdfc2024 => &suite_ops::MlDsa65Rdfc2024,
+            #[cfg(feature = "ml-dsa")]
+            CryptoSuite::MlDsa87Jcs2024 => &suite_ops::MlDsa87Jcs2024,
             #[cfg(feature = "slh-dsa")]
             CryptoSuite::SlhDsa128Jcs2024 => &suite_ops::SlhDsa128Jcs2024,
             #[cfg(feature = "slh-dsa")]
@@ -193,9 +206,8 @@ impl CryptoSuite {
             KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
             #[cfg(feature = "ml-dsa")]
             KeyType::MlDsa65 => Some(CryptoSuite::MlDsa65Jcs2024),
-            // No ML-DSA-87 suite is defined (its rows are commented out of
-            // W3C Quantum-Resistant Cryptosuites v1.0), so `MlDsa87` falls
-            // through to `None`.
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa87 => Some(CryptoSuite::MlDsa87Jcs2024),
             #[cfg(feature = "slh-dsa")]
             KeyType::SlhDsaSha2_128s => Some(CryptoSuite::SlhDsa128Jcs2024),
             _ => None,
@@ -206,6 +218,15 @@ impl CryptoSuite {
     /// `false` for JCS or a custom scheme.
     pub fn is_rdfc(&self) -> bool {
         matches!(self.ops().canonicalization(), Canonicalization::Rdfc)
+    }
+
+    /// The hash this suite applies to the canonical proof config and
+    /// document. A [`crate::signer::Signer`] receives
+    /// `H(proofConfig) || H(doc)`, so `2 * hash_algorithm().output_len()`
+    /// bytes: 64 for SHA-256 suites, 96 for the `mldsa65-*` suites
+    /// (SHA-384), 128 for `mldsa87-jcs-2024` (SHA-512).
+    pub fn hash_algorithm(&self) -> HashAlgorithm {
+        self.ops().hash_algorithm()
     }
 
     /// Verifies a signature against the data using this cryptosuite.
@@ -323,8 +344,8 @@ mod tests {
         );
     }
 
-    /// The spec defines P-384 for this suite, but pairs it with SHA-384 while
-    /// this pipeline hashes with SHA-256 unconditionally. Accepting a P-384 key
+    /// The spec defines P-384 for this suite, but pairs it with SHA-384, and
+    /// this suite's hash is SHA-256. Accepting a P-384 key
     /// would emit proofs no conformant verifier reproduces, so the narrowing is
     /// deliberate — assert it rather than let a later "completeness" patch
     /// widen it back.
@@ -391,17 +412,24 @@ mod tests {
         );
     }
 
-    /// No ML-DSA-87 suite is defined, so its would-be names are unknown
-    /// cryptosuites and an ML-DSA-87 key has no default.
+    /// ML-DSA-87 has `mldsa87-jcs-2024` (SHA-512, base58btc) and no RDFC
+    /// suite: `mldsa87-rdfc-2024` stays an unknown cryptosuite.
     #[cfg(feature = "ml-dsa")]
     #[test]
-    fn ml_dsa_87_has_no_suite() {
-        for name in ["mldsa87-jcs-2024", "mldsa87-rdfc-2024"] {
-            assert!(matches!(
-                CryptoSuite::try_from(name),
-                Err(crate::DataIntegrityError::UnsupportedCryptoSuite { .. })
-            ));
-        }
-        assert_eq!(CryptoSuite::default_for_key_type(KeyType::MlDsa87), None);
+    fn ml_dsa_87_has_the_jcs_suite_only() {
+        use crate::suite_ops::{HashAlgorithm, ProofValueEncoding};
+        let suite = CryptoSuite::try_from("mldsa87-jcs-2024").unwrap();
+        assert_eq!(suite, CryptoSuite::MlDsa87Jcs2024);
+        assert_eq!(suite.hash_algorithm(), HashAlgorithm::Sha512);
+        assert_eq!(
+            suite.ops().proof_value_encoding(),
+            ProofValueEncoding::Base58Btc
+        );
+        assert!(suite.validate_key_type(KeyType::MlDsa87).is_ok());
+        assert!(suite.validate_key_type(KeyType::MlDsa65).is_err());
+        assert!(matches!(
+            CryptoSuite::try_from("mldsa87-rdfc-2024"),
+            Err(crate::DataIntegrityError::UnsupportedCryptoSuite { .. })
+        ));
     }
 }

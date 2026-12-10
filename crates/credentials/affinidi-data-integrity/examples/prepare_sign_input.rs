@@ -59,8 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- 3. Compute the exact bytes a remote signer would receive ---
     //
-    // These are the 64 bytes (`SHA-256(proof_config) || SHA-256(doc)`)
-    // that the library would pass to `Signer::sign`. Submit this payload
+    // These are the bytes (`H(proof_config) || H(doc)`, 64 for this
+    // SHA-256 suite) that the library would pass to `Signer::sign`. Submit this payload
     // to your KMS / HSM / remote signing service.
     let sign_input = prepare_sign_input(&credential, &proof_config, suite)?;
     println!("sign_input: {} bytes", sign_input.len());

@@ -25,7 +25,7 @@ proof.verify_with_public_key(&doc, secret.get_public_bytes(), VerifyOptions::new
 # Post-quantum cryptography
 
 Enable the `post-quantum` feature (off by default) to sign with
-ML-DSA-44, ML-DSA-65 or SLH-DSA-SHA2-128s:
+ML-DSA-44, ML-DSA-65, ML-DSA-87 or SLH-DSA-SHA2-128s:
 
 ```ignore
 [dependencies]
@@ -33,9 +33,12 @@ affinidi-data-integrity = { version = "0.8", features = ["post-quantum"] }
 ```
 
 Then generate a PQC key — the library selects `mldsa44-jcs-2024`,
-`mldsa65-jcs-2024` or `slhdsa128-jcs-2024` automatically from the key type.
+`mldsa65-jcs-2024`, `mldsa87-jcs-2024` or `slhdsa128-jcs-2024`
+automatically from the key type.
 The ML-DSA-65 suites hash with SHA-384, as W3C Quantum-Resistant
-Cryptosuites v1.0 specifies; ML-DSA-87 has no suite.
+Cryptosuites v1.0 specifies. An ML-DSA-87 key gets `mldsa87-jcs-2024`
+(SHA-512, base58btc `proofValue`): the name follows the W3C pattern, but the
+suite is not defined by the W3C draft, which comments its ML-DSA-87 rows out.
 
 # Cryptosuites
 
@@ -300,21 +303,16 @@ impl DataIntegrityProof {
                 // appears nowhere in their configuration.
                 //
                 // The honest message for that case is that no cryptosuite
-                // exists for the key — which for ML-DSA-87 is a fact about
-                // W3C Quantum-Resistant Cryptosuites v1.0, which defines
-                // ML-DSA-44 and ML-DSA-65 suites only, not a defect to be
-                // worked around. It is reachable: a VTA can mint an ML-DSA-87
-                // key.
+                // exists for the key in this build. It is reachable: a VTA can
+                // mint an ML-DSA key while this crate's `ml-dsa` feature is off.
                 if !caller_chose_the_suite
                     && CryptoSuite::default_for_key_type(signer.key_type()).is_none()
                 {
                     return DataIntegrityError::UnsupportedCryptoSuite {
                         name: format!(
                             "no Data Integrity cryptosuite is available for {:?} in this \
-                             build. W3C Quantum-Resistant Cryptosuites v1.0 defines ML-DSA \
-                             suites for ML-DSA-44 (mldsa44-*-2024) and ML-DSA-65 \
-                             (mldsa65-*-2024) only, none for ML-DSA-87; the key is usable \
-                             for other signing, just not for a Data Integrity proof",
+                             build (the key is usable for other signing, just not for a Data \
+                             Integrity proof)",
                             signer.key_type(),
                         ),
                     };
@@ -853,6 +851,10 @@ fn rdfc_hash_safe(
 /// Returns the byte string a [`Signer`] is expected to sign over, given
 /// a document, a partial proof config, and the target cryptosuite.
 ///
+/// The bytes are `H(proof_config) || H(document)` with the suite's
+/// [`CryptoSuite::hash_algorithm`]: 64 bytes for SHA-256 suites, 96 for the
+/// `mldsa65-*` suites (SHA-384), 128 for `mldsa87-jcs-2024` (SHA-512).
+///
 /// Remote signers (KMS, HSM) typically want this so they can submit a
 /// well-formed "sign these bytes" request to their backend without
 /// re-implementing canonicalization. The returned bytes are exactly
@@ -861,6 +863,10 @@ fn rdfc_hash_safe(
 /// `proof_config` should be the proof JSON value with `proofValue`
 /// absent but all other fields set (cryptosuite, verificationMethod,
 /// proofPurpose, created, optional @context).
+///
+/// `cryptosuite` must equal `proof_config.cryptosuite`, else
+/// [`DataIntegrityError::MalformedProof`]: hashing under one suite while the
+/// config names another yields a proof no verifier accepts.
 pub fn prepare_sign_input<S>(
     data_doc: &S,
     proof_config: &DataIntegrityProof,
@@ -869,6 +875,12 @@ pub fn prepare_sign_input<S>(
 where
     S: Serialize,
 {
+    if proof_config.cryptosuite != cryptosuite {
+        return Err(DataIntegrityError::MalformedProof(format!(
+            "proof config names cryptosuite {} but the sign input was requested for {cryptosuite}",
+            proof_config.cryptosuite
+        )));
+    }
     if cryptosuite.is_rdfc() {
         let doc_value = serde_json::to_value(data_doc).map_err(|e| {
             DataIntegrityError::Canonicalization(format!("document serialize: {e}"))
@@ -1042,11 +1054,14 @@ mod tests {
     use chrono::Utc;
     use serde_json::json;
 
-    use crate::{DataIntegrityError, DataIntegrityProof, SignOptions, VerifyOptions, hashing_jcs};
+    use crate::{
+        DataIntegrityError, DataIntegrityProof, SignOptions, VerifyOptions, hashing_jcs,
+        suite_ops::HashAlgorithm,
+    };
 
     #[test]
     fn hashing_working() {
-        let hash = hashing_jcs(crate::HashAlgorithm::Sha256, "test1", "test2");
+        let hash = hashing_jcs(HashAlgorithm::Sha256, "test1", "test2");
         let mut output = String::new();
         for x in hash {
             output.push_str(&format!("{x:02x}"));

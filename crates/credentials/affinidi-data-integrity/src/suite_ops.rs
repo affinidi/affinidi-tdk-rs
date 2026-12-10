@@ -318,8 +318,7 @@ impl CryptoSuiteOps for MlDsa44Rdfc2024 {
 // The spec's #MLSuitesTable pairs ML-DSA-65 (security category 3) with
 // SHA-384, for both halves of the hash and, for rdfc, for RDFC-1.0 itself.
 // Its `proofValue` is multibase base64url (`u`), and every `jcs` suite sets
-// `hoistContext`. ML-DSA-87 has no suite: its rows are commented out of the
-// specification, so `mldsa87-*` is refused as an unknown cryptosuite.
+// `hoistContext`.
 
 #[cfg(feature = "ml-dsa")]
 /// `mldsa65-jcs-2024` — ML-DSA-65 signatures over JCS-canonicalized
@@ -385,6 +384,45 @@ impl CryptoSuiteOps for MlDsa65Rdfc2024 {
     }
     fn proof_value_encoding(&self) -> ProofValueEncoding {
         ProofValueEncoding::Base64UrlNoPad
+    }
+}
+
+// ---------------------------------------------------------------------
+// ML-DSA-87 (FIPS 204)
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "ml-dsa")]
+/// `mldsa87-jcs-2024` — ML-DSA-87 signatures over JCS-canonicalized documents,
+/// hashed with SHA-512.
+///
+/// Not defined by W3C Quantum-Resistant Cryptosuites v1.0, whose ML-DSA-87
+/// rows are commented out of the draft. The name follows that spec's pattern and the hash its Table 3 (category 5
+/// → SHA-512). `proofValue` is base58btc like this crate's other suites, not
+/// the spec's base64url.
+pub struct MlDsa87Jcs2024;
+
+#[cfg(feature = "ml-dsa")]
+impl CryptoSuiteOps for MlDsa87Jcs2024 {
+    fn name(&self) -> &'static str {
+        "mldsa87-jcs-2024"
+    }
+    fn canonicalization(&self) -> Canonicalization {
+        Canonicalization::Jcs
+    }
+    fn compatible_key_types(&self) -> &'static [KeyType] {
+        &[KeyType::MlDsa87]
+    }
+    fn hash_algorithm(&self) -> HashAlgorithm {
+        HashAlgorithm::Sha512
+    }
+    // W3C says base64url (`u`); `z` until consumers that accept only base58btc
+    // ML-DSA proofs move. Switching is this one line.
+    fn proof_value_encoding(&self) -> ProofValueEncoding {
+        ProofValueEncoding::Base58Btc
+    }
+    fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
+        affinidi_crypto::ml_dsa::verify_ml_dsa_87(key, data, sig)
+            .map_err(|e| crypto_verify_error(CryptoSuite::MlDsa87Jcs2024, &e))
     }
 }
 

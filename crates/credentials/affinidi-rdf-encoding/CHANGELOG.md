@@ -5,7 +5,8 @@
 RDFC-1.0 with SHA-384, for the quantum-resistant Data Integrity suites
 
 - **Added: `rdfc1::HashAlgorithm`** (`#[non_exhaustive]`: `Sha256`, the
-  default, and `Sha384`), `CanonicalizeOptions::hash` / `with_hash`, and
+  default, `Sha384` and `Sha512`; affinidi-data-integrity uses SHA-512 for
+  `mldsa87-jcs-2024`'s JCS hashes), `CanonicalizeOptions::hash` / `with_hash`, and
   `canonicalize_and_hash_with`. RDFC-1.0 §4.4 lets a caller choose the hash;
   W3C Quantum-Resistant Cryptosuites run it under SHA-384. Checked against the
   W3C rdf-canon SHA-384 case (test075) and the quantum-resistant suite's

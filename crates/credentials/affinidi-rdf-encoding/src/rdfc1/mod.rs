@@ -5,7 +5,7 @@ pub mod identifier_issuer;
 
 use std::collections::{BTreeMap, HashMap};
 
-use sha2::{Digest, Sha256, Sha384};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::error::Result;
 use crate::model::{BlankNode, Dataset, GraphLabel, Object, Quad, Subject};
@@ -30,14 +30,18 @@ pub enum HashAlgorithm {
     Sha256,
     /// SHA-384.
     Sha384,
+    /// SHA-512.
+    Sha512,
 }
 
 impl HashAlgorithm {
-    /// The digest of `data`: 32 bytes for SHA-256, 48 for SHA-384.
+    /// The digest of `data`: 32 bytes for SHA-256, 48 for SHA-384, 64 for
+    /// SHA-512.
     pub fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
             Self::Sha256 => Sha256::digest(data).to_vec(),
             Self::Sha384 => Sha384::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
         }
     }
 
@@ -46,6 +50,7 @@ impl HashAlgorithm {
         match self {
             Self::Sha256 => 32,
             Self::Sha384 => 48,
+            Self::Sha512 => 64,
         }
     }
 }
