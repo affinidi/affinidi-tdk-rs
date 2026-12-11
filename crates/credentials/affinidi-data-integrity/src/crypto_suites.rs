@@ -51,6 +51,21 @@ pub enum CryptoSuite {
     #[cfg(feature = "ml-dsa")]
     #[serde(rename = "mldsa44-rdfc-2024")]
     MlDsa44Rdfc2024,
+    /// ML-DSA-65 with JCS canonicalization and SHA-384 — W3C Quantum-Resistant
+    /// Cryptosuites v1.0 (experimental). `proofValue` is base64url (`u`).
+    ///
+    /// <https://w3c.github.io/vc-di-quantum-resistant/>
+    #[cfg(feature = "ml-dsa")]
+    #[serde(rename = "mldsa65-jcs-2024")]
+    MlDsa65Jcs2024,
+    /// ML-DSA-65 with RDFC-1.0 canonicalization and SHA-384 (for RDFC-1.0 too)
+    /// — W3C Quantum-Resistant Cryptosuites v1.0 (experimental). `proofValue`
+    /// is base64url (`u`).
+    ///
+    /// <https://w3c.github.io/vc-di-quantum-resistant/>
+    #[cfg(feature = "ml-dsa")]
+    #[serde(rename = "mldsa65-rdfc-2024")]
+    MlDsa65Rdfc2024,
     /// SLH-DSA-SHA2-128s with JCS canonicalization — W3C `di-quantum-safe` v0.3 (experimental).
     #[cfg(feature = "slh-dsa")]
     #[serde(rename = "slhdsa128-jcs-2024")]
@@ -75,6 +90,10 @@ impl TryFrom<&str> for CryptoSuite {
             "mldsa44-jcs-2024" => Ok(CryptoSuite::MlDsa44Jcs2024),
             #[cfg(feature = "ml-dsa")]
             "mldsa44-rdfc-2024" => Ok(CryptoSuite::MlDsa44Rdfc2024),
+            #[cfg(feature = "ml-dsa")]
+            "mldsa65-jcs-2024" => Ok(CryptoSuite::MlDsa65Jcs2024),
+            #[cfg(feature = "ml-dsa")]
+            "mldsa65-rdfc-2024" => Ok(CryptoSuite::MlDsa65Rdfc2024),
             #[cfg(feature = "slh-dsa")]
             "slhdsa128-jcs-2024" => Ok(CryptoSuite::SlhDsa128Jcs2024),
             #[cfg(feature = "slh-dsa")]
@@ -123,6 +142,10 @@ impl CryptoSuite {
             CryptoSuite::MlDsa44Jcs2024 => &suite_ops::MlDsa44Jcs2024,
             #[cfg(feature = "ml-dsa")]
             CryptoSuite::MlDsa44Rdfc2024 => &suite_ops::MlDsa44Rdfc2024,
+            #[cfg(feature = "ml-dsa")]
+            CryptoSuite::MlDsa65Jcs2024 => &suite_ops::MlDsa65Jcs2024,
+            #[cfg(feature = "ml-dsa")]
+            CryptoSuite::MlDsa65Rdfc2024 => &suite_ops::MlDsa65Rdfc2024,
             #[cfg(feature = "slh-dsa")]
             CryptoSuite::SlhDsa128Jcs2024 => &suite_ops::SlhDsa128Jcs2024,
             #[cfg(feature = "slh-dsa")]
@@ -168,6 +191,11 @@ impl CryptoSuite {
             KeyType::P256 => Some(CryptoSuite::EcdsaJcs2019),
             #[cfg(feature = "ml-dsa")]
             KeyType::MlDsa44 => Some(CryptoSuite::MlDsa44Jcs2024),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa65 => Some(CryptoSuite::MlDsa65Jcs2024),
+            // No ML-DSA-87 suite is defined (its rows are commented out of
+            // W3C Quantum-Resistant Cryptosuites v1.0), so `MlDsa87` falls
+            // through to `None`.
             #[cfg(feature = "slh-dsa")]
             KeyType::SlhDsaSha2_128s => Some(CryptoSuite::SlhDsa128Jcs2024),
             _ => None,
@@ -328,5 +356,52 @@ mod tests {
     #[test]
     fn ecdsa_jcs_2019_uses_jcs_not_rdfc() {
         assert!(!CryptoSuite::EcdsaJcs2019.is_rdfc());
+    }
+
+    /// The ML-DSA-65 suites parse, take only ML-DSA-65 keys, hash with
+    /// SHA-384, and ML-DSA-65 defaults to the JCS one.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_65_suites_are_sha384_and_take_only_ml_dsa_65() {
+        use crate::suite_ops::{HashAlgorithm, ProofValueEncoding};
+        for (name, suite, rdfc) in [
+            ("mldsa65-jcs-2024", CryptoSuite::MlDsa65Jcs2024, false),
+            ("mldsa65-rdfc-2024", CryptoSuite::MlDsa65Rdfc2024, true),
+        ] {
+            assert_eq!(CryptoSuite::try_from(name).unwrap(), suite);
+            assert_eq!(suite.to_string(), name);
+            assert_eq!(suite.is_rdfc(), rdfc);
+            assert_eq!(suite.ops().hash_algorithm(), HashAlgorithm::Sha384);
+            assert_eq!(
+                suite.ops().proof_value_encoding(),
+                ProofValueEncoding::Base64UrlNoPad
+            );
+            assert!(suite.validate_key_type(KeyType::MlDsa65).is_ok());
+            assert!(suite.validate_key_type(KeyType::MlDsa44).is_err());
+            assert!(suite.validate_key_type(KeyType::MlDsa87).is_err());
+        }
+        assert_eq!(
+            CryptoSuite::default_for_key_type(KeyType::MlDsa65),
+            Some(CryptoSuite::MlDsa65Jcs2024)
+        );
+        // The ML-DSA-44 suites keep SHA-256.
+        assert_eq!(
+            CryptoSuite::MlDsa44Jcs2024.ops().hash_algorithm(),
+            HashAlgorithm::Sha256
+        );
+    }
+
+    /// No ML-DSA-87 suite is defined, so its would-be names are unknown
+    /// cryptosuites and an ML-DSA-87 key has no default.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_87_has_no_suite() {
+        for name in ["mldsa87-jcs-2024", "mldsa87-rdfc-2024"] {
+            assert!(matches!(
+                CryptoSuite::try_from(name),
+                Err(crate::DataIntegrityError::UnsupportedCryptoSuite { .. })
+            ));
+        }
+        assert_eq!(CryptoSuite::default_for_key_type(KeyType::MlDsa87), None);
     }
 }

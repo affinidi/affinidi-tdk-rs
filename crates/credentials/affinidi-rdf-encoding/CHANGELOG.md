@@ -1,5 +1,17 @@
 # Affinidi RDF Encoding Changelog
 
+## [0.1.13] - 2026-12-11
+
+RDFC-1.0 with SHA-384, for the quantum-resistant Data Integrity suites
+
+- **Added: `rdfc1::HashAlgorithm`** (`#[non_exhaustive]`: `Sha256`, the
+  default, and `Sha384`), `CanonicalizeOptions::hash` / `with_hash`, and
+  `canonicalize_and_hash_with`. RDFC-1.0 §4.4 lets a caller choose the hash;
+  W3C Quantum-Resistant Cryptosuites run it under SHA-384. Checked against the
+  W3C rdf-canon SHA-384 case (test075) and the quantum-resistant suite's
+  SHA-256 → SHA-384 relabelling vectors.
+- SHA-256 output is unchanged.
+
 ## [0.1.12] - 2026-12-02
 
 unused dependency removed

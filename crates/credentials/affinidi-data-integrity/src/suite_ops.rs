@@ -18,6 +18,37 @@ use affinidi_secrets_resolver::secrets::KeyType;
 use crate::DataIntegrityError;
 use crate::crypto_suites::CryptoSuite;
 
+/// The hash a cryptosuite applies to the canonical proof configuration and
+/// the canonical document (and, for RDFC suites, the hash RDFC-1.0 labels
+/// blank nodes with).
+pub use affinidi_rdf_encoding::rdfc1::HashAlgorithm;
+
+/// How a cryptosuite encodes its `proofValue`, as a multibase string.
+///
+/// The cryptosuite's specification fixes it: the EdDSA, ECDSA and earlier
+/// suites use base58btc (`z`); W3C Quantum-Resistant Cryptosuites v1.0 says
+/// its `proofValue` MUST be "encoded using the base-64-url-nopad header and
+/// alphabet" (`u`). Verification decodes either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProofValueEncoding {
+    /// Multibase base58btc, header `z`.
+    Base58Btc,
+    /// Multibase base64url without padding, header `u`.
+    Base64UrlNoPad,
+}
+
+impl ProofValueEncoding {
+    /// Encodes signature bytes as a multibase string.
+    pub fn encode(self, signature: &[u8]) -> String {
+        let base = match self {
+            Self::Base58Btc => multibase::Base::Base58Btc,
+            Self::Base64UrlNoPad => multibase::Base::Base64Url,
+        };
+        multibase::encode(base, signature)
+    }
+}
+
 /// Canonicalization algorithm used by a cryptosuite.
 ///
 /// `Custom` is a marker variant: cryptosuites that do canonicalization
@@ -62,6 +93,27 @@ pub trait CryptoSuiteOps: Send + Sync + 'static {
 
     /// Verifies a signature.
     fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError>;
+
+    /// The hash over the canonical proof configuration and document, whose
+    /// two digests are concatenated (proof configuration first) and signed.
+    /// SHA-256 unless the suite's specification names another.
+    fn hash_algorithm(&self) -> HashAlgorithm {
+        HashAlgorithm::Sha256
+    }
+
+    /// How the suite encodes `proofValue`. Base58btc unless the suite's
+    /// specification names another.
+    fn proof_value_encoding(&self) -> ProofValueEncoding {
+        ProofValueEncoding::Base58Btc
+    }
+
+    /// Whether a JCS proof configuration with no `@context` of its own takes
+    /// the document's (VC Data Integrity 1.1 `hoistContext`). RDFC suites
+    /// always take the document's context when none is given, whatever this
+    /// says, because the proof configuration cannot be expanded without one.
+    fn hoists_context(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -256,6 +308,83 @@ impl CryptoSuiteOps for MlDsa44Rdfc2024 {
     }
     fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
         ml_dsa_44_verify(CryptoSuite::MlDsa44Rdfc2024, key, data, sig)
+    }
+}
+
+// ---------------------------------------------------------------------
+// ML-DSA-65 (FIPS 204) — W3C Quantum-Resistant Cryptosuites v1.0
+// ---------------------------------------------------------------------
+//
+// The spec's #MLSuitesTable pairs ML-DSA-65 (security category 3) with
+// SHA-384, for both halves of the hash and, for rdfc, for RDFC-1.0 itself.
+// Its `proofValue` is multibase base64url (`u`), and every `jcs` suite sets
+// `hoistContext`. ML-DSA-87 has no suite: its rows are commented out of the
+// specification, so `mldsa87-*` is refused as an unknown cryptosuite.
+
+#[cfg(feature = "ml-dsa")]
+/// `mldsa65-jcs-2024` — ML-DSA-65 signatures over JCS-canonicalized
+/// documents, hashed with SHA-384.
+pub struct MlDsa65Jcs2024;
+#[cfg(feature = "ml-dsa")]
+/// `mldsa65-rdfc-2024` — ML-DSA-65 signatures over RDFC-canonicalized
+/// documents (RDFC-1.0 with SHA-384), hashed with SHA-384.
+pub struct MlDsa65Rdfc2024;
+
+#[cfg(feature = "ml-dsa")]
+fn ml_dsa_65_verify(
+    suite: CryptoSuite,
+    key: &[u8],
+    data: &[u8],
+    sig: &[u8],
+) -> Result<(), DataIntegrityError> {
+    affinidi_crypto::ml_dsa::verify_ml_dsa_65(key, data, sig)
+        .map_err(|e| crypto_verify_error(suite, &e))
+}
+
+#[cfg(feature = "ml-dsa")]
+impl CryptoSuiteOps for MlDsa65Jcs2024 {
+    fn name(&self) -> &'static str {
+        "mldsa65-jcs-2024"
+    }
+    fn canonicalization(&self) -> Canonicalization {
+        Canonicalization::Jcs
+    }
+    fn compatible_key_types(&self) -> &'static [KeyType] {
+        &[KeyType::MlDsa65]
+    }
+    fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
+        ml_dsa_65_verify(CryptoSuite::MlDsa65Jcs2024, key, data, sig)
+    }
+    fn hash_algorithm(&self) -> HashAlgorithm {
+        HashAlgorithm::Sha384
+    }
+    fn proof_value_encoding(&self) -> ProofValueEncoding {
+        ProofValueEncoding::Base64UrlNoPad
+    }
+    fn hoists_context(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "ml-dsa")]
+impl CryptoSuiteOps for MlDsa65Rdfc2024 {
+    fn name(&self) -> &'static str {
+        "mldsa65-rdfc-2024"
+    }
+    fn canonicalization(&self) -> Canonicalization {
+        Canonicalization::Rdfc
+    }
+    fn compatible_key_types(&self) -> &'static [KeyType] {
+        &[KeyType::MlDsa65]
+    }
+    fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
+        ml_dsa_65_verify(CryptoSuite::MlDsa65Rdfc2024, key, data, sig)
+    }
+    fn hash_algorithm(&self) -> HashAlgorithm {
+        HashAlgorithm::Sha384
+    }
+    fn proof_value_encoding(&self) -> ProofValueEncoding {
+        ProofValueEncoding::Base64UrlNoPad
     }
 }
 

@@ -112,18 +112,24 @@ enum KeyResolutionError {
 }
 
 /// A resolved signer key: a classical one for `verify_parsed_signature`, or
-/// an opt-in ML-DSA-65 key (1952 bytes).
+/// an opt-in ML-DSA key with the parameter set its multicodec names. The set
+/// is the key's, so the JWS header cannot choose it.
 enum SignerKeyMaterial {
     Classical(affinidi_messaging_didcomm::jws::verify::VerifyKey),
     #[cfg(feature = "post-quantum")]
-    MlDsa65(Vec<u8>),
+    MlDsa(
+        affinidi_messaging_didcomm::jws::verify::MlDsaParameterSet,
+        Vec<u8>,
+    ),
 }
 
-/// Whether `alg` is ML-DSA-65, the one `alg` whose signature is not 64
-/// bytes. Without the `post-quantum` feature nothing is, so such a JWS is
-/// refused at parse as before.
-fn is_ml_dsa_65(alg: &str) -> bool {
-    cfg!(feature = "post-quantum") && alg == affinidi_messaging_didcomm::jws::sign::ALG_ML_DSA_65
+/// Whether `alg` is an ML-DSA `alg` (`ML-DSA-44`/`65`/`87`), the `alg`s whose
+/// signature is not 64 bytes. Without the `post-quantum` feature none is, so
+/// such a JWS is refused at parse as before. Which set a signature must be is
+/// decided later, by the signer's resolved key.
+fn is_ml_dsa(alg: &str) -> bool {
+    use affinidi_messaging_didcomm::jws::sign::{ALG_ML_DSA_44, ALG_ML_DSA_65, ALG_ML_DSA_87};
+    cfg!(feature = "post-quantum") && [ALG_ML_DSA_44, ALG_ML_DSA_65, ALG_ML_DSA_87].contains(&alg)
 }
 
 /// One cryptographic layer removed while unwrapping a message, recorded
@@ -608,7 +614,7 @@ impl SharedState {
             JwsLimits, parse_jws_any_with_limits, verify_parsed_signature,
         };
 
-        // Parsed at any signature length so an ML-DSA-65 signature survives
+        // Parsed at any signature length so an ML-DSA signature survives
         // to verification. Every other `alg` must still carry a 64-byte
         // signature, refused here exactly as `parse_jws` would.
         let parsed = parse_jws_any_with_limits(jws_str, &JwsLimits::default())
@@ -616,7 +622,7 @@ impl SharedState {
         if parsed
             .signatures
             .iter()
-            .any(|sig| sig.signature.len() != 64 && !is_ml_dsa_65(&sig.alg))
+            .any(|sig| sig.signature.len() != 64 && !is_ml_dsa(&sig.alg))
         {
             return Err(ATMError::DidcommError(
                 "Invalid JWS".into(),
@@ -767,8 +773,12 @@ impl SharedState {
                     .to_classical()
                     .and_then(|sig| verify_parsed_signature(&sig, key)),
                 #[cfg(feature = "post-quantum")]
-                SignerKeyMaterial::MlDsa65(public) => {
-                    affinidi_messaging_didcomm::jws::verify::verify_ml_dsa_65_signature(sig, public)
+                // The set is the resolved key's; a header `alg` naming another
+                // set is refused by `verify_ml_dsa_signature`.
+                SignerKeyMaterial::MlDsa(set, public) => {
+                    affinidi_messaging_didcomm::jws::verify::verify_ml_dsa_signature(
+                        sig, *set, public,
+                    )
                 }
             };
             match outcome {
@@ -873,9 +883,19 @@ impl SharedState {
             affinidi_encoding::SECP256K1_PUB => {
                 Ok(SignerKeyMaterial::Classical(VerifyKey::Secp256k1(bytes)))
             }
-            // Opt-in post-quantum signer (`alg: ML-DSA-65`).
+            // Opt-in post-quantum signer (`alg: ML-DSA-44` / `65` / `87`): the
+            // multicodec fixes the parameter set.
             #[cfg(feature = "post-quantum")]
-            affinidi_encoding::ML_DSA_65_PUB => Ok(SignerKeyMaterial::MlDsa65(bytes)),
+            affinidi_encoding::ML_DSA_44_PUB
+            | affinidi_encoding::ML_DSA_65_PUB
+            | affinidi_encoding::ML_DSA_87_PUB => {
+                let set =
+                    affinidi_messaging_didcomm::jws::verify::MlDsaParameterSet::from_public_codec(
+                        codec,
+                    )
+                    .ok_or(KeyResolutionError::Unusable)?;
+                Ok(SignerKeyMaterial::MlDsa(set, bytes))
+            }
             // A key this build cannot verify with (e.g. P-384/P-521). Real, but
             // permanently unusable here — never worth a retry.
             _ => Err(KeyResolutionError::Unusable),

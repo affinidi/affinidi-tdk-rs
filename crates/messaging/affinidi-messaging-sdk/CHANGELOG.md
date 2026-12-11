@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.54.5] - 2026-12-11
+
+`unpack` verifies ML-DSA-44 and ML-DSA-87 signers as well as ML-DSA-65
+
+- With `post-quantum`, a signed message verifies under a signer key of any
+  ML-DSA parameter set, published as a Multikey (`0x1210` / `0x1211` /
+  `0x1212`) or as an RFC 9964 AKP `publicKeyJwk`.
+- The parameter set comes from the signer's resolved key; a JWS whose `alg`
+  names another set is refused.
+- `post-quantum` now also enables `affinidi-did-common/ml-dsa`.
+- Requires affinidi-messaging-didcomm 0.17.2, affinidi-did-common 0.6.2,
+  affinidi-secrets-resolver 0.7.2 and affinidi-crypto 0.5.2.
+
 ## [0.54.4] - 2026-12-07
 
 Accepts trust-tasks-rs 0.45 as well as 0.44

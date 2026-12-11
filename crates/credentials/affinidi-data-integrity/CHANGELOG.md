@@ -1,5 +1,28 @@
 # Affinidi Data Integrity Changelog
 
+## [0.10.1] - 2026-12-11
+
+`mldsa65-jcs-2024` and `mldsa65-rdfc-2024`, per W3C Quantum-Resistant Cryptosuites v1.0
+
+- **Added: `CryptoSuite::{MlDsa65Jcs2024, MlDsa65Rdfc2024}`** (feature
+  `ml-dsa`). Both hash with SHA-384 (RDFC-1.0 too), encode `proofValue` as
+  multibase base64url (`u…`), and take only ML-DSA-65 keys; the JCS suite
+  carries the document's `@context` in the proof (the spec's `hoistContext`).
+  Verified against the specification's test vectors.
+- **Behaviour change: an ML-DSA-65 key now signs.** `default_for_key_type`
+  gives it `mldsa65-jcs-2024`, where it used to be refused with
+  `UnsupportedCryptoSuite`. ML-DSA-87 still has no suite (the specification
+  defines none) and is still refused; the error now says so.
+- **Fixed: an RDFC proof without its own `@context` is canonicalized under
+  the document's**, as VC Data Integrity specifies, so such proofs from other
+  implementations verify. Proofs this crate signs carry `@context` and are
+  unaffected.
+- **Added: `suite_ops::{HashAlgorithm, ProofValueEncoding}`** and the
+  `CryptoSuiteOps` methods `hash_algorithm`, `proof_value_encoding` and
+  `hoists_context`, with defaults that keep every existing suite's output
+  unchanged.
+- Requires affinidi-rdf-encoding 0.1.13.
+
 ## [0.10.0] - 2026-12-02
 
 the legacy, non-interoperable `bbs_2023` module and the deprecated derived-proof verifiers are gone (#1201)

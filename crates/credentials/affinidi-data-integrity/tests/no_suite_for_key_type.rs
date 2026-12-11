@@ -13,25 +13,25 @@ fn doc() -> serde_json::Value {
     })
 }
 
-/// **The regression.** An ML-DSA-65 key has no Data Integrity suite, and the
+/// **The regression.** An ML-DSA-87 key has no Data Integrity suite, and the
 /// refusal must say so.
 ///
 /// It used to report `KeyTypeMismatch { expected: Ed25519, actual: MlDsa65,
-/// suite: EddsaJcs2022 }`. The caller never chose an Ed25519 suite —
-/// `Signer::cryptosuite()`'s default is
+/// suite: EddsaJcs2022 }` for ML-DSA-65, before ML-DSA-65 had its suites. The
+/// caller never chose an Ed25519 suite — `Signer::cryptosuite()`'s default is
 /// `default_for_key_type(..).unwrap_or(EddsaJcs2022)`, so the library invented
 /// one and then blamed the caller for it, naming an algorithm that appears
 /// nowhere in their configuration.
 ///
-/// Reachable in practice: a VTA can mint an ML-DSA-65 key, so an operator can
-/// hold one and be told their problem is Ed25519.
+/// Reachable in practice: a VTA can mint an ML-DSA-87 key, and W3C
+/// Quantum-Resistant Cryptosuites v1.0 defines no ML-DSA-87 suite.
 #[tokio::test]
-async fn an_ml_dsa_65_key_is_refused_by_naming_the_missing_suite() {
-    let secret = Secret::generate_ml_dsa_65(None, None);
+async fn an_ml_dsa_87_key_is_refused_by_naming_the_missing_suite() {
+    let secret = Secret::generate_ml_dsa_87(None, None);
 
     let err = DataIntegrityProof::sign(&doc(), &secret, SignOptions::default())
         .await
-        .expect_err("ML-DSA-65 has no Data Integrity cryptosuite");
+        .expect_err("ML-DSA-87 has no Data Integrity cryptosuite");
 
     let DataIntegrityError::UnsupportedCryptoSuite { name } = &err else {
         panic!(
@@ -40,7 +40,7 @@ async fn an_ml_dsa_65_key_is_refused_by_naming_the_missing_suite() {
         );
     };
     assert!(
-        name.contains("MlDsa65"),
+        name.contains("MlDsa87"),
         "the message must name the key that has no suite: {name}"
     );
     assert!(

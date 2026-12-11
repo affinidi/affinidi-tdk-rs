@@ -1,9 +1,10 @@
 //! Conformance KAT: the official **W3C `rdf-canon` (RDFC-1.0) test suite**.
 //!
 //! Each `testNNN-in.nq` is parsed to a dataset, canonicalized, and compared
-//! byte-for-byte against the suite's expected `testNNN-rdfc10.nq`. Only the
-//! SHA-256 (`rdfc10`) cases are vendored here; the single SHA-384 case is out
-//! of scope for this ciphersuite.
+//! byte-for-byte against the suite's expected `testNNN-rdfc10.nq`. The
+//! SHA-256 cases are in `fixtures/rdfc10`; the single SHA-384 case
+//! (`test075`), which the ML-DSA-65 cryptosuites need, is in
+//! `fixtures/rdfc10-sha384` and runs under [`rdfc1::HashAlgorithm::Sha384`].
 //!
 //! Source: `w3c/rdf-canon` `tests/rdfc10/`.
 
@@ -60,5 +61,55 @@ fn rdfc10_official_w3c_suite() {
         "{} RDFC-1.0 conformance failure(s):\n\n{}",
         failures.len(),
         failures.join("\n\n")
+    );
+}
+
+fn sha384_fixture(name: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/tests/fixtures/rdfc10-sha384/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+fn canonicalize_sha384(input: &str) -> String {
+    let dataset = nquads::parse(input).unwrap();
+    let options = rdfc1::CanonicalizeOptions::default().with_hash(rdfc1::HashAlgorithm::Sha384);
+    rdfc1::canonicalize_with_options(&dataset, &options)
+        .unwrap()
+        .0
+}
+
+/// The suite's one SHA-384 case, `test075` ("blank node - diamond (uses
+/// SHA-384)", `hashAlgorithm: SHA384`), vendored apart from the SHA-256
+/// cases above.
+#[test]
+fn rdfc10_official_w3c_suite_sha384_case() {
+    let expected = sha384_fixture("test075-rdfc10.nq");
+    assert_eq!(
+        canonicalize_sha384(&sha384_fixture("test075-in.nq")),
+        expected
+    );
+    // SHA-256 labels this dataset differently, so the hash really is used.
+    let sha256 =
+        rdfc1::canonicalize(&nquads::parse(&sha384_fixture("test075-in.nq")).unwrap()).unwrap();
+    assert_ne!(sha256, expected);
+}
+
+/// W3C Quantum-Resistant Cryptosuites v1.0 test vectors: the same credential
+/// canonicalized for the SHA-256 suites (`transform-rdfc-sha256.txt`) and for
+/// the SHA-384 `mldsa65-rdfc-2024` (`transform-rdfc-sha384.txt`). Relabelling
+/// the SHA-256 form under SHA-384 gives the SHA-384 form, byte for byte.
+///
+/// Source: `w3c/vc-di-quantum-resistant` `testVectors/commonAlgs/`.
+#[test]
+fn quantum_resistant_vectors_relabel_under_sha384() {
+    let sha256 = sha384_fixture("transform-rdfc-sha256.txt");
+    let sha384 = sha384_fixture("transform-rdfc-sha384.txt");
+    assert_ne!(sha256, sha384);
+    assert_eq!(canonicalize_sha384(&sha256), sha384);
+    assert_eq!(
+        rdfc1::canonicalize(&nquads::parse(&sha384).unwrap()).unwrap(),
+        sha256
     );
 }

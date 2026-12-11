@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.2] - 2026-12-11
+
+ML-DSA keys in `KeyMaterial` and AKP `publicKeyJwk`s; a key type without a multicodec is an error, not codec 0
+
+- **Fixed (security): `KeyMaterial`'s multicodec lookup no longer falls back
+  to codec `0`.** A key type with no multicodec here (P-521, for one) used to
+  be multibase-encoded under codec `0x00`, a value that names no key type and
+  that a verifier might map to anything. `public_multibase` /
+  `private_multibase` (and the `did:key` built from them) now return
+  `KeyError::UnsupportedKeyType` for such a key.
+- **Added, behind a new `ml-dsa` feature:** ML-DSA-44/65/87 in
+  `KeyMaterial::generate`, the new `KeyMaterial::generate_ml_dsa`,
+  `from_jwk` (RFC 9964 AKP), and the multicodecs (`0x1210`–`0x1212` public,
+  `0x131a`–`0x131c` seed), so `DID::generate_key` mints ML-DSA `did:key`s.
+- With `ml-dsa`, a verification method's AKP `publicKeyJwk` decodes to its
+  ML-DSA public key. A `publicKeyJwk` carrying `priv` is refused.
+- Requires affinidi-crypto 0.5.2.
+
 ## [0.6.1] - 2026-12-07
 
 Detects DID documents that opt in to hybrid post-quantum DIDComm

@@ -51,9 +51,17 @@ pub fn sign_ed25519(
     serde_json::to_string(&jws).map_err(|e| DIDCommError::Serialization(format!("JWS: {e}")))
 }
 
-/// JWS `alg` for ML-DSA-65 (FIPS 204), as named by the JOSE/COSE ML-DSA
-/// draft. Used only by the opt-in post-quantum DIDComm extension.
+/// JWS `alg` for ML-DSA-44 (FIPS 204), as registered by RFC 9964. Used only
+/// by the opt-in post-quantum DIDComm extension.
+pub const ALG_ML_DSA_44: &str = "ML-DSA-44";
+
+/// JWS `alg` for ML-DSA-65 (FIPS 204), as registered by RFC 9964. Used only
+/// by the opt-in post-quantum DIDComm extension.
 pub const ALG_ML_DSA_65: &str = "ML-DSA-65";
+
+/// JWS `alg` for ML-DSA-87 (FIPS 204), as registered by RFC 9964. Used only
+/// by the opt-in post-quantum DIDComm extension.
+pub const ALG_ML_DSA_87: &str = "ML-DSA-87";
 
 /// A signer for [`sign_multi`], tagging the private key with its curve so the
 /// correct JWS `alg` and signature algorithm are used.
@@ -166,10 +174,65 @@ pub fn sign_ml_dsa_65(
     signer_kid: &str,
     seed: &[u8; 32],
 ) -> Result<String, DIDCommError> {
+    sign_ml_dsa(
+        payload,
+        signer_kid,
+        affinidi_crypto::ml_dsa::ParameterSet::MlDsa65,
+        seed,
+    )
+}
+
+/// Sign a payload with ML-DSA-44, producing a JWS General JSON string
+/// (`alg: ML-DSA-44`). See [`sign_ml_dsa`].
+#[cfg(feature = "post-quantum")]
+pub fn sign_ml_dsa_44(
+    payload: &[u8],
+    signer_kid: &str,
+    seed: &[u8; 32],
+) -> Result<String, DIDCommError> {
+    sign_ml_dsa(
+        payload,
+        signer_kid,
+        affinidi_crypto::ml_dsa::ParameterSet::MlDsa44,
+        seed,
+    )
+}
+
+/// Sign a payload with ML-DSA-87, producing a JWS General JSON string
+/// (`alg: ML-DSA-87`). See [`sign_ml_dsa`].
+#[cfg(feature = "post-quantum")]
+pub fn sign_ml_dsa_87(
+    payload: &[u8],
+    signer_kid: &str,
+    seed: &[u8; 32],
+) -> Result<String, DIDCommError> {
+    sign_ml_dsa(
+        payload,
+        signer_kid,
+        affinidi_crypto::ml_dsa::ParameterSet::MlDsa87,
+        seed,
+    )
+}
+
+/// Sign a payload with ML-DSA under `parameter_set`, producing a JWS General
+/// JSON string whose protected `alg` is that set's RFC 9964 name.
+///
+/// Part of the opt-in post-quantum DIDComm extension. The signature is pure
+/// ML-DSA with the empty context string, as RFC 9964 §5 requires. `seed` is
+/// the 32-byte FIPS 204 seed `xi` of a key of that parameter set; a verifier
+/// checks it with [`crate::jws::verify::verify_ml_dsa_bound`].
+#[cfg(feature = "post-quantum")]
+pub fn sign_ml_dsa(
+    payload: &[u8],
+    signer_kid: &str,
+    parameter_set: affinidi_crypto::ml_dsa::ParameterSet,
+    seed: &[u8; 32],
+) -> Result<String, DIDCommError> {
     let payload_b64 = Base64UrlUnpadded::encode_string(payload);
-    let signature = build_signature(&payload_b64, ALG_ML_DSA_65, signer_kid, |input| {
-        affinidi_crypto::ml_dsa::sign_ml_dsa_65(seed, input)
-            .map_err(|e| DIDCommError::Signing(format!("ML-DSA-65: {e}")))
+    let signature = build_signature(&payload_b64, parameter_set.alg(), signer_kid, |input| {
+        parameter_set
+            .sign(seed, input)
+            .map_err(|e| DIDCommError::Signing(format!("{parameter_set}: {e}")))
     })?;
     let jws = Jws {
         payload: payload_b64,

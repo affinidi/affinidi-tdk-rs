@@ -8,7 +8,9 @@ use ml_dsa::signature::{Keypair, Signer, Verifier};
 use ml_dsa::{B32, MlDsa44, MlDsa65, MlDsa87, Signature, SigningKey};
 use rand_10::{RngExt, SeedableRng};
 
-use crate::{CryptoError, KeyType, error::Result};
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+
+use crate::{AkpParams, CryptoError, JWK, KeyType, Params, error::Result};
 
 /// Generated ML-DSA key pair. `private_bytes` is always the 32-byte seed.
 #[derive(Clone)]
@@ -258,9 +260,409 @@ pub fn verify_ml_dsa_87(public_key: &[u8], data: &[u8], signature: &[u8]) -> Res
         .map_err(|e| CryptoError::Verification(format!("ML-DSA-87 verification failed: {e}")))
 }
 
+/// An ML-DSA parameter set (FIPS 204 Table 1).
+///
+/// The one place a parameter set's names and sizes live, so a key, its JOSE
+/// `alg` and its signature length cannot drift apart. A verifier takes the
+/// parameter set from the **resolved key**, never from a message header, and
+/// then refuses a header `alg` that names another set.
+/// [`ParameterSet::from_alg`] is for reading an AKP JWK, whose `alg` is bound
+/// to its `pub` by [`decode_akp`]'s length check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ParameterSet {
+    /// ML-DSA-44 (NIST security category 2).
+    MlDsa44,
+    /// ML-DSA-65 (NIST security category 3).
+    MlDsa65,
+    /// ML-DSA-87 (NIST security category 5).
+    MlDsa87,
+}
+
+impl ParameterSet {
+    /// Every parameter set, smallest first.
+    pub const ALL: [ParameterSet; 3] = [Self::MlDsa44, Self::MlDsa65, Self::MlDsa87];
+
+    /// The JOSE `alg` (RFC 9964 §8.1.4), also the AKP JWK `alg`.
+    pub fn alg(self) -> &'static str {
+        match self {
+            Self::MlDsa44 => "ML-DSA-44",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::MlDsa87 => "ML-DSA-87",
+        }
+    }
+
+    /// The parameter set a JOSE `alg` names, or `None` for any other `alg`.
+    pub fn from_alg(alg: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|set| set.alg() == alg)
+    }
+
+    /// The matching [`KeyType`].
+    pub fn key_type(self) -> KeyType {
+        match self {
+            Self::MlDsa44 => KeyType::MlDsa44,
+            Self::MlDsa65 => KeyType::MlDsa65,
+            Self::MlDsa87 => KeyType::MlDsa87,
+        }
+    }
+
+    /// The parameter set of an ML-DSA [`KeyType`], or `None` for any other.
+    pub fn from_key_type(key_type: KeyType) -> Option<Self> {
+        match key_type {
+            KeyType::MlDsa44 => Some(Self::MlDsa44),
+            KeyType::MlDsa65 => Some(Self::MlDsa65),
+            KeyType::MlDsa87 => Some(Self::MlDsa87),
+            _ => None,
+        }
+    }
+
+    /// The parameter set whose `-pub` multicodec is `codec`, or `None`.
+    pub fn from_public_codec(codec: u64) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|set| set.public_codec() == codec)
+    }
+
+    /// Encoded verifying-key length in bytes (FIPS 204 Table 2).
+    pub fn public_key_len(self) -> usize {
+        match self {
+            Self::MlDsa44 => 1312,
+            Self::MlDsa65 => 1952,
+            Self::MlDsa87 => 2592,
+        }
+    }
+
+    /// Encoded signature length in bytes (FIPS 204 Table 2).
+    pub fn signature_len(self) -> usize {
+        match self {
+            Self::MlDsa44 => 2420,
+            Self::MlDsa65 => 3309,
+            Self::MlDsa87 => 4627,
+        }
+    }
+
+    /// The `-pub` multicodec of this parameter set.
+    pub fn public_codec(self) -> u64 {
+        match self {
+            Self::MlDsa44 => affinidi_encoding::ML_DSA_44_PUB,
+            Self::MlDsa65 => affinidi_encoding::ML_DSA_65_PUB,
+            Self::MlDsa87 => affinidi_encoding::ML_DSA_87_PUB,
+        }
+    }
+
+    /// The `-priv-seed` multicodec of this parameter set.
+    pub fn private_seed_codec(self) -> u64 {
+        match self {
+            Self::MlDsa44 => affinidi_encoding::ML_DSA_44_PRIV_SEED,
+            Self::MlDsa65 => affinidi_encoding::ML_DSA_65_PRIV_SEED,
+            Self::MlDsa87 => affinidi_encoding::ML_DSA_87_PRIV_SEED,
+        }
+    }
+
+    /// Generates a key pair, optionally from a 32-byte seed.
+    pub fn generate(self, seed: Option<&[u8; 32]>) -> KeyPair {
+        match self {
+            Self::MlDsa44 => generate_ml_dsa_44(seed),
+            Self::MlDsa65 => generate_ml_dsa_65(seed),
+            Self::MlDsa87 => generate_ml_dsa_87(seed),
+        }
+    }
+
+    /// Signs `data` (pure ML-DSA, empty context) with the 32-byte seed.
+    pub fn sign(self, seed: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::MlDsa44 => sign_ml_dsa_44(seed, data),
+            Self::MlDsa65 => sign_ml_dsa_65(seed, data),
+            Self::MlDsa87 => sign_ml_dsa_87(seed, data),
+        }
+    }
+
+    /// Verifies a signature under this parameter set's verifying key.
+    pub fn verify(self, public_key: &[u8], data: &[u8], signature: &[u8]) -> Result<()> {
+        match self {
+            Self::MlDsa44 => verify_ml_dsa_44(public_key, data, signature),
+            Self::MlDsa65 => verify_ml_dsa_65(public_key, data, signature),
+            Self::MlDsa87 => verify_ml_dsa_87(public_key, data, signature),
+        }
+    }
+}
+
+impl std::fmt::Display for ParameterSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.alg())
+    }
+}
+
+// ---------------------------------------------------------------------
+// AKP JWK (RFC 9964)
+// ---------------------------------------------------------------------
+
+/// An ML-DSA key read from an AKP JWK and checked against RFC 9964.
+///
+/// `Debug` never prints the seed, and the seed is wiped on drop.
+#[non_exhaustive]
+pub struct AkpKey {
+    /// The parameter set the JWK's `alg` names.
+    pub parameter_set: ParameterSet,
+    /// The encoded verifying key (`pub`), of the parameter set's length.
+    pub public_key: Vec<u8>,
+    /// The 32-byte seed `xi` (`priv`), when the JWK carries one.
+    pub seed: Option<zeroize::Zeroizing<[u8; 32]>>,
+}
+
+impl std::fmt::Debug for AkpKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AkpKey")
+            .field("parameter_set", &self.parameter_set)
+            .field("public_key_len", &self.public_key.len())
+            .field("seed", &self.seed.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Builds the public AKP JWK (RFC 9964 §3) of an ML-DSA verifying key: `kty`,
+/// `alg` and `pub` only. Refuses a key of the wrong length for the set.
+pub fn public_jwk(parameter_set: ParameterSet, public_key: &[u8]) -> Result<JWK> {
+    check_public_len(parameter_set, public_key)?;
+    Ok(JWK::new(
+        None,
+        Params::AKP(AkpParams::new(
+            parameter_set.alg().to_string(),
+            BASE64_URL_SAFE_NO_PAD.encode(public_key),
+            None,
+        )),
+    ))
+}
+
+/// Builds the private AKP JWK of an ML-DSA key from its 32-byte seed. The
+/// public key is derived from the seed, so the two cannot disagree.
+pub fn private_jwk(parameter_set: ParameterSet, seed: &[u8; 32]) -> JWK {
+    let kp = parameter_set.generate(Some(seed));
+    JWK::new(
+        None,
+        Params::AKP(AkpParams::new(
+            parameter_set.alg().to_string(),
+            BASE64_URL_SAFE_NO_PAD.encode(&kp.public_bytes),
+            Some(BASE64_URL_SAFE_NO_PAD.encode(seed)),
+        )),
+    )
+}
+
+fn check_public_len(parameter_set: ParameterSet, public_key: &[u8]) -> Result<()> {
+    if public_key.len() != parameter_set.public_key_len() {
+        return Err(CryptoError::KeyError(format!(
+            "{parameter_set} public key must be {} bytes, got {}",
+            parameter_set.public_key_len(),
+            public_key.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Reads an AKP JWK holding an ML-DSA key, private or public, and checks it
+/// as RFC 9964 requires:
+///
+/// - `alg` names an ML-DSA parameter set (`ML-DSA-44`/`65`/`87`); any other
+///   `alg` is refused, never guessed from the key length;
+/// - `pub` decodes (base64url) to exactly that set's public-key length, so an
+///   `alg` that does not match the key is refused (§7.4);
+/// - `priv`, when present, decodes to exactly 32 bytes, the seed (§4: the
+///   expanded private key is not accepted), and `pub` must be the public key
+///   that seed derives.
+pub fn decode_akp(params: &AkpParams) -> Result<AkpKey> {
+    let parameter_set = ParameterSet::from_alg(&params.alg).ok_or_else(|| {
+        CryptoError::UnsupportedKeyType(format!(
+            "AKP JWK alg {:?} is not an ML-DSA parameter set",
+            params.alg
+        ))
+    })?;
+    let public_key = BASE64_URL_SAFE_NO_PAD
+        .decode(&params.public)
+        .map_err(|e| CryptoError::Decoding(format!("AKP JWK `pub` is not base64url: {e}")))?;
+    check_public_len(parameter_set, &public_key)?;
+
+    let seed = match &params.private {
+        None => None,
+        Some(private) => {
+            // No decode error text: it can quote the offending input.
+            let decoded =
+                zeroize::Zeroizing::new(BASE64_URL_SAFE_NO_PAD.decode(private).map_err(|_| {
+                    CryptoError::Decoding("AKP JWK `priv` is not base64url".to_string())
+                })?);
+            if decoded.len() != 32 {
+                return Err(CryptoError::KeyError(format!(
+                    "AKP JWK `priv` must be the 32-byte ML-DSA seed, got {} bytes",
+                    decoded.len()
+                )));
+            }
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(&decoded);
+            let derived = parameter_set.generate(Some(&seed));
+            if derived.public_bytes != public_key {
+                return Err(CryptoError::KeyError(format!(
+                    "{parameter_set} AKP JWK `pub` is not the public key of its `priv` seed"
+                )));
+            }
+            Some(seed)
+        }
+    };
+
+    Ok(AkpKey {
+        parameter_set,
+        public_key,
+        seed,
+    })
+}
+
+/// [`decode_akp`] for a context that holds only public keys (a DID document's
+/// `publicKeyJwk`, a multikey conversion): a JWK carrying `priv` is refused.
+/// RFC 9964 §3: `priv` "MUST NOT be present in public keys", and accepting one
+/// would mean someone published a private key.
+pub fn decode_public_akp(params: &AkpParams) -> Result<AkpKey> {
+    if params.private.is_some() {
+        return Err(CryptoError::KeyError(
+            "AKP public JWK carries `priv`; a public key must not hold the private seed"
+                .to_string(),
+        ));
+    }
+    decode_akp(params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 9964 round trip for every parameter set: private JWK → JSON → key,
+    /// and the public JWK carries no `priv`.
+    #[test]
+    fn akp_jwk_round_trips_for_every_parameter_set() {
+        for set in ParameterSet::ALL {
+            let seed = [5u8; 32];
+            let kp = set.generate(Some(&seed));
+            let jwk = private_jwk(set, &seed);
+            let json = serde_json::to_value(&jwk).unwrap();
+            assert_eq!(json["kty"], "AKP", "{set}");
+            assert_eq!(json["alg"], set.alg(), "{set}");
+            let parsed: JWK = serde_json::from_value(json).unwrap();
+            assert_eq!(parsed.key_type(), set.key_type());
+            let Params::AKP(params) = &parsed.params else {
+                panic!("{set}: not AKP");
+            };
+            let key = decode_akp(params).unwrap();
+            assert_eq!(key.parameter_set, set);
+            assert_eq!(key.public_key, kp.public_bytes);
+            assert_eq!(key.seed.as_deref(), Some(&seed));
+
+            let public = public_jwk(set, &kp.public_bytes).unwrap();
+            let text = serde_json::to_string(&public).unwrap();
+            assert!(!text.contains("\"priv\""), "{set}: {text}");
+            let Params::AKP(params) = &public.params else {
+                panic!("{set}: not AKP");
+            };
+            let key = decode_public_akp(params).unwrap();
+            assert!(key.seed.is_none());
+            assert_eq!(key.public_key, kp.public_bytes);
+        }
+    }
+
+    fn akp(alg: &str, public: &[u8], private: Option<&[u8]>) -> AkpParams {
+        AkpParams::new(
+            alg.to_string(),
+            BASE64_URL_SAFE_NO_PAD.encode(public),
+            private.map(|p| BASE64_URL_SAFE_NO_PAD.encode(p)),
+        )
+    }
+
+    #[test]
+    fn akp_refuses_a_seed_that_is_not_32_bytes() {
+        for set in ParameterSet::ALL {
+            let kp = set.generate(Some(&[1u8; 32]));
+            for len in [31, 33, 64] {
+                let err = decode_akp(&akp(set.alg(), &kp.public_bytes, Some(&vec![1u8; len])))
+                    .expect_err("wrong seed length");
+                assert!(err.to_string().contains("32-byte"), "{set}/{len}: {err}");
+            }
+        }
+    }
+
+    /// An `alg` naming another parameter set than the key's length is
+    /// refused: the key length is never used to guess the set.
+    #[test]
+    fn akp_refuses_an_alg_that_does_not_match_the_key() {
+        for set in ParameterSet::ALL {
+            let kp = set.generate(Some(&[1u8; 32]));
+            for other in ParameterSet::ALL.into_iter().filter(|o| *o != set) {
+                decode_akp(&akp(other.alg(), &kp.public_bytes, None))
+                    .expect_err("alg/key length mismatch");
+                decode_akp(&akp(other.alg(), &kp.public_bytes, Some(&[1u8; 32])))
+                    .expect_err("alg/key length mismatch with a seed");
+            }
+        }
+        let kp = ParameterSet::MlDsa44.generate(None);
+        assert!(matches!(
+            decode_akp(&akp("EdDSA", &kp.public_bytes, None)),
+            Err(CryptoError::UnsupportedKeyType(_))
+        ));
+    }
+
+    #[test]
+    fn akp_refuses_a_pub_that_is_not_the_seeds_key() {
+        let other = ParameterSet::MlDsa65.generate(Some(&[2u8; 32]));
+        let err = decode_akp(&akp("ML-DSA-65", &other.public_bytes, Some(&[3u8; 32])))
+            .expect_err("pub/priv mismatch");
+        assert!(err.to_string().contains("not the public key"), "{err}");
+    }
+
+    #[test]
+    fn a_public_akp_jwk_must_not_carry_priv() {
+        for set in ParameterSet::ALL {
+            let seed = [4u8; 32];
+            let jwk = private_jwk(set, &seed);
+            let Params::AKP(params) = &jwk.params else {
+                panic!("not AKP");
+            };
+            let err = decode_public_akp(params).expect_err("priv in a public key");
+            assert!(err.to_string().contains("priv"), "{err}");
+        }
+    }
+
+    #[test]
+    fn akp_requires_alg_and_pub() {
+        let no_alg = r#"{"kty":"AKP","pub":"AAAA"}"#;
+        assert!(serde_json::from_str::<JWK>(no_alg).is_err());
+        let no_pub = r#"{"kty":"AKP","alg":"ML-DSA-44"}"#;
+        assert!(serde_json::from_str::<JWK>(no_pub).is_err());
+    }
+
+    #[test]
+    fn akp_key_debug_hides_the_seed() {
+        let jwk = private_jwk(ParameterSet::MlDsa44, &[9u8; 32]);
+        let Params::AKP(params) = &jwk.params else {
+            panic!("not AKP");
+        };
+        let printed = format!("{:?} {:?}", decode_akp(params).unwrap(), jwk);
+        let seed_b64 = BASE64_URL_SAFE_NO_PAD.encode([9u8; 32]);
+        assert!(!printed.contains(&seed_b64), "{printed}");
+        assert!(!printed.contains("[9, 9"), "{printed}");
+    }
+
+    #[test]
+    fn parameter_set_names_and_codecs_agree() {
+        for set in ParameterSet::ALL {
+            assert_eq!(ParameterSet::from_alg(set.alg()), Some(set));
+            assert_eq!(ParameterSet::from_key_type(set.key_type()), Some(set));
+            assert_eq!(
+                ParameterSet::from_public_codec(set.public_codec()),
+                Some(set)
+            );
+            let kp = set.generate(Some(&[8u8; 32]));
+            assert_eq!(kp.public_bytes.len(), set.public_key_len());
+            let sig = set.sign(&kp.private_bytes, b"m").unwrap();
+            assert_eq!(sig.len(), set.signature_len());
+            set.verify(&kp.public_bytes, b"m", &sig).unwrap();
+        }
+        assert_eq!(ParameterSet::from_alg("ML-DSA-128"), None);
+    }
 
     #[test]
     fn ml_dsa_44_key_pair_wipes_on_drop() {

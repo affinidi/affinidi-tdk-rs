@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.54.4"
+version = "0.54.5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-rdf-encoding"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "criterion",
  "serde_json",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",

@@ -5,14 +5,50 @@ pub mod identifier_issuer;
 
 use std::collections::{BTreeMap, HashMap};
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 use crate::error::Result;
 use crate::model::{BlankNode, Dataset, GraphLabel, Object, Quad, Subject};
 use crate::nquads;
 
-use hash_first_degree::{hash_first_degree_quads, hex_encode};
+use hash_first_degree::{hash_first_degree_quads_with, hex_encode};
 use identifier_issuer::IdentifierIssuer;
+
+/// The hash function RDFC-1.0 uses to label blank nodes (RDFC-1.0 §4.4.3
+/// lets it be chosen; SHA-256 is the default).
+///
+/// The choice changes the canonical labels whenever a dataset has blank
+/// nodes, because labels are issued in hash order. A cryptosuite that names
+/// SHA-384 (the W3C Quantum-Resistant Cryptosuites' ML-DSA-65 suites) must
+/// canonicalize with it, or its canonical form differs from every other
+/// implementation's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HashAlgorithm {
+    /// SHA-256, the RDFC-1.0 default.
+    #[default]
+    Sha256,
+    /// SHA-384.
+    Sha384,
+}
+
+impl HashAlgorithm {
+    /// The digest of `data`: 32 bytes for SHA-256, 48 for SHA-384.
+    pub fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+        }
+    }
+
+    /// The digest length in bytes.
+    pub fn output_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+        }
+    }
+}
 
 /// Canonicalize an RDF dataset using RDFC-1.0 and return the canonical N-Quads string.
 ///
@@ -29,12 +65,15 @@ pub struct CanonicalizeOptions {
     /// the whole canonicalization may do before it fails. Defaults to
     /// [`hash_ndegree::DEFAULT_MAX_NDEGREE_WORK`].
     pub max_ndegree_work: usize,
+    /// The hash function that labels blank nodes. Defaults to SHA-256.
+    pub hash: HashAlgorithm,
 }
 
 impl Default for CanonicalizeOptions {
     fn default() -> Self {
         Self {
             max_ndegree_work: hash_ndegree::DEFAULT_MAX_NDEGREE_WORK,
+            hash: HashAlgorithm::default(),
         }
     }
 }
@@ -43,6 +82,12 @@ impl CanonicalizeOptions {
     /// Set the Hash N-Degree Quads work limit.
     pub fn with_max_ndegree_work(mut self, max_ndegree_work: usize) -> Self {
         self.max_ndegree_work = max_ndegree_work;
+        self
+    }
+
+    /// Set the hash function that labels blank nodes.
+    pub fn with_hash(mut self, hash: HashAlgorithm) -> Self {
+        self.hash = hash;
         self
     }
 }
@@ -96,7 +141,7 @@ pub fn canonicalize_with_options(
     // Map: hash -> list of blank node IDs with that hash
     let mut hash_to_blank_nodes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (bn_id, bn_quads) in &blank_node_to_quads {
-        let hash = hash_first_degree_quads(bn_id, bn_quads);
+        let hash = hash_first_degree_quads_with(options.hash, bn_id, bn_quads);
         hash_to_blank_nodes
             .entry(hash)
             .or_default()
@@ -142,6 +187,7 @@ pub fn canonicalize_with_options(
             temp_issuer.issue(bn_id);
 
             let (hash, result_issuer) = hash_ndegree::hash_ndegree_quads_within(
+                options.hash,
                 bn_id,
                 &blank_node_to_quads,
                 &canonical_issuer,
@@ -183,6 +229,15 @@ pub fn canonicalize_and_hash(dataset: &Dataset) -> Result<[u8; 32]> {
     let canonical = canonicalize(dataset)?;
     let hash = Sha256::digest(canonical.as_bytes());
     Ok(hash.into())
+}
+
+/// Canonicalize with `hash` labelling blank nodes, and return the `hash`
+/// digest of the canonical N-Quads: the RDFC half of a Data Integrity
+/// cryptosuite whose hash is `hash`.
+pub fn canonicalize_and_hash_with(dataset: &Dataset, hash: HashAlgorithm) -> Result<Vec<u8>> {
+    let options = CanonicalizeOptions::default().with_hash(hash);
+    let (canonical, _) = canonicalize_with_options(dataset, &options)?;
+    Ok(hash.digest(canonical.as_bytes()))
 }
 
 /// Canonicalize and return the SHA-256 hash as a hex string.

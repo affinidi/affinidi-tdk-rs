@@ -351,14 +351,68 @@ pub fn verify_ml_dsa_65_signature(
     sig: &AnyParsedSignature,
     public_key: &[u8],
 ) -> Result<(), DIDCommError> {
-    if sig.alg != crate::jws::sign::ALG_ML_DSA_65 {
+    verify_ml_dsa_signature(sig, MlDsaParameterSet::MlDsa65, public_key)
+}
+
+/// The ML-DSA parameter set of a verifying key, re-exported for
+/// [`verify_ml_dsa_signature`] and [`crate::jws::sign::sign_ml_dsa`].
+#[cfg(feature = "post-quantum")]
+pub use affinidi_crypto::ml_dsa::ParameterSet as MlDsaParameterSet;
+
+/// Verify one [`AnyParsedSignature`] under an ML-DSA verifying key of
+/// `parameter_set`.
+///
+/// **The parameter set comes from the resolved key, never from the JWS.** The
+/// caller passes the set of the key it resolved (its multicodec or its AKP
+/// JWK `alg`); the header `alg` is only checked against it. A header naming
+/// another parameter set (`ML-DSA-44` on an ML-DSA-65 key, say), or any
+/// non-ML-DSA `alg`, is [`DIDCommError::UnsupportedAlgorithm`]: letting the
+/// header choose the algorithm is the JOSE algorithm-confusion attack. A key
+/// that is not of the set's length is refused by the verify itself.
+#[cfg(feature = "post-quantum")]
+pub fn verify_ml_dsa_signature(
+    sig: &AnyParsedSignature,
+    parameter_set: MlDsaParameterSet,
+    public_key: &[u8],
+) -> Result<(), DIDCommError> {
+    if sig.alg != parameter_set.alg() {
         return Err(DIDCommError::UnsupportedAlgorithm(format!(
-            "signature alg '{}' is not ML-DSA-65",
+            "signature alg '{}' is not {parameter_set}, the resolved key's parameter set",
             sig.alg
         )));
     }
-    affinidi_crypto::ml_dsa::verify_ml_dsa_65(public_key, &sig.signing_input, &sig.signature)
-        .map_err(|e| DIDCommError::Verification(format!("ML-DSA-65: {e}")))
+    parameter_set
+        .verify(public_key, &sig.signing_input, &sig.signature)
+        .map_err(|e| DIDCommError::Verification(format!("{parameter_set}: {e}")))
+}
+
+/// Verify the ML-DSA signature `kid` made on a JWS, under `public_key`, an
+/// ML-DSA verifying key of `parameter_set`.
+///
+/// The binding rules are [`verify_bound`]'s: the signature is the one whose
+/// `kid` is exactly `kid` (else [`DIDCommError::SignerKeyBinding`]). Its `alg`
+/// must name `parameter_set` (else [`DIDCommError::UnsupportedAlgorithm`]); see
+/// [`verify_ml_dsa_signature`].
+#[cfg(feature = "post-quantum")]
+pub fn verify_ml_dsa_bound(
+    jws_str: &str,
+    kid: &str,
+    parameter_set: MlDsaParameterSet,
+    public_key: &[u8],
+) -> Result<VerifiedJws, DIDCommError> {
+    let parsed = parse_jws_any_with_limits(jws_str, &JwsLimits::default())?;
+    let signature = parsed
+        .signatures
+        .iter()
+        .find(|sig| sig.kid.as_deref() == Some(kid))
+        .ok_or_else(|| {
+            DIDCommError::SignerKeyBinding(format!("no signature in the JWS is by {kid}"))
+        })?;
+    verify_ml_dsa_signature(signature, parameter_set, public_key)?;
+    Ok(VerifiedJws {
+        payload: parsed.payload,
+        signer_kid: Some(kid.to_string()),
+    })
 }
 
 /// Verify the ML-DSA-65 signature `kid` made on a JWS, under the 1952-byte
@@ -375,19 +429,7 @@ pub fn verify_ml_dsa_65_bound(
     kid: &str,
     public_key: &[u8],
 ) -> Result<VerifiedJws, DIDCommError> {
-    let parsed = parse_jws_any_with_limits(jws_str, &JwsLimits::default())?;
-    let signature = parsed
-        .signatures
-        .iter()
-        .find(|sig| sig.kid.as_deref() == Some(kid))
-        .ok_or_else(|| {
-            DIDCommError::SignerKeyBinding(format!("no signature in the JWS is by {kid}"))
-        })?;
-    verify_ml_dsa_65_signature(signature, public_key)?;
-    Ok(VerifiedJws {
-        payload: parsed.payload,
-        signer_kid: Some(kid.to_string()),
-    })
+    verify_ml_dsa_bound(jws_str, kid, MlDsaParameterSet::MlDsa65, public_key)
 }
 
 /// Verify one [`ParsedSignature`] against resolved key material.

@@ -129,6 +129,15 @@ impl VerificationMethod {
                 affinidi_encoding::SECP256K1_PUB,
                 ec_point(KeyType::Secp256k1, p)?,
             )),
+            // RFC 9964 AKP: the parameter set is the one `alg` names and `pub`
+            // must have its length. A `publicKeyJwk` carrying `priv` is
+            // refused: a DID document is public.
+            #[cfg(feature = "ml-dsa")]
+            (Params::AKP(p), _) => {
+                let key = affinidi_crypto::ml_dsa::decode_public_akp(p)
+                    .map_err(|e| DocumentError::VM(format!("invalid AKP publicKeyJwk: {e}")))?;
+                Ok((key.parameter_set.public_codec(), key.public_key))
+            }
             (_, kt) => Err(DocumentError::VM(format!(
                 "unsupported JWK key type for public key extraction: {kt:?}"
             ))),
@@ -222,6 +231,36 @@ mod tests {
         let (codec, bytes) = vm.decode_public_key().unwrap();
         assert_eq!(codec, affinidi_encoding::ED25519_PUB);
         assert_eq!(bytes.len(), 32);
+    }
+
+    /// An AKP `publicKeyJwk` (RFC 9964) decodes to its parameter set's
+    /// multicodec; one carrying `priv` is refused.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn decode_public_key_jwk_akp_ml_dsa() {
+        use affinidi_crypto::ml_dsa::{ParameterSet, private_jwk, public_jwk};
+        let vm_with = |jwk: serde_json::Value| -> VerificationMethod {
+            serde_json::from_value(serde_json::json!({
+                "controller": "did:example:1234",
+                "id": "did:example:1234#key-0",
+                "type": "JsonWebKey2020",
+                "publicKeyJwk": jwk,
+            }))
+            .unwrap()
+        };
+        for set in ParameterSet::ALL {
+            let kp = set.generate(Some(&[2u8; 32]));
+            let public = serde_json::to_value(public_jwk(set, &kp.public_bytes).unwrap()).unwrap();
+            let (codec, bytes) = vm_with(public).decode_public_key().unwrap();
+            assert_eq!(codec, set.public_codec(), "{set}");
+            assert_eq!(bytes, kp.public_bytes);
+
+            let private = serde_json::to_value(private_jwk(set, &[2u8; 32])).unwrap();
+            let err = vm_with(private)
+                .decode_public_key()
+                .expect_err("priv in a DID doc");
+            assert!(err.to_string().contains("priv"), "{err}");
+        }
     }
 
     #[test]

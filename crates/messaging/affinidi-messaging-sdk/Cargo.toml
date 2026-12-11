@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.54.4"
+version = "0.54.5"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -21,6 +21,8 @@ default = ["post-quantum"]
 post-quantum = [
   "affinidi-messaging-didcomm/post-quantum",
   "affinidi-did-common/post-quantum",
+  # An ML-DSA signer's key may be published as an RFC 9964 AKP publicKeyJwk.
+  "affinidi-did-common/ml-dsa",
   "affinidi-secrets-resolver/ml-kem",
   "affinidi-secrets-resolver/ml-dsa",
   "affinidi-crypto/ml-kem",
@@ -42,8 +44,8 @@ trust-tasks-build = "0.3.1"
 [dependencies]
 # Affinidi Crates
 affinidi-tdk-common = { version = "0.9.0", path = "../../tdk/affinidi-tdk-common" }
-affinidi-crypto = { version = "0.5.1", path = "../../core/affinidi-crypto", features = ["jose"] }
-affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.1" }
+affinidi-crypto = { version = "0.5.2", path = "../../core/affinidi-crypto", features = ["jose"] }
+affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.2" }
 # Protocol-agnostic messaging vocabulary (ConnState, the future MessageTransport
 # trait). The websocket transport publishes ConnState over a watch channel.
 affinidi-messaging-core = { path = "../affinidi-messaging-core", version = "0.1.13" }
@@ -78,9 +80,9 @@ reqwest = { workspace = true, features = ["default", "rustls", "json"] }
 ## SDK depends on nothing from the mediator.
 affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-types", version = "0.2" }
 affinidi-did-authentication = { version = "0.5.0", path = "../../identity/affinidi-did-authentication" }
-affinidi-did-common = { version = "0.6.1", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
+affinidi-did-common = { version = "0.6.2", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
 affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding" }
-affinidi-secrets-resolver = { version = "0.7.1", path = "../../core/affinidi-secrets-resolver" }
+affinidi-secrets-resolver = { version = "0.7.2", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
 affinidi-task-utils = { version = "0.1", path = "../../core/affinidi-task-utils" }
 

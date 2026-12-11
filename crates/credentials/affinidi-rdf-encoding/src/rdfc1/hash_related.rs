@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use sha2::{Digest, Sha256};
-
 use super::hash_first_degree::hex_encode;
 use super::identifier_issuer::IdentifierIssuer;
 
@@ -14,6 +12,27 @@ use super::identifier_issuer::IdentifierIssuer;
 ///
 /// Returns the SHA-256 hex hash.
 pub fn hash_related_blank_node(
+    related_id: &str,
+    position: Position,
+    predicate_iri: &str,
+    canonical_issuer: &IdentifierIssuer,
+    temp_issuer: &IdentifierIssuer,
+    blank_node_to_hash: &HashMap<String, String>,
+) -> String {
+    hash_related_blank_node_with(
+        super::HashAlgorithm::Sha256,
+        related_id,
+        position,
+        predicate_iri,
+        canonical_issuer,
+        temp_issuer,
+        blank_node_to_hash,
+    )
+}
+
+/// [`hash_related_blank_node`] under the canonicalization's hash algorithm.
+pub(crate) fn hash_related_blank_node_with(
+    hash: super::HashAlgorithm,
     related_id: &str,
     position: Position,
     predicate_iri: &str,
@@ -47,8 +66,7 @@ pub fn hash_related_blank_node(
     }
     input.push_str(&identifier);
 
-    let hash = Sha256::digest(input.as_bytes());
-    hex_encode(hash)
+    hex_encode(hash.digest(input.as_bytes()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

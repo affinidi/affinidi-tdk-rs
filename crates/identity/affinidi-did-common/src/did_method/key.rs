@@ -8,6 +8,11 @@ use affinidi_encoding::{
     ED25519_PRIV, ED25519_PUB, P256_PRIV, P256_PUB, P384_PRIV, P384_PUB, SECP256K1_PRIV,
     SECP256K1_PUB, X25519_PRIV, X25519_PUB,
 };
+#[cfg(feature = "ml-dsa")]
+use affinidi_encoding::{
+    ML_DSA_44_PRIV_SEED, ML_DSA_44_PUB, ML_DSA_65_PRIV_SEED, ML_DSA_65_PUB, ML_DSA_87_PRIV_SEED,
+    ML_DSA_87_PUB,
+};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -169,8 +174,47 @@ impl KeyMaterial {
             KeyType::P384 => Self::generate_p384(None),
             #[cfg(feature = "k256")]
             KeyType::Secp256k1 => Self::generate_secp256k1(None),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa44 => Ok(Self::generate_ml_dsa(
+                affinidi_crypto::ml_dsa::ParameterSet::MlDsa44,
+                None,
+            )),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa65 => Ok(Self::generate_ml_dsa(
+                affinidi_crypto::ml_dsa::ParameterSet::MlDsa65,
+                None,
+            )),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa87 => Ok(Self::generate_ml_dsa(
+                affinidi_crypto::ml_dsa::ParameterSet::MlDsa87,
+                None,
+            )),
             _ => Err(KeyError::UnsupportedKeyType(format!("{key_type:?}"))),
         }
+    }
+
+    /// Generate an ML-DSA key pair (FIPS 204), optionally from a 32-byte
+    /// seed. Its serialized form is the RFC 9964 AKP JWK, whose `priv` is the
+    /// seed.
+    #[cfg(feature = "ml-dsa")]
+    pub fn generate_ml_dsa(
+        parameter_set: affinidi_crypto::ml_dsa::ParameterSet,
+        seed: Option<&[u8; 32]>,
+    ) -> Self {
+        let mut kp = parameter_set.generate(seed).into_parts();
+        let seed: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
+            kp.private_bytes
+                .as_slice()
+                .try_into()
+                .expect("an ML-DSA key pair's private bytes are its 32-byte seed"),
+        );
+        let jwk = affinidi_crypto::ml_dsa::private_jwk(parameter_set, &seed);
+        Self::from_parts(
+            parameter_set.key_type(),
+            std::mem::take(&mut *kp.private_bytes),
+            kp.public_bytes,
+            jwk,
+        )
     }
 
     /// Generate a random Ed25519 signing key pair
@@ -238,7 +282,8 @@ impl KeyMaterial {
         feature = "ed25519",
         feature = "p256",
         feature = "p384",
-        feature = "k256"
+        feature = "k256",
+        feature = "ml-dsa"
     ))]
     fn from_parts(
         key_type: KeyType,
@@ -323,6 +368,24 @@ impl KeyMaterial {
                 public_bytes: Self::decode_base64url(&params.x)?,
                 key_type: KeyType::try_from(params.curve.as_str())?,
             }),
+            // RFC 9964 AKP (ML-DSA): `alg` names the parameter set, `pub` must
+            // have its length, `priv` must be the 32-byte seed deriving `pub`.
+            #[cfg(feature = "ml-dsa")]
+            Params::AKP(params) => {
+                let key = affinidi_crypto::ml_dsa::decode_akp(params)?;
+                let seed = key
+                    .seed
+                    .as_ref()
+                    .ok_or_else(|| KeyError::Key("Missing private key".into()))?;
+                Ok(KeyMaterial {
+                    id: jwk.key_id.as_ref().unwrap_or(&String::new()).clone(),
+                    type_: KeyMaterialType::JsonWebKey2020,
+                    format: KeyMaterialFormat::JWK(jwk.clone()),
+                    private_bytes: seed.to_vec(),
+                    public_bytes: key.public_key.clone(),
+                    key_type: key.parameter_set.key_type(),
+                })
+            }
             // `Params` is `#[non_exhaustive]`; reject unknown future kinds.
             _ => Err(KeyError::Key("unsupported JWK parameter kind".into())),
         }
@@ -338,41 +401,63 @@ impl KeyMaterial {
 
     /// Get the public key as multibase (Base58btc) encoded string
     pub fn public_multibase(&self) -> Result<String, KeyError> {
-        let codec = Self::public_codec(self.key_type);
+        let codec = Self::public_codec(self.key_type)?;
         let bytes = self.compress_public_key()?;
         Ok(affinidi_encoding::encode_multikey(codec, &bytes))
     }
 
     /// Get the private key as multibase (Base58btc) encoded string
     pub fn private_multibase(&self) -> Result<String, KeyError> {
-        let codec = Self::private_codec(self.key_type);
+        let codec = Self::private_codec(self.key_type)?;
         Ok(affinidi_encoding::encode_multikey(
             codec,
             &self.private_bytes,
         ))
     }
 
-    /// Map KeyType to public key codec
-    fn public_codec(key_type: KeyType) -> u64 {
+    /// Map KeyType to public key codec.
+    ///
+    /// A key type with no codec here is an error. It used to map to codec 0,
+    /// which encodes the key bytes under a multicodec that names no key type
+    /// at all: a "multikey" nothing can decode correctly, produced without
+    /// any error.
+    fn public_codec(key_type: KeyType) -> Result<u64, KeyError> {
         match key_type {
-            KeyType::Ed25519 => ED25519_PUB,
-            KeyType::X25519 => X25519_PUB,
-            KeyType::P256 => P256_PUB,
-            KeyType::P384 => P384_PUB,
-            KeyType::Secp256k1 => SECP256K1_PUB,
-            _ => 0,
+            KeyType::Ed25519 => Ok(ED25519_PUB),
+            KeyType::X25519 => Ok(X25519_PUB),
+            KeyType::P256 => Ok(P256_PUB),
+            KeyType::P384 => Ok(P384_PUB),
+            KeyType::Secp256k1 => Ok(SECP256K1_PUB),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa44 => Ok(ML_DSA_44_PUB),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa65 => Ok(ML_DSA_65_PUB),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa87 => Ok(ML_DSA_87_PUB),
+            other => Err(KeyError::UnsupportedKeyType(format!(
+                "{other:?} has no public-key multicodec here"
+            ))),
         }
     }
 
-    /// Map KeyType to private key codec
-    fn private_codec(key_type: KeyType) -> u64 {
+    /// Map KeyType to private key codec. As with [`Self::public_codec`], a
+    /// key type with no codec is an error, never codec 0.
+    fn private_codec(key_type: KeyType) -> Result<u64, KeyError> {
         match key_type {
-            KeyType::Ed25519 => ED25519_PRIV,
-            KeyType::X25519 => X25519_PRIV,
-            KeyType::P256 => P256_PRIV,
-            KeyType::P384 => P384_PRIV,
-            KeyType::Secp256k1 => SECP256K1_PRIV,
-            _ => 0,
+            KeyType::Ed25519 => Ok(ED25519_PRIV),
+            KeyType::X25519 => Ok(X25519_PRIV),
+            KeyType::P256 => Ok(P256_PRIV),
+            KeyType::P384 => Ok(P384_PRIV),
+            KeyType::Secp256k1 => Ok(SECP256K1_PRIV),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa44 => Ok(ML_DSA_44_PRIV_SEED),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa65 => Ok(ML_DSA_65_PRIV_SEED),
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa87 => Ok(ML_DSA_87_PRIV_SEED),
+            other => Err(KeyError::UnsupportedKeyType(format!(
+                "{other:?} has no private-key multicodec here"
+            ))),
         }
     }
 
@@ -382,6 +467,9 @@ impl KeyMaterial {
     fn compress_public_key(&self) -> Result<Vec<u8>, KeyError> {
         match self.key_type {
             KeyType::Ed25519 | KeyType::X25519 => Ok(self.public_bytes.clone()),
+            // An ML-DSA multikey carries the encoded verifying key as is.
+            #[cfg(feature = "ml-dsa")]
+            KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => Ok(self.public_bytes.clone()),
             KeyType::P256 | KeyType::Secp256k1 | KeyType::P384 => {
                 let coordinate_len = ec_coordinate_length(self.key_type).unwrap_or_default();
                 let bytes = &self.public_bytes;
@@ -494,6 +582,83 @@ pub(crate) fn sec1_uncompressed(x: &[u8], y: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A key type with no multicodec is an error, never codec 0. P-521 key
+    /// material loads from a JWK but has no codec here.
+    #[test]
+    fn a_key_type_without_a_codec_is_refused_not_encoded_as_codec_0() {
+        let jwk = affinidi_crypto::p521::generate(None).unwrap().into_jwk();
+        let key = KeyMaterial::from_jwk(&jwk).expect("a P-521 JWK loads");
+        assert!(matches!(
+            key.private_multibase(),
+            Err(KeyError::UnsupportedKeyType(_))
+        ));
+        assert!(matches!(
+            key.public_multibase(),
+            Err(KeyError::UnsupportedKeyType(_))
+        ));
+        assert!(KeyMaterial::public_codec(KeyType::Unknown).is_err());
+        assert!(KeyMaterial::private_codec(KeyType::Unknown).is_err());
+    }
+
+    /// Every ML-DSA parameter set generates, serializes as an AKP JWK, reads
+    /// back, and encodes under its registered multicodecs.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_keys_generate_and_round_trip() {
+        use affinidi_crypto::ml_dsa::ParameterSet;
+        for set in ParameterSet::ALL {
+            let key = KeyMaterial::generate(set.key_type()).expect("generates");
+            assert_eq!(key.key_type(), set.key_type());
+            assert_eq!(key.public_bytes().len(), set.public_key_len());
+            assert_eq!(key.private_bytes().len(), 32);
+
+            let (codec, public) =
+                affinidi_encoding::decode_multikey_checked(&key.public_multibase().unwrap())
+                    .unwrap();
+            assert_eq!(codec.to_u64(), set.public_codec(), "{set}");
+            assert_eq!(public, key.public_bytes());
+            let (codec, seed) =
+                affinidi_encoding::decode_multikey_checked(&key.private_multibase().unwrap())
+                    .unwrap();
+            assert_eq!(codec.to_u64(), set.private_seed_codec(), "{set}");
+            assert_eq!(seed, key.private_bytes());
+
+            let json = serde_json::to_value(&key).unwrap();
+            assert_eq!(json["privateKeyJwk"]["kty"], "AKP", "{set}");
+            assert_eq!(json["privateKeyJwk"]["alg"], set.alg(), "{set}");
+            let read: KeyMaterial = serde_json::from_value(json).unwrap();
+            assert_eq!(read.public_bytes(), key.public_bytes());
+            assert_eq!(read.private_bytes(), key.private_bytes());
+            assert_eq!(read.key_type(), set.key_type());
+
+            let (did, generated) = crate::DID::generate_key(set.key_type()).unwrap();
+            assert!(generated.id.starts_with(&did.to_string()));
+        }
+    }
+
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_akp_jwk_negatives_are_refused() {
+        use affinidi_crypto::ml_dsa::ParameterSet;
+        let key = KeyMaterial::generate_ml_dsa(ParameterSet::MlDsa65, Some(&[3u8; 32]));
+        let KeyMaterialFormat::JWK(jwk) = &key.format else {
+            panic!("a generated key carries a JWK");
+        };
+        let value = serde_json::to_value(jwk).unwrap();
+
+        let mut short_seed = value.clone();
+        short_seed["priv"] = json!(BASE64_URL_SAFE_NO_PAD.encode([3u8; 16]));
+        KeyMaterial::from_jwk_value("k", &short_seed).expect_err("16-byte seed");
+
+        let mut wrong_alg = value.clone();
+        wrong_alg["alg"] = json!("ML-DSA-87");
+        KeyMaterial::from_jwk_value("k", &wrong_alg).expect_err("alg/key mismatch");
+
+        let mut public_only = value;
+        public_only.as_object_mut().unwrap().remove("priv");
+        KeyMaterial::from_jwk_value("k", &public_only).expect_err("no private key");
+    }
 
     /// A generated EC key, serialized and read back or rebuilt from its JWK,
     /// keeps its public bytes (SEC1 uncompressed) and its multikey.

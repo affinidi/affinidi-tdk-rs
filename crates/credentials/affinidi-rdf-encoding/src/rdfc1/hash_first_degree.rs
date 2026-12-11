@@ -1,5 +1,3 @@
-use sha2::{Digest, Sha256};
-
 use crate::model::Quad;
 use crate::nquads;
 
@@ -11,6 +9,15 @@ use crate::nquads;
 ///
 /// Then sort the resulting N-Quads lines, join, and SHA-256 hash.
 pub fn hash_first_degree_quads(blank_node_id: &str, quads: &[&Quad]) -> String {
+    hash_first_degree_quads_with(super::HashAlgorithm::Sha256, blank_node_id, quads)
+}
+
+/// [`hash_first_degree_quads`] under the canonicalization's hash algorithm.
+pub(crate) fn hash_first_degree_quads_with(
+    hash: super::HashAlgorithm,
+    blank_node_id: &str,
+    quads: &[&Quad],
+) -> String {
     let mut nquad_lines: Vec<String> = Vec::with_capacity(quads.len());
 
     for quad in quads {
@@ -20,13 +27,13 @@ pub fn hash_first_degree_quads(blank_node_id: &str, quads: &[&Quad]) -> String {
 
     nquad_lines.sort();
 
-    let mut hasher = Sha256::new();
+    let mut input = String::with_capacity(nquad_lines.iter().map(|l| l.len() + 1).sum());
     for line in &nquad_lines {
-        hasher.update(line.as_bytes());
-        hasher.update(b"\n");
+        input.push_str(line);
+        input.push('\n');
     }
 
-    hex::encode(hasher.finalize())
+    hex::encode(hash.digest(input.as_bytes()))
 }
 
 /// Encode bytes as lowercase hex string using a compile-time lookup table.

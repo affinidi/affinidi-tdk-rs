@@ -192,7 +192,7 @@ pub mod slh_dsa;
 pub mod ml_kem;
 
 pub use error::CryptoError;
-pub use jwk::{ECParams, JWK, OctectParams, Params};
+pub use jwk::{AkpParams, ECParams, JWK, OctectParams, Params};
 pub use key_type::KeyType;
 
 #[cfg(feature = "ed25519")]
@@ -235,6 +235,7 @@ pub(crate) mod key_pair_test_support {
         let d = match &jwk.params {
             crate::Params::EC(params) => params.d.clone(),
             crate::Params::OKP(params) => params.d.clone(),
+            crate::Params::AKP(params) => params.private.clone(),
         };
         assert_eq!(
             d.as_deref(),
@@ -247,6 +248,7 @@ pub(crate) mod key_pair_test_support {
         match &jwk.params {
             crate::Params::EC(params) => assert!(params.d.is_none()),
             crate::Params::OKP(params) => assert!(params.d.is_none()),
+            crate::Params::AKP(params) => assert!(params.private.is_none()),
         }
     }
 }

@@ -1,12 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
-use sha2::{Digest, Sha256};
-
 use crate::error::{RdfError, Result};
 use crate::model::{GraphLabel, Object, Quad, Subject};
 
 use super::hash_first_degree::hex_encode;
-use super::hash_related::{Position, hash_related_blank_node};
+use super::hash_related::{Position, hash_related_blank_node_with};
 use super::identifier_issuer::IdentifierIssuer;
 
 /// Default limit on the Hash N-Degree Quads work of one canonicalization.
@@ -63,6 +61,7 @@ pub fn hash_ndegree_quads(
 ) -> Result<(String, IdentifierIssuer)> {
     let mut budget = WorkBudget::new(DEFAULT_MAX_NDEGREE_WORK);
     hash_ndegree_quads_within(
+        super::HashAlgorithm::Sha256,
         blank_node_id,
         blank_node_to_quads,
         canonical_issuer,
@@ -72,8 +71,10 @@ pub fn hash_ndegree_quads(
     )
 }
 
-/// [`hash_ndegree_quads`], charging every call and permutation to `budget`.
+/// [`hash_ndegree_quads`] under the canonicalization's hash algorithm,
+/// charging every call and permutation to `budget`.
 pub(crate) fn hash_ndegree_quads_within(
+    hash_algorithm: super::HashAlgorithm,
     blank_node_id: &str,
     blank_node_to_quads: &HashMap<String, Vec<&Quad>>,
     canonical_issuer: &IdentifierIssuer,
@@ -95,7 +96,8 @@ pub(crate) fn hash_ndegree_quads_within(
     for quad in quads {
         // Check each position for related blank nodes
         for (related_id, position, predicate) in related_blank_nodes(quad, blank_node_id) {
-            let hash = hash_related_blank_node(
+            let hash = hash_related_blank_node_with(
+                hash_algorithm,
                 &related_id,
                 position,
                 predicate,
@@ -162,6 +164,7 @@ pub(crate) fn hash_ndegree_quads_within(
             if !skip {
                 for related in &recursion_list {
                     let (result_hash, result_issuer) = hash_ndegree_quads_within(
+                        hash_algorithm,
                         related,
                         blank_node_to_quads,
                         canonical_issuer,
@@ -204,8 +207,10 @@ pub(crate) fn hash_ndegree_quads_within(
     // Issue identifier for this blank node
     chosen_issuer.issue(blank_node_id);
 
-    let hash = Sha256::digest(data_to_hash.as_bytes());
-    Ok((hex_encode(hash), chosen_issuer))
+    Ok((
+        hex_encode(hash_algorithm.digest(data_to_hash.as_bytes())),
+        chosen_issuer,
+    ))
 }
 
 /// Extract related blank nodes from a quad (blank nodes other than the target).
