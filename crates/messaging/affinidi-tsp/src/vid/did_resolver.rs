@@ -12,6 +12,12 @@
 //! document holds the URL. Both are legitimate; only the first is something a
 //! transport can connect to.
 //!
+//! With the `pq` feature the resolver also reads the VID's ML-DSA-65
+//! verifying key (Rev 3 §8.1) from `authentication`, served by
+//! [`DidVidResolver::ml_dsa_65_signing_key`]. ML-DSA-65 is the only ML-DSA
+//! parameter set TSP binds: an ML-DSA-44 or ML-DSA-87 key in the document is
+//! never taken as a TSP signing key.
+//!
 //! DID resolution is asynchronous (it may hit the network for `did:web` /
 //! `did:webvh`), but the [`VidResolver`] trait is synchronous. The resolver
 //! therefore caches every resolution: call [`DidVidResolver::resolve_did`]
@@ -26,6 +32,8 @@ use affinidi_did_common::verification_method::VerificationRelationship;
 use affinidi_did_common::{Document, DocumentExt};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_encoding::{ED25519_PUB, X25519_PUB};
+#[cfg(feature = "pq")]
+use affinidi_encoding::{ML_DSA_44_PUB, ML_DSA_65_PUB, ML_DSA_87_PUB};
 use url::Url;
 
 use crate::error::TspError;
@@ -38,11 +46,24 @@ use crate::vid::resolver::VidResolver;
 /// OpenWallet Foundation Labs `tsp` reference resolver.
 pub const TSP_SERVICE_TYPE: &str = "TSPTransport";
 
+/// An ML-DSA-65 verifying key (FIPS 204, 1952 bytes).
+#[cfg(feature = "pq")]
+pub type MlDsa65VerifyingKey = Box<[u8; crate::crypto::ml_dsa::PK_LEN]>;
+
+/// One resolution: the VID, and with `pq` its ML-DSA-65 key, read from the
+/// same document so that the two are never from different key states.
+#[derive(Clone)]
+struct Resolution {
+    vid: ResolvedVid,
+    #[cfg(feature = "pq")]
+    ml_dsa_65: Option<MlDsa65VerifyingKey>,
+}
+
 /// Resolves DID-based VIDs to their public keys and TSP endpoints by reading
 /// the DID document, with an internal cache.
 pub struct DidVidResolver {
     client: DIDCacheClient,
-    cache: RwLock<HashMap<String, ResolvedVid>>,
+    cache: RwLock<HashMap<String, Resolution>>,
     /// DIDs evicted by `refresh` and not yet re-resolved.
     evicted: RwLock<HashSet<String>>,
     /// DIDs re-resolved by `resolve_did` since `refresh` evicted them.
@@ -72,8 +93,8 @@ impl DidVidResolver {
     /// rather than from either cache, and the next
     /// [`VidResolver::completed_refresh`] returns it.
     pub async fn resolve_did(&self, did: &str) -> Result<ResolvedVid, TspError> {
-        if let Some(cached) = self.cache.read().unwrap().get(did).cloned() {
-            return Ok(cached);
+        if let Some(cached) = self.cache.read().unwrap().get(did) {
+            return Ok(cached.vid.clone());
         }
 
         let after_eviction = self.evicted.read().unwrap().contains(did);
@@ -87,11 +108,16 @@ impl DidVidResolver {
             .await
             .map_err(|e| TspError::DidResolution(format!("could not resolve {did}: {e}")))?;
 
-        let resolved = extract_vid(did, &response.doc)?;
+        let resolution = Resolution {
+            vid: extract_vid(did, &response.doc)?,
+            #[cfg(feature = "pq")]
+            ml_dsa_65: ml_dsa_65_key(did, &response.doc)?,
+        };
+        let resolved = resolution.vid.clone();
         self.cache
             .write()
             .unwrap()
-            .insert(did.to_string(), resolved.clone());
+            .insert(did.to_string(), resolution);
         if after_eviction && self.evicted.write().unwrap().remove(did) {
             self.re_resolved.write().unwrap().insert(did.to_string());
         }
@@ -101,6 +127,31 @@ impl DidVidResolver {
     /// Drop any cached resolution for `did` (e.g. after a known DID-doc update).
     pub fn invalidate(&self, did: &str) {
         self.cache.write().unwrap().remove(did);
+    }
+
+    /// The ML-DSA-65 verifying key `vid`'s DID document publishes in
+    /// `authentication`, from the resolution [`Self::resolve_did`] cached:
+    /// the key a message signed under §8.1's ML-DSA-65 scheme verifies
+    /// against (`message::direct::VerifyingKey::MlDsa65`).
+    ///
+    /// `Ok(None)` when the document publishes none. ML-DSA-65 is the only
+    /// parameter set TSP binds (Rev 3 §8.1 and the `1AAQ` signature code), so
+    /// an ML-DSA-44 or ML-DSA-87 key is never returned here. Like
+    /// [`VidResolver::resolve`], this serves the cache only:
+    /// [`TspError::VidNotFound`] until `resolve_did` has resolved `vid`, and
+    /// again after [`VidResolver::refresh`] or [`Self::invalidate`] evicted
+    /// it.
+    #[cfg(feature = "pq")]
+    pub fn ml_dsa_65_signing_key(
+        &self,
+        vid: &str,
+    ) -> Result<Option<MlDsa65VerifyingKey>, TspError> {
+        self.cache
+            .read()
+            .unwrap()
+            .get(vid)
+            .map(|resolution| resolution.ml_dsa_65.clone())
+            .ok_or_else(|| TspError::VidNotFound(vid.to_string()))
     }
 }
 
@@ -112,7 +163,7 @@ impl VidResolver for DidVidResolver {
             .read()
             .unwrap()
             .get(vid)
-            .cloned()
+            .map(|resolution| resolution.vid.clone())
             .ok_or_else(|| TspError::VidNotFound(vid.to_string()))
     }
 
@@ -145,7 +196,11 @@ impl VidResolver for DidVidResolver {
         if !self.re_resolved.read().unwrap().contains(vid) {
             return None;
         }
-        self.cache.read().unwrap().get(vid).cloned()
+        self.cache
+            .read()
+            .unwrap()
+            .get(vid)
+            .map(|resolution| resolution.vid.clone())
     }
 }
 
@@ -161,7 +216,14 @@ impl VidResolver for DidVidResolver {
 fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
     let signing_key = first_public_key(doc, &doc.authentication, ED25519_PUB).ok_or_else(|| {
         TspError::DidResolution(format!(
-            "{did}: no Ed25519 authentication key in DID document"
+            "{did}: no Ed25519 authentication key in DID document{}",
+            if publishes_ml_dsa_65(doc) {
+                " (it publishes an ML-DSA-65 key, but a ResolvedVid still needs Ed25519 \
+                 until the VID model carries a VID's signature key type; see \
+                 docs/tsp/post-quantum.md)"
+            } else {
+                ""
+            }
         ))
     })?;
 
@@ -178,6 +240,54 @@ fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
         endpoints: services.urls,
         mediators: services.mediators,
     })
+}
+
+/// Whether `doc` names an ML-DSA-65 key in `authentication`.
+#[cfg(feature = "pq")]
+fn publishes_ml_dsa_65(doc: &Document) -> bool {
+    doc.authentication
+        .iter()
+        .filter_map(|rel| verification_key(doc, rel))
+        .any(|(codec, _)| codec == ML_DSA_65_PUB)
+}
+
+#[cfg(not(feature = "pq"))]
+fn publishes_ml_dsa_65(_: &Document) -> bool {
+    false
+}
+
+/// The VID's ML-DSA-65 verifying key: the first `authentication` method
+/// that decodes to one (Rev 3 §8.1), or `None`.
+///
+/// ML-DSA-65 is the only parameter set TSP binds — §8.1 names it, and the
+/// `1AAQ` signature code carries a 3309-byte ML-DSA-65 signature and nothing
+/// else — so ML-DSA-44 and ML-DSA-87 keys are skipped, never read as a TSP
+/// signing key. An ML-DSA-65 key of the wrong length is an error rather than
+/// skipped: the document claims a post-quantum key it does not hold, and
+/// resolving it as though it published none would hide that.
+#[cfg(feature = "pq")]
+fn ml_dsa_65_key(did: &str, doc: &Document) -> Result<Option<MlDsa65VerifyingKey>, TspError> {
+    for (codec, bytes) in doc
+        .authentication
+        .iter()
+        .filter_map(|rel| verification_key(doc, rel))
+    {
+        match codec {
+            ML_DSA_65_PUB => {
+                let len = bytes.len();
+                return bytes.into_boxed_slice().try_into().map(Some).map_err(|_| {
+                    TspError::DidResolution(format!(
+                        "{did}: ML-DSA-65 authentication key is {len} bytes, not {}",
+                        crate::crypto::ml_dsa::PK_LEN
+                    ))
+                });
+            }
+            // Not bound by TSP: never a TSP signing key.
+            ML_DSA_44_PUB | ML_DSA_87_PUB => {}
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// First key in `relationships` that decodes to the given multicodec, as 32 raw bytes.
@@ -473,5 +583,267 @@ mod tests {
 
         // The synchronous trait now serves the cached result.
         assert!(VidResolver::resolve(&resolver, &did).is_ok());
+    }
+
+    /// The ML-DSA-65 key resolution, against the specification's `pq_alice`
+    /// (Appendix A) so that a key read from a document verifies a real
+    /// ML-DSA-65 signature.
+    #[cfg(feature = "pq")]
+    mod ml_dsa_65 {
+        use super::*;
+        use crate::crypto::ml_dsa::{self, PK_LEN, SK_LEN};
+        use affinidi_encoding::{ML_DSA_44_PUB, ML_DSA_65_PUB, ML_DSA_87_PUB};
+
+        /// `pq_alice`'s expanded ML-DSA-65 signing key and verifying key.
+        fn pq_alice() -> (Box<[u8; SK_LEN]>, Box<[u8; PK_LEN]>) {
+            let raw = include_str!("../../tests/vectors/rev3.json");
+            let json: serde_json::Value = serde_json::from_str(raw).expect("fixture parses");
+            let field = |name: &str| -> Vec<u8> {
+                b64url(
+                    json["identifiers"]["pq_alice"][name]
+                        .as_str()
+                        .expect("field present"),
+                )
+            };
+            (
+                field("skS").into_boxed_slice().try_into().expect("4032"),
+                field("pkS").into_boxed_slice().try_into().expect("1952"),
+            )
+        }
+
+        fn b64url(s: &str) -> Vec<u8> {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let (mut acc, mut bits, mut out) = (0u32, 0u32, Vec::new());
+            for ch in s.bytes() {
+                let v = ALPHABET.iter().position(|c| *c == ch).expect("base64url");
+                acc = (acc << 6) | v as u32;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push((acc >> bits) as u8);
+                }
+            }
+            out
+        }
+
+        /// A document whose `authentication` lists the Ed25519 key of `vid`
+        /// and then each `(codec, key)` in `extra`, as Multikeys.
+        fn doc_with(did: &str, vid: &PrivateVid, extra: &[(u64, &[u8])]) -> Document {
+            let ed = encode_multikey(ED25519_PUB, &vid.verifying_key);
+            let x = encode_multikey(X25519_PUB, &vid.encryption_key);
+            let mut vms = vec![
+                format!(
+                    r#"{{"id":"{did}#ed","type":"Multikey","controller":"{did}","publicKeyMultibase":"{ed}"}}"#
+                ),
+                format!(
+                    r#"{{"id":"{did}#x","type":"Multikey","controller":"{did}","publicKeyMultibase":"{x}"}}"#
+                ),
+            ];
+            let mut auth = vec![format!(r#""{did}#ed""#)];
+            for (i, (codec, key)) in extra.iter().enumerate() {
+                let mk = encode_multikey(*codec, key);
+                vms.push(format!(
+                    r#"{{"id":"{did}#pq-{i}","type":"Multikey","controller":"{did}","publicKeyMultibase":"{mk}"}}"#
+                ));
+                auth.push(format!(r#""{did}#pq-{i}""#));
+            }
+            serde_json::from_str(&format!(
+                r#"{{"id":"{did}","verificationMethod":[{}],"authentication":[{}],"keyAgreement":["{did}#x"]}}"#,
+                vms.join(","),
+                auth.join(",")
+            ))
+            .expect("doc parses")
+        }
+
+        /// A document publishing Ed25519 and ML-DSA-65 keys yields both: the
+        /// ResolvedVid is unchanged and the ML-DSA-65 key is the published one.
+        #[test]
+        fn a_published_ml_dsa_65_key_is_read() {
+            let did = "did:web:pq.example";
+            let vid = PrivateVid::generate(did);
+            let (_, pk) = pq_alice();
+            let doc = doc_with(did, &vid, &[(ML_DSA_65_PUB, pk.as_slice())]);
+
+            assert_eq!(
+                extract_vid(did, &doc).unwrap().signing_key,
+                vid.verifying_key
+            );
+            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), Some(pk));
+        }
+
+        /// ML-DSA-44 and ML-DSA-87 are not bound by TSP: such a key is never
+        /// returned, and does not stand in the way of an ML-DSA-65 key after it.
+        #[test]
+        fn ml_dsa_44_and_87_keys_are_never_tsp_signing_keys() {
+            let did = "did:web:other-sets.example";
+            let vid = PrivateVid::generate(did);
+            let k44 = [4u8; 1312];
+            let k87 = [8u8; 2592];
+            let doc = doc_with(
+                did,
+                &vid,
+                &[(ML_DSA_44_PUB, k44.as_slice()), (ML_DSA_87_PUB, &k87)],
+            );
+            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), None);
+            // The classical VID still resolves.
+            assert!(extract_vid(did, &doc).is_ok());
+
+            let (_, pk) = pq_alice();
+            let doc = doc_with(
+                did,
+                &vid,
+                &[
+                    (ML_DSA_44_PUB, k44.as_slice()),
+                    (ML_DSA_87_PUB, &k87),
+                    (ML_DSA_65_PUB, pk.as_slice()),
+                ],
+            );
+            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), Some(pk));
+        }
+
+        /// An ML-DSA-65 key of the wrong length is refused, not skipped.
+        #[test]
+        fn a_wrong_length_ml_dsa_65_key_is_refused() {
+            let did = "did:web:short.example";
+            let vid = PrivateVid::generate(did);
+            for len in [PK_LEN - 1, PK_LEN + 1, 1312, 2592] {
+                let key = vec![6u8; len];
+                let doc = doc_with(did, &vid, &[(ML_DSA_65_PUB, &key)]);
+                let err = ml_dsa_65_key(did, &doc).expect_err("wrong length");
+                assert!(err.to_string().contains("ML-DSA-65"), "{err}");
+            }
+        }
+
+        /// A document with no ML-DSA key, or one only under `keyAgreement`,
+        /// has no ML-DSA-65 signing key.
+        #[test]
+        fn a_classical_document_has_no_ml_dsa_65_key() {
+            let did = "did:web:classical.example";
+            let vid = PrivateVid::generate(did);
+            let doc: Document =
+                serde_json::from_str(&did_doc_json(did, &vid, None)).expect("doc parses");
+            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), None);
+
+            let (_, pk) = pq_alice();
+            let mk = encode_multikey(ML_DSA_65_PUB, pk.as_slice());
+            let ed = encode_multikey(ED25519_PUB, &vid.verifying_key);
+            let doc: Document = serde_json::from_str(&format!(
+                r#"{{"id":"{did}",
+                     "verificationMethod":[
+                       {{"id":"{did}#ed","type":"Multikey","controller":"{did}","publicKeyMultibase":"{ed}"}},
+                       {{"id":"{did}#pq","type":"Multikey","controller":"{did}","publicKeyMultibase":"{mk}"}}],
+                     "authentication":["{did}#ed"],
+                     "keyAgreement":["{did}#pq"]}}"#
+            ))
+            .expect("doc parses");
+            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), None);
+        }
+
+        /// An ML-DSA-65 key published as an RFC 9964 AKP `publicKeyJwk` is
+        /// read like a Multikey one.
+        #[test]
+        fn an_akp_public_key_jwk_is_read() {
+            let did = "did:web:jwk.example";
+            let vid = PrivateVid::generate(did);
+            let (_, pk) = pq_alice();
+            let ed = encode_multikey(ED25519_PUB, &vid.verifying_key);
+            let x = encode_multikey(X25519_PUB, &vid.encryption_key);
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut b64 = String::new();
+            for chunk in pk.chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+                for i in 0..=chunk.len() {
+                    b64.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+                }
+            }
+            let doc: Document = serde_json::from_str(&format!(
+                r#"{{"id":"{did}",
+                     "verificationMethod":[
+                       {{"id":"{did}#ed","type":"Multikey","controller":"{did}","publicKeyMultibase":"{ed}"}},
+                       {{"id":"{did}#x","type":"Multikey","controller":"{did}","publicKeyMultibase":"{x}"}},
+                       {{"id":"{did}#pq","type":"JsonWebKey","controller":"{did}",
+                         "publicKeyJwk":{{"kty":"AKP","alg":"ML-DSA-65","pub":"{b64}"}}}}],
+                     "authentication":["{did}#ed","{did}#pq"],
+                     "keyAgreement":["{did}#x"]}}"#
+            ))
+            .expect("doc parses");
+            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), Some(pk));
+        }
+
+        /// A document with an ML-DSA-65 key and no Ed25519 one cannot be a
+        /// `ResolvedVid` yet, and the error says why.
+        #[test]
+        fn an_ml_dsa_65_only_document_is_refused_with_the_reason() {
+            let did = "did:web:pq-only.example";
+            let (_, pk) = pq_alice();
+            let mk = encode_multikey(ML_DSA_65_PUB, pk.as_slice());
+            let x = encode_multikey(X25519_PUB, &[9u8; 32]);
+            let doc: Document = serde_json::from_str(&format!(
+                r#"{{"id":"{did}",
+                     "verificationMethod":[
+                       {{"id":"{did}#pq","type":"Multikey","controller":"{did}","publicKeyMultibase":"{mk}"}},
+                       {{"id":"{did}#x","type":"Multikey","controller":"{did}","publicKeyMultibase":"{x}"}}],
+                     "authentication":["{did}#pq"],
+                     "keyAgreement":["{did}#x"]}}"#
+            ))
+            .expect("doc parses");
+            let err = extract_vid(did, &doc).expect_err("needs Ed25519");
+            assert!(err.to_string().contains("ML-DSA-65"), "{err}");
+        }
+
+        /// End to end through a real `DIDCacheClient` holding a document that
+        /// publishes Ed25519 and ML-DSA-65 authentication keys: the resolver
+        /// serves the ML-DSA-65 key, and that key verifies `pq_alice`'s
+        /// signature. Eviction drops the key with the rest of the key state.
+        #[tokio::test]
+        async fn resolve_did_serves_the_ml_dsa_65_key_end_to_end() {
+            use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+
+            let did = "did:web:pq-agent.example".to_string();
+            let vid = PrivateVid::generate(&did);
+            let (sk, pk) = pq_alice();
+            let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .expect("client builds");
+            client
+                .add_did_document(
+                    &did,
+                    doc_with(&did, &vid, &[(ML_DSA_65_PUB, pk.as_slice())]),
+                )
+                .await;
+            let resolver = DidVidResolver::new(client);
+
+            assert!(matches!(
+                resolver.ml_dsa_65_signing_key(&did),
+                Err(TspError::VidNotFound(_))
+            ));
+            let resolved = resolver.resolve_did(&did).await.expect("resolves");
+            assert_eq!(resolved.signing_key, vid.verifying_key);
+
+            let key = resolver
+                .ml_dsa_65_signing_key(&did)
+                .expect("resolved")
+                .expect("published");
+            assert_eq!(key, pk);
+            let signature = ml_dsa::sign(b"hello world", &sk).expect("sign");
+            ml_dsa::verify(b"hello world", &signature, &key).expect("the resolved key verifies");
+
+            resolver.invalidate(&did);
+            assert!(matches!(
+                resolver.ml_dsa_65_signing_key(&did),
+                Err(TspError::VidNotFound(_))
+            ));
+            resolver.resolve_did(&did).await.expect("resolves again");
+            assert!(VidResolver::refresh(&resolver, &did).is_err());
+            assert!(matches!(
+                resolver.ml_dsa_65_signing_key(&did),
+                Err(TspError::VidNotFound(_))
+            ));
+        }
     }
 }

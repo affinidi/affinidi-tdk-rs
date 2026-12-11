@@ -30,7 +30,7 @@ in these docs cite Rev 3 of the specification where 1.0 left them unchanged.
 |---|---|---|
 | `did-resolver` | Yes | DID-based VID resolution via `affinidi-did-resolver-cache-sdk` |
 | `messaging-core` | No | Protocol-agnostic adapter for `affinidi-messaging-core` traits |
-| `pq` | No | Post-quantum PKAE and signatures: the MLKEM768-X25519 hybrid KEM and ML-DSA-65 (provisional code points; see [`post-quantum.md`](https://github.com/affinidi/affinidi-tdk-rs/blob/main/docs/tsp/post-quantum.md)) |
+| `pq` | No | Post-quantum PKAE and signatures: the MLKEM768-X25519 hybrid KEM and ML-DSA-65 (provisional code points; see [`post-quantum.md`](https://github.com/affinidi/affinidi-tdk-rs/blob/main/docs/tsp/post-quantum.md)). With `did-resolver`, `DidVidResolver::ml_dsa_65_signing_key` reads a VID's ML-DSA-65 key from its DID document |
 | `test-vectors` | No | Byte-reproducible packing with caller-fixed ephemeral keys, to regenerate the specification's vectors. **Destroys confidentiality** — tests only |
 
 ## Cryptographic Suite

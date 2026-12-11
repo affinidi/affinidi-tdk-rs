@@ -1,7 +1,7 @@
 [package]
 name = "affinidi-tsp"
 description = "Trust Spanning Protocol (TSP) implementation for the Affinidi TDK"
-version = "0.6.0"
+version = "0.6.1"
 edition.workspace = true
 authors.workspace = true
 readme = "README.md"
@@ -25,7 +25,7 @@ messaging-core = ["dep:affinidi-messaging-core", "dep:async-trait"]
 ## hybrid KEM and ML-DSA-65. Off by default — the code point `1AAQ` is still
 ## provisional (CESR issue #14) and the VID model does not yet carry keys of
 ## these sizes; see `docs/tsp/post-quantum.md`.
-pq = ["dep:hpke", "dep:ml-dsa"]
+pq = ["dep:hpke", "dep:ml-dsa", "affinidi-did-common?/ml-dsa"]
 ## Byte-reproducible packing with caller-fixed ephemeral keys and nonces, to
 ## regenerate the specification's Appendix A vectors. Destroys confidentiality
 ## if used for a real message — see `message::direct::insecure_deterministic`.
@@ -38,7 +38,7 @@ affinidi-messaging-core = { path = "../affinidi-messaging-core", version = "0.1.
 
 # Optional Affinidi crates (for DID-based VID resolution)
 affinidi-did-resolver-cache-sdk = { path = "../../identity/affinidi-did-resolver-cache-sdk", version = "0.10.0", optional = true }
-affinidi-did-common = { path = "../../identity/affinidi-did-common", version = "0.6.0", optional = true }
+affinidi-did-common = { path = "../../identity/affinidi-did-common", version = "0.6.2", optional = true }
 affinidi-encoding = { path = "../../core/affinidi-encoding", version = "0.2.0", optional = true }
 
 # Crypto
