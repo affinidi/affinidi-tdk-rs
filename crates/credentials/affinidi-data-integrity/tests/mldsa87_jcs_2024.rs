@@ -304,3 +304,81 @@ async fn test_suite_relabel_between_mldsa87_and_mldsa44_fails() {
         );
     }
 }
+
+fn did_key_secret_65(seed: u8) -> Secret {
+    let mut secret = Secret::generate_ml_dsa_65(None, Some(&[seed; 32]));
+    let pk_mb = secret.get_public_keymultibase().unwrap();
+    secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+    secret
+}
+
+/// ML-DSA-65 and ML-DSA-87 suites never cross: neither signs with the other's
+/// key, neither proof verifies under the other's key, and relabelling a proof
+/// to the other suite verifies under neither.
+#[tokio::test]
+async fn test_mldsa87_and_mldsa65_suites_do_not_cross() {
+    let key_87 = did_key_secret(40);
+    let key_65 = did_key_secret_65(40);
+
+    // An ML-DSA-65 key with the ML-DSA-87 suite, and the reverse.
+    for (secret, suite) in [
+        (&key_65, CryptoSuite::MlDsa87Jcs2024),
+        (&key_87, CryptoSuite::MlDsa65Jcs2024),
+        (&key_87, CryptoSuite::MlDsa65Rdfc2024),
+    ] {
+        let err =
+            DataIntegrityProof::sign(&doc(), secret, SignOptions::new().with_cryptosuite(suite))
+                .await
+                .expect_err("wrong parameter set");
+        assert!(
+            matches!(err, DataIntegrityError::KeyTypeMismatch { .. }),
+            "{suite} with a {:?} key: {err:?}",
+            secret.key_type()
+        );
+    }
+
+    // Each key's own default proof, checked with the other key, then
+    // relabelled to the other suite.
+    for (signer, other, own_suite, relabel) in [
+        (
+            &key_87,
+            &key_65,
+            CryptoSuite::MlDsa87Jcs2024,
+            CryptoSuite::MlDsa65Jcs2024,
+        ),
+        (
+            &key_65,
+            &key_87,
+            CryptoSuite::MlDsa65Jcs2024,
+            CryptoSuite::MlDsa87Jcs2024,
+        ),
+    ] {
+        let mut proof = DataIntegrityProof::sign(&doc(), signer, SignOptions::new())
+            .await
+            .expect("sign with the key's default suite");
+        assert_eq!(proof.cryptosuite, own_suite);
+        assert!(
+            proof
+                .verify_with_public_key(&doc(), other.get_public_bytes(), VerifyOptions::new())
+                .is_err(),
+            "a {own_suite} proof must not verify under the other parameter set's key"
+        );
+
+        proof.cryptosuite = relabel;
+        assert!(
+            proof
+                .verify(&doc(), &DidKeyResolver, VerifyOptions::new())
+                .await
+                .is_err(),
+            "relabelled to {relabel} must not verify via did:key"
+        );
+        for key in [signer, other] {
+            assert!(
+                proof
+                    .verify_with_public_key(&doc(), key.get_public_bytes(), VerifyOptions::new())
+                    .is_err(),
+                "relabelled to {relabel} must not verify with either raw key"
+            );
+        }
+    }
+}

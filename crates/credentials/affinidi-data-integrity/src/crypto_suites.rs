@@ -437,6 +437,35 @@ mod tests {
         );
     }
 
+    /// `COMPILED` lists every suite this build parses, so the "no suite for
+    /// this key" message cannot leave one out.
+    #[test]
+    fn compiled_lists_every_parseable_suite() {
+        for name in [
+            "eddsa-jcs-2022",
+            "eddsa-rdfc-2022",
+            "ecdsa-jcs-2019",
+            "bbs-2023",
+            "mldsa44-jcs-2024",
+            "mldsa44-rdfc-2024",
+            "mldsa65-jcs-2024",
+            "mldsa65-rdfc-2024",
+            "mldsa87-jcs-2024",
+            "slhdsa128-jcs-2024",
+            "slhdsa128-rdfc-2024",
+        ] {
+            if let Ok(suite) = CryptoSuite::try_from(name) {
+                assert!(CryptoSuite::COMPILED.contains(&suite), "{name}");
+            }
+        }
+        for suite in CryptoSuite::COMPILED {
+            assert_eq!(
+                CryptoSuite::try_from(suite.to_string().as_str()).ok(),
+                Some(*suite)
+            );
+        }
+    }
+
     /// ML-DSA-87 has `mldsa87-jcs-2024` (SHA-512, base58btc) and no RDFC
     /// suite: `mldsa87-rdfc-2024` stays an unknown cryptosuite.
     #[cfg(feature = "ml-dsa")]
