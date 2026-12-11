@@ -12,8 +12,8 @@ ML-DSA did:key and did:peer:0 resolve; an ML-DSA did:peer:2 key under `E` is ref
   (ML-DSA is a signature scheme). The key's length is checked against its
   codec when the DID is parsed, as before. Without the feature, resolution
   refuses an ML-DSA `did:key` with an error naming the feature.
-- **Fixed: a `did:peer:2` with an ML-DSA key under purpose `E` is refused at
-  resolution.** It used to resolve with a signature-only key in
+- **Fixed: a `did:peer:2` with an ML-DSA key under purpose `E` is refused
+  when parsed.** It used to resolve with a signature-only key in
   `keyAgreement`, where a DIDComm sender would select it. An ML-DSA key under
   a signing purpose (`V`, `A`, `I`, `D`) resolves as before.
 - No DID length limit is added: neither DID Core nor the did:key

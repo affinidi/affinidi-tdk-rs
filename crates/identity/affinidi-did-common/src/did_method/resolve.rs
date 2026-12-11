@@ -152,11 +152,6 @@ fn resolve_key(subject: &url::Url, multikey: &str, codec: u64) -> Result<Documen
     })
 }
 
-/// The ML-DSA public-key multicodecs (FIPS 204): signature keys only.
-fn is_ml_dsa(codec: u64) -> bool {
-    matches!(codec, ML_DSA_44_PUB | ML_DSA_65_PUB | ML_DSA_87_PUB)
-}
-
 /// Resolve a did:peer to its DID Document
 fn resolve_peer(did: &DID, numalgo: &PeerNumAlgo, identifier: &str) -> Result<Document, DIDError> {
     match numalgo {
@@ -232,23 +227,9 @@ fn resolve_peer_2(did: &DID, identifier: &str) -> Result<Document, DIDError> {
             // Key entry
             key_count += 1;
             let kid = format!("{did_string}#key-{key_count}");
-            let public_key_multibase = &part[1..]; // Skip purpose char
-
-            // A signature-only key cannot be a key-agreement key: an ML-DSA
-            // key under `E` would put a key no sender can encrypt to in
-            // `keyAgreement`, where a DIDComm sender would select it.
-            if purpose == PeerPurpose::Encryption {
-                let (codec, _) = affinidi_encoding::decode_multikey_with_codec(
-                    public_key_multibase,
-                )
-                .map_err(|e| DIDError::ResolutionError(format!("Invalid did:peer:2 key: {e}")))?;
-                if is_ml_dsa(codec) {
-                    return Err(DIDError::ResolutionError(format!(
-                        "did:peer:2 key {key_count} is an ML-DSA (signature-only) key \
-                         (codec 0x{codec:x}) under purpose 'E' (key agreement)"
-                    )));
-                }
-            }
+            // Skip the purpose char. An ML-DSA key under `E` was refused when
+            // the DID was parsed.
+            let public_key_multibase = &part[1..];
 
             let vm = VerificationMethod {
                 id: Url::from_str(&kid)
@@ -589,15 +570,23 @@ mod tests {
     }
 
     /// An ML-DSA key under `E` would be a key-agreement key that cannot
-    /// agree keys: refused.
+    /// agree keys: refused when the DID is parsed, for every parameter set.
     #[test]
     fn ml_dsa_did_peer_2_key_agreement_key_is_refused() {
-        // Any 1952 bytes are an ML-DSA-65 public key's encoding.
-        let multikey =
-            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_65_PUB, &[7u8; 1952]);
-        let did: DID = format!("did:peer:2.E{multikey}").parse().unwrap();
-        let err = did.resolve().unwrap_err().to_string();
-        assert!(err.contains("signature-only"), "{err}");
+        // Any byte string of the set's length is an ML-DSA public key's
+        // encoding.
+        for (codec, len) in [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ] {
+            let multikey = affinidi_encoding::encode_multikey(codec, &vec![7u8; len]);
+            let err = format!("did:peer:2.E{multikey}")
+                .parse::<DID>()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("signature-only"), "{err}");
+        }
     }
 
     /// Truncated, corrupted or mis-sized ML-DSA keys are refused, whether

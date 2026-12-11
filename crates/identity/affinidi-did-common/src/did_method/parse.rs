@@ -84,7 +84,25 @@ fn parse_peer(identifier: &str) -> Result<DIDMethod, DIDError> {
                     }
                     // The same rule as numalgo 0 and did:key: a public key
                     // of its codec's length.
-                    decode_public_multikey(key_data, "did:peer:2")?;
+                    let (codec, _) = decode_public_multikey(key_data, "did:peer:2")?;
+                    // A signature-only key cannot be a key-agreement key: an
+                    // ML-DSA key under `E` would put a key no sender can
+                    // encrypt to in `keyAgreement`, where a DIDComm sender
+                    // would select it. Checked here, on the decode parsing
+                    // already does, rather than by decoding again at
+                    // resolution.
+                    if purpose == PeerPurpose::Encryption
+                        && matches!(
+                            codec,
+                            Codec::MlDsa44Pub | Codec::MlDsa65Pub | Codec::MlDsa87Pub
+                        )
+                    {
+                        return Err(DIDError::InvalidMethodSpecificId(format!(
+                            "did:peer:2 key is an ML-DSA (signature-only) key (codec 0x{:x}) \
+                             under purpose 'E' (key agreement)",
+                            codec.to_u64()
+                        )));
+                    }
                 }
             }
         }

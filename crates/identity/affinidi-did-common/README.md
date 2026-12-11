@@ -41,7 +41,8 @@ length limit (neither DID Core nor the did:key specification has one);
 keys under its own `ml-dsa` feature.
 
 In a `did:peer:2`, an ML-DSA key is copied into the document under its
-purpose, as every key is; under `E` (key agreement) it is refused.
+purpose, as every key is; under `E` (key agreement) the DID is refused when
+parsed.
 
 ## Usage
 
