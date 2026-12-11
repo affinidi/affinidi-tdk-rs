@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.3] - 2026-12-11
+
+ML-DSA did:key and did:peer:0 resolve; an ML-DSA did:peer:2 key under `E` is refused
+
+- **Fixed, behind the `ml-dsa` feature: an ML-DSA-44/65/87 `did:key` (and
+  `did:peer:0`) resolves.** 0.6.2 generated them but resolving one failed with
+  `Unsupported key codec: 0x1210`. The document has one `Multikey`
+  verification method under `authentication`, `assertionMethod`,
+  `capabilityInvocation` and `capabilityDelegation`, and no `keyAgreement`
+  (ML-DSA is a signature scheme). The key's length is checked against its
+  codec when the DID is parsed, as before. Without the feature, resolution
+  refuses an ML-DSA `did:key` with an error naming the feature.
+- **Fixed: a `did:peer:2` with an ML-DSA key under purpose `E` is refused at
+  resolution.** It used to resolve with a signature-only key in
+  `keyAgreement`, where a DIDComm sender would select it. An ML-DSA key under
+  a signing purpose (`V`, `A`, `I`, `D`) resolves as before.
+- No DID length limit is added: neither DID Core nor the did:key
+  specification sets one. ML-DSA DIDs are 1804, 2678 and 3552 characters.
+
 ## [0.6.2] - 2026-12-11
 
 ML-DSA keys in `KeyMaterial` and AKP `publicKeyJwk`s; a key type without a multicodec is an error, not codec 0

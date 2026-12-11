@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.2"
+version = "0.10.3"
 description = "Affinidi DID Resolver SDK"
 edition.workspace = true
 authors.workspace = true
@@ -46,6 +46,10 @@ did-scid = ["dep:did-scid", "dep:didwebvh-rs"]
 did-ebsi = ["dep:did-ebsi", "did-ebsi/resolver-traits"]
 # did:webs — did:web discovery with a KERI-verified key event log.
 did-webs = ["dep:affinidi-did-webs", "affinidi-did-webs/resolver-traits"]
+# ML-DSA-44/65/87 did:key and did:peer resolution. An ML-DSA key is 1312 to
+# 2592 bytes, so its DID is 1804 to 3552 characters: the size guard does not
+# count an ML-DSA key the DID carries (see `src/did_size.rs`).
+ml-dsa = ["affinidi-did-common/ml-dsa", "dep:affinidi-encoding"]
 
 [package.metadata.cargo-machete]
 # Referenced only from `#[wasm_bindgen]` macro expansion (async export).
@@ -54,7 +58,9 @@ ignored = ["wasm-bindgen-futures"]
 [dependencies]
 # Affinidi Crates
 # 0.4.8: `NetworkError`, the failed fetch the method crates report.
-affinidi-did-common = { version = "0.6.0", path = "../affinidi-did-common" }
+# 0.6.3: ML-DSA did:key resolution (the `ml-dsa` feature).
+affinidi-did-common = { version = "0.6.3", path = "../affinidi-did-common" }
+affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding", optional = true }
 # 0.1.4 introduced `ResolverError::NetworkFetch`, which this crate matches on;
 # 0.1.5 converts a `NetworkError` into it, with its `Retry-After`.
 affinidi-did-resolver-traits = { version = "0.3.0", path = "../affinidi-did-resolver-traits" }

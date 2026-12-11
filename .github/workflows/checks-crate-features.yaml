@@ -59,6 +59,8 @@ jobs:
             features: post-quantum
           - crate: affinidi-did-common
             features: post-quantum
+          - crate: affinidi-did-resolver-cache-sdk
+            features: ml-dsa
           - crate: affinidi-mdoc
             features: es384,mdl
     steps:

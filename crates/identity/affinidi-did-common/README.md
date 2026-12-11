@@ -25,6 +25,23 @@ affinidi-did-common = "0.6"
 | `p384` | Yes | P-384 key support |
 | `k256` | Yes | secp256k1 key support |
 | `key-agreement` | No | Sender/recipient key-agreement negotiation helpers (DIDComm encryption) |
+| `post-quantum` | No | Detection of the hybrid post-quantum DIDComm opt-in (ML-KEM-768) |
+| `ml-dsa` | No | ML-DSA-44/65/87 (FIPS 204) keys: generation, AKP JWKs, and `did:key` / `did:peer:0` resolution |
+
+### ML-DSA DIDs
+
+With `ml-dsa`, an ML-DSA `did:key` (multicodec `0x1210` / `0x1211` /
+`0x1212`) resolves to one `Multikey` verification method under
+`authentication`, `assertionMethod`, `capabilityInvocation` and
+`capabilityDelegation`, and no `keyAgreement`: ML-DSA is a signature scheme.
+The key must have its parameter set's length (1312, 1952 or 2592 bytes), so
+the DIDs are 1804, 2678 and 3552 characters long. This crate sets no DID
+length limit (neither DID Core nor the did:key specification has one);
+`affinidi-did-resolver-cache-sdk`'s size guard makes an allowance for ML-DSA
+keys under its own `ml-dsa` feature.
+
+In a `did:peer:2`, an ML-DSA key is copied into the document under its
+purpose, as every key is; under `E` (key agreement) it is refused.
 
 ## Usage
 
