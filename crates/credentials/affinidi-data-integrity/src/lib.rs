@@ -676,7 +676,11 @@ where
         ));
     }
 
-    // Decode proofValue.
+    // Decode proofValue by its multibase header, not by the suite's signing
+    // encoding: `mldsa44-*` proofs signed by 0.10.1 and earlier are base58btc
+    // (`z`), the W3C encoding those suites sign now is base64url (`u`), and
+    // both are in circulation. The signature check is what authenticates; the
+    // encoding carries no security.
     let Some(proof_value) = &proof.proof_value else {
         return Err(DataIntegrityError::MalformedProof(
             "proofValue is missing in the proof".to_string(),

@@ -437,6 +437,22 @@ mod tests {
         );
     }
 
+    /// Both ML-DSA-44 suites sign `proofValue` base64url-no-pad (`u`), as W3C
+    /// Quantum-Resistant Cryptosuites v1.0 specifies for every suite it
+    /// defines; 0.10.1 and earlier signed them base58btc.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_44_suites_encode_proof_value_base64url() {
+        use crate::suite_ops::ProofValueEncoding;
+        for suite in [CryptoSuite::MlDsa44Jcs2024, CryptoSuite::MlDsa44Rdfc2024] {
+            assert_eq!(
+                suite.ops().proof_value_encoding(),
+                ProofValueEncoding::Base64UrlNoPad,
+                "{suite}"
+            );
+        }
+    }
+
     /// `COMPILED` lists every suite this build parses, so the "no suite for
     /// this key" message cannot leave one out.
     #[test]

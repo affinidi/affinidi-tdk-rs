@@ -34,7 +34,9 @@ post-quantum (ML-DSA, SLH-DSA) algorithms.
 
 **Default choice**: `eddsa-jcs-2022` — it is produced automatically for any Ed25519 `Signer` unless overridden via `SignOptions::with_cryptosuite(...)`. Prefer JCS over RDFC for new designs; RDFC is ~4× slower and mainly needed for JSON-LD interop.
 
-`mldsa87-jcs-2024` is never chosen by default: name it with `SignOptions::with_cryptosuite(...)`. The W3C draft defines ML-DSA-44 suites only, so this name follows its pattern without being in it; it hashes with SHA-512 and writes `proofValue` as base58btc (`z`) like the other suites here, not the draft's base64url (`u`).
+`mldsa87-jcs-2024` is never chosen by default: name it with `SignOptions::with_cryptosuite(...)`. The W3C draft defines ML-DSA-44 suites only, so this name follows its pattern without being in it; it hashes with SHA-512 and writes `proofValue` as base58btc (`z`), not the draft's base64url (`u`).
+
+**`proofValue` encoding.** The EdDSA, ECDSA, SLH-DSA and `mldsa87-jcs-2024` suites sign base58btc (`z`). The `mldsa44-*` and `mldsa65-*` suites sign base64url-no-pad (`u`), as W3C Quantum-Resistant Cryptosuites v1.0 specifies; `mldsa44-*` signed `z` up to 0.10.1. Verification decodes `proofValue` by its multibase header whatever the suite, so `z` `mldsa44-*` proofs already issued keep verifying.
 
 ## Feature flags
 
@@ -191,8 +193,8 @@ Apple M4 Pro, `--release`, `cargo bench -p affinidi-data-integrity --features po
 |---|---:|---:|---:|
 | `eddsa-jcs-2022` | 46 µs | — | 89 B |
 | `eddsa-rdfc-2022` | 198 µs | — | 89 B |
-| `mldsa44-jcs-2024` | 373 µs | **248 µs** (‑33%) | ~3306 B |
-| `mldsa44-rdfc-2024` | ~500 µs | **~375 µs** (‑25%) | ~3306 B |
+| `mldsa44-jcs-2024` | 373 µs | **248 µs** (‑33%) | ~3228 B |
+| `mldsa44-rdfc-2024` | ~500 µs | **~375 µs** (‑25%) | ~3228 B |
 | `slhdsa128-jcs-2024` | 117 ms | — | ~10730 B |
 
 `CachingSigner<S>` caches the expanded ML-DSA matrix after the first sign. Subsequent signs skip the ~80–100 µs re-expansion. Ed25519 and SLH-DSA don't have expansion-cacheable state.

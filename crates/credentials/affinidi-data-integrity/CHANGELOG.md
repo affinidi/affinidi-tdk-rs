@@ -1,5 +1,28 @@
 # Affinidi Data Integrity Changelog
 
+## [0.10.2] - 2026-12-11
+
+`mldsa44-jcs-2024` and `mldsa44-rdfc-2024` sign `proofValue` as base64url (`u`), per W3C Quantum-Resistant Cryptosuites v1.0; `z` proofs already issued still verify
+
+- **Behaviour change (interop fix): the ML-DSA-44 suites sign base64url-no-pad
+  (`u…`) instead of base58btc (`z…`).** W3C Quantum-Resistant Cryptosuites
+  v1.0 encodes every suite's `proofValue` "using the base-64-url-nopad header
+  and alphabet" (§ DataIntegrityProof), and its
+  `signed-mldsa44-jcs-2024.json` vector does. Verifiers that follow the
+  specification and check the header refused this crate's ML-DSA-44 proofs;
+  `trust-tasks-proof` accepted only `z` for them. The signature bytes are
+  unchanged: only the multibase encoding of `proofValue` differs, and the
+  proof is about 80 bytes shorter.
+- **Verification still accepts both.** `proofValue` is decoded by its
+  multibase header, whatever the suite, so a `z` `mldsa44-*` proof signed by
+  0.10.1 or earlier keeps verifying (tested against fixtures 0.10.1 signed,
+  kept in `tests/fixtures/legacy-base58btc/`).
+- A verifier that pins `z` for `mldsa44-*` refuses proofs from this version:
+  accept `u` there, as `trust-tasks-proof` is being changed to (it keeps
+  accepting `z`).
+- Unchanged: `mldsa65-*` (already `u`) and the TDK-defined
+  `mldsa87-jcs-2024` (still `z`).
+
 ## [0.10.1] - 2026-12-11
 
 `mldsa65-jcs-2024` and `mldsa65-rdfc-2024`, per W3C Quantum-Resistant Cryptosuites v1.0, and `mldsa87-jcs-2024`; the hash and `proofValue` encoding are per-suite properties
