@@ -320,11 +320,55 @@ impl Secret {
                     key_type,
                 })
             }
+            // RFC 9964 AKP: an ML-DSA key, whose `priv` is the 32-byte seed.
+            // `decode_akp` refuses an `alg` that is not an ML-DSA set, a `pub`
+            // of another set's length, a seed that is not 32 bytes and a `pub`
+            // the seed does not derive.
+            #[cfg(feature = "ml-dsa")]
+            Params::AKP(params) => {
+                let key = affinidi_crypto::ml_dsa::decode_akp(params)?;
+                let seed = key.seed.as_ref().ok_or_else(missing_d)?;
+                Ok(Secret {
+                    id: jwk.key_id.clone().unwrap_or_default(),
+                    type_: SecretType::JsonWebKey2020,
+                    secret_material: SecretMaterial::JWK(jwk.to_owned()),
+                    private_bytes: seed.to_vec(),
+                    public_bytes: key.public_key.clone(),
+                    key_type: key.parameter_set.key_type(),
+                })
+            }
+            #[cfg(not(feature = "ml-dsa"))]
+            Params::AKP(_) => Err(SecretsResolverError::KeyError(
+                "AKP (ML-DSA) JWK needs the `ml-dsa` feature".to_string(),
+            )),
             // `Params` is `#[non_exhaustive]`; reject unknown future kinds.
             _ => Err(SecretsResolverError::KeyError(
                 "unsupported JWK parameter kind".to_string(),
             )),
         }
+    }
+
+    /// The private AKP JWK (RFC 9964) of an ML-DSA secret: `alg`, `pub` and
+    /// the 32-byte seed as `priv`, with this secret's id as `kid`.
+    ///
+    /// Refused for any other key type.
+    #[cfg(feature = "ml-dsa")]
+    pub fn to_ml_dsa_jwk(&self) -> Result<JWK> {
+        let set = affinidi_crypto::ml_dsa::ParameterSet::from_key_type(self.key_type).ok_or_else(
+            || {
+                SecretsResolverError::KeyError(format!(
+                    "{:?} is not an ML-DSA key; it has no AKP JWK",
+                    self.key_type
+                ))
+            },
+        )?;
+        let seed: Zeroizing<[u8; 32]> =
+            Zeroizing::new(self.private_bytes.as_slice().try_into().map_err(|_| {
+                SecretsResolverError::KeyError("ML-DSA seed must be 32 bytes".into())
+            })?);
+        let mut jwk = affinidi_crypto::ml_dsa::private_jwk(set, &seed);
+        jwk.key_id = Some(self.id.clone());
+        Ok(jwk)
     }
 
     /// Create a new Secret from a JWK held as a JSON [`Value`].
@@ -909,7 +953,7 @@ mod tests {
 
     #[test]
     fn decode_multikey_variants_agree() {
-        let multikey = "z3u2c8oS2oKgATvakQzVF66EAcZWJqPUzGQzWMUTKnFkv5DR";
+        let multikey = "z3u2c8oS2oKgATvakQzVF66EAcZWJqPUzGQzWMUTKnFkv5DR"; // gitleaks:allow (fixed test key)
         let plain = Secret::decode_multikey(multikey).unwrap();
         let zeroizing = Secret::decode_multikey_zeroizing(multikey).unwrap();
         assert_eq!(plain.len(), 32);

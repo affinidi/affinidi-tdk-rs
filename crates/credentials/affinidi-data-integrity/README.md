@@ -12,7 +12,7 @@ proofs over JSON and JSON-LD documents using classical (Ed25519) and
 post-quantum (ML-DSA, SLH-DSA) algorithms.
 
 - **Unified API** — one `sign()` / `verify_with_public_key()` / `verify()` entry point.
-- **Post-quantum ready** — ML-DSA-44 and SLH-DSA-SHA2-128s behind the `post-quantum` feature flag (W3C `di-quantum-safe` v0.3, experimental).
+- **Post-quantum ready** — ML-DSA-44/65/87 and SLH-DSA-SHA2-128s behind the `post-quantum` feature flag (W3C Quantum-Resistant Cryptosuites, experimental; `mldsa87-jcs-2024` follows the draft's naming but is not defined by it).
 - **First-class remote signers** — KMS / HSM backends implement the same `Signer` trait, with a `prepare_sign_input` helper for protocols that hash out-of-band.
 - **Hybrid / multi-proof** — `sign_multi` and `verify_multi` with `VerifyPolicy::{RequireAll, RequireAny, RequireThreshold(n)}` for witness schemes and gradual PQC migration.
 - **Spec-shape validation** — `verify_conformance` catches malformed-but-cryptographically-valid proofs separately from signature verification.
@@ -26,17 +26,22 @@ post-quantum (ML-DSA, SLH-DSA) algorithms.
 | `bbs-2023` | BBS / BLS12-381 | RDFC-1.0 (selective disclosure) | `bbs-2023` | W3C WD |
 | `mldsa44-jcs-2024` | ML-DSA-44 (FIPS 204) | JCS | `ml-dsa` / `post-quantum` | Experimental |
 | `mldsa44-rdfc-2024` | ML-DSA-44 | RDFC-1.0 | `ml-dsa` / `post-quantum` | Experimental |
+| `mldsa65-jcs-2024` | ML-DSA-65 (FIPS 204), SHA-384 | JCS | `ml-dsa` / `post-quantum` | Experimental (W3C Quantum-Resistant Cryptosuites v1.0) |
+| `mldsa65-rdfc-2024` | ML-DSA-65, SHA-384 | RDFC-1.0 (SHA-384) | `ml-dsa` / `post-quantum` | Experimental (W3C Quantum-Resistant Cryptosuites v1.0) |
+| `mldsa87-jcs-2024` | ML-DSA-87 (FIPS 204), SHA-512 | JCS | `ml-dsa` / `post-quantum` | Experimental, not defined by the W3C draft |
 | `slhdsa128-jcs-2024` | SLH-DSA-SHA2-128s (FIPS 205) | JCS | `slh-dsa` / `post-quantum` | Experimental |
 | `slhdsa128-rdfc-2024` | SLH-DSA-SHA2-128s | RDFC-1.0 | `slh-dsa` / `post-quantum` | Experimental |
 
 **Default choice**: `eddsa-jcs-2022` — it is produced automatically for any Ed25519 `Signer` unless overridden via `SignOptions::with_cryptosuite(...)`. Prefer JCS over RDFC for new designs; RDFC is ~4× slower and mainly needed for JSON-LD interop.
+
+`mldsa87-jcs-2024` is never chosen by default: name it with `SignOptions::with_cryptosuite(...)`. The W3C draft defines ML-DSA-44 suites only, so this name follows its pattern without being in it; it hashes with SHA-512 and writes `proofValue` as base58btc (`z`) like the other suites here, not the draft's base64url (`u`).
 
 ## Feature flags
 
 | Feature | Default | Enables |
 |---|---|---|
 | `bbs-2023` | off | `bbs-2023` cryptosuite (BLS12-381 selective disclosure) |
-| `ml-dsa` | off | ML-DSA (FIPS 204) primitives + `mldsa44-*-2024` cryptosuites |
+| `ml-dsa` | off | ML-DSA (FIPS 204) primitives + `mldsa44-*-2024`, `mldsa65-*-2024` and `mldsa87-jcs-2024` cryptosuites |
 | `slh-dsa` | off | SLH-DSA-SHA2-128s (FIPS 205) primitives + `slhdsa128-*-2024` cryptosuites |
 | `post-quantum` | off | umbrella — enables both `ml-dsa` and `slh-dsa` |
 

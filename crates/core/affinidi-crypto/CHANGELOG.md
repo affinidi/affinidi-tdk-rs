@@ -1,5 +1,27 @@
 # Affinidi Crypto Changelog
 
+## [0.5.2] - 2026-12-11
+
+ML-DSA-44/65/87 as RFC 9964 AKP JWKs, and one ML-DSA API across the three parameter sets
+
+- **Added: `ml_dsa::ParameterSet`** (`#[non_exhaustive]`: `MlDsa44`, `MlDsa65`,
+  `MlDsa87`), mapping between the RFC 9964 JOSE `alg`, `KeyType` and the
+  multicodecs, with the key and signature lengths and `generate` / `sign` /
+  `verify` for the set. Signing is pure ML-DSA with the empty context, as
+  RFC 9964 requires for JWS.
+- **Added: `Params::AKP(AkpParams)`**, the RFC 9964 Algorithm Key Pair JWK
+  (`kty: "AKP"`, `alg`, `pub`, optional `priv`). `priv` is the 32-byte seed
+  only; the expanded private key is not accepted. `AkpParams` is zeroized on
+  drop and its `Debug` redacts `priv`. `Params` was already
+  `#[non_exhaustive]`.
+- **Added: `ml_dsa::{public_jwk, private_jwk, decode_akp, decode_public_akp}`.**
+  `decode_akp` refuses a non-ML-DSA `alg`, a `pub` of the wrong length for
+  the set, a `priv` that is not 32 bytes, and a `pub` that is not the key of
+  the `priv` seed. `decode_public_akp` also refuses any `priv` (a public JWK
+  MUST NOT carry one). Errors never echo the seed.
+- `JWK::key_type` reads an AKP key's set from its `alg`, and
+  `JWK::from_multikey` turns an ML-DSA public multikey into a public AKP JWK.
+
 ## [0.5.1] - 2026-12-07
 
 ML-KEM-768 and the hybrid post-quantum JOSE key derivation, behind a new `ml-kem` feature

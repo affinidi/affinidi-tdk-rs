@@ -1,5 +1,18 @@
 # Affinidi Secrets Manager
 
+## [0.7.2] - 2026-12-11
+
+ML-DSA secrets load from and export to RFC 9964 AKP JWKs
+
+- **`Secret::from_jwk` accepts an AKP JWK** (`kty: "AKP"`, `alg`
+  `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87`) with the `ml-dsa` feature. `priv`
+  must be the 32-byte seed and must derive `pub`; a JWK without `priv` is not
+  a secret. Without the feature an AKP JWK is refused.
+- **Added: `Secret::to_ml_dsa_jwk`** (feature `ml-dsa`): the private AKP JWK
+  of an ML-DSA secret, `kid` set to the secret's id. Refused for any other
+  key type.
+- Requires affinidi-crypto 0.5.2.
+
 ## [0.7.1] - 2026-12-07
 
 ML-KEM-768 secrets, behind a new `ml-kem` feature

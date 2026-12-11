@@ -191,7 +191,8 @@ where
     // fragments in one DID document) still counts once.
     let mut signer_keys: HashSet<Vec<u8>> = HashSet::new();
     // The document is canonicalized and hashed once per canonicalization kind
-    // (JCS / RDFC), not once per proof; only each proof config is re-hashed.
+    // and hash (JCS per hash / RDFC), not once per proof; only each proof
+    // config is re-hashed.
     let mut doc_hashes = crate::DocumentHashCache::default();
 
     for proof in proofs {
@@ -243,6 +244,8 @@ mod tests {
             "ed25519" => Secret::generate_ed25519(None, Some(&[seed; 32])),
             #[cfg(feature = "ml-dsa")]
             "ml-dsa-44" => Secret::generate_ml_dsa_44(None, Some(&[seed; 32])),
+            #[cfg(feature = "ml-dsa")]
+            "ml-dsa-87" => Secret::generate_ml_dsa_87(None, Some(&[seed; 32])),
             _ => panic!("unknown kind {kind}"),
         };
         let pk_mb = secret.get_public_keymultibase().unwrap();
@@ -314,6 +317,43 @@ mod tests {
         assert!(result.policy_satisfied);
         assert_eq!(result.passed.len(), 2);
         assert!(result.failed.is_empty());
+    }
+
+    /// SHA-256 and SHA-512 JCS proofs over one document must not share a
+    /// cached document hash.
+    #[cfg(feature = "ml-dsa")]
+    #[tokio::test]
+    async fn verify_multi_mixed_hashes_keep_separate_document_hashes() {
+        let classical = make_signer("ed25519", 12);
+        let category2 = make_signer("ml-dsa-44", 12);
+        let category5 = make_signer("ml-dsa-87", 12);
+        let doc = json!({"mixed": "hashes"});
+
+        // Each proof names its suite, so the three hashes are certain.
+        let mut proofs = Vec::new();
+        for (signer, suite) in [
+            (&classical, crate::CryptoSuite::EddsaJcs2022),
+            (&category5, crate::CryptoSuite::MlDsa87Jcs2024),
+            (&category2, crate::CryptoSuite::MlDsa44Jcs2024),
+        ] {
+            let options = SignOptions::new().with_cryptosuite(suite);
+            proofs.push(
+                DataIntegrityProof::sign(&doc, signer, options)
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        let result = verify_multi(
+            &proofs,
+            &doc,
+            &DidKeyResolver,
+            VerifyOptions::new(),
+            VerifyPolicy::RequireAll,
+        )
+        .await;
+        assert!(result.failed.is_empty(), "{:?}", result.failed);
+        assert_eq!(result.passed.len(), 3);
     }
 
     #[tokio::test]

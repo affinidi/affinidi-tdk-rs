@@ -13,25 +13,25 @@ fn doc() -> serde_json::Value {
     })
 }
 
-/// **The regression.** An ML-DSA-65 key has no Data Integrity suite, and the
-/// refusal must say so.
+/// **The regression.** A P-384 key has no Data Integrity suite here
+/// (`ecdsa-jcs-2019` is deliberately P-256 only), and the refusal must say so.
 ///
 /// It used to report `KeyTypeMismatch { expected: Ed25519, actual: MlDsa65,
-/// suite: EddsaJcs2022 }`. The caller never chose an Ed25519 suite —
-/// `Signer::cryptosuite()`'s default is
+/// suite: EddsaJcs2022 }` for ML-DSA-65, before ML-DSA-65 had its suites. The
+/// caller never chose an Ed25519 suite — `Signer::cryptosuite()`'s default is
 /// `default_for_key_type(..).unwrap_or(EddsaJcs2022)`, so the library invented
 /// one and then blamed the caller for it, naming an algorithm that appears
 /// nowhere in their configuration.
 ///
-/// Reachable in practice: a VTA can mint an ML-DSA-65 key, so an operator can
-/// hold one and be told their problem is Ed25519.
+/// Every ML-DSA parameter set has a suite now (ML-DSA-87's is
+/// `mldsa87-jcs-2024`), so the probe is a classical key type that has none.
 #[tokio::test]
-async fn an_ml_dsa_65_key_is_refused_by_naming_the_missing_suite() {
-    let secret = Secret::generate_ml_dsa_65(None, None);
+async fn a_key_type_without_a_suite_is_refused_by_naming_the_missing_suite() {
+    let secret = Secret::generate_p384(None, None).expect("P-384 key");
 
     let err = DataIntegrityProof::sign(&doc(), &secret, SignOptions::default())
         .await
-        .expect_err("ML-DSA-65 has no Data Integrity cryptosuite");
+        .expect_err("P-384 has no Data Integrity cryptosuite");
 
     let DataIntegrityError::UnsupportedCryptoSuite { name } = &err else {
         panic!(
@@ -40,7 +40,7 @@ async fn an_ml_dsa_65_key_is_refused_by_naming_the_missing_suite() {
         );
     };
     assert!(
-        name.contains("MlDsa65"),
+        name.contains("P384"),
         "the message must name the key that has no suite: {name}"
     );
     assert!(

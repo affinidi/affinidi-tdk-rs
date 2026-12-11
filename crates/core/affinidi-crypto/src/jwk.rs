@@ -57,6 +57,17 @@ impl JWK {
                 "X25519" => KeyType::X25519,
                 _ => KeyType::Unknown,
             },
+            // The key type is what `alg` names; that `pub` has that set's
+            // length is checked by `ml_dsa::decode_akp`, not here.
+            Params::AKP(params) => match params.alg.as_str() {
+                #[cfg(feature = "ml-dsa")]
+                "ML-DSA-44" => KeyType::MlDsa44,
+                #[cfg(feature = "ml-dsa")]
+                "ML-DSA-65" => KeyType::MlDsa65,
+                #[cfg(feature = "ml-dsa")]
+                "ML-DSA-87" => KeyType::MlDsa87,
+                _ => KeyType::Unknown,
+            },
         }
     }
 
@@ -81,6 +92,18 @@ impl JWK {
             Codec::Ed25519Pub => crate::ed25519::public_jwk(&data),
             #[cfg(feature = "ed25519")]
             Codec::X25519Pub => crate::ed25519::x25519_public_jwk(&data),
+            #[cfg(feature = "ml-dsa")]
+            Codec::MlDsa44Pub => {
+                crate::ml_dsa::public_jwk(crate::ml_dsa::ParameterSet::MlDsa44, &data)
+            }
+            #[cfg(feature = "ml-dsa")]
+            Codec::MlDsa65Pub => {
+                crate::ml_dsa::public_jwk(crate::ml_dsa::ParameterSet::MlDsa65, &data)
+            }
+            #[cfg(feature = "ml-dsa")]
+            Codec::MlDsa87Pub => {
+                crate::ml_dsa::public_jwk(crate::ml_dsa::ParameterSet::MlDsa87, &data)
+            }
             codec => Err(CryptoError::UnsupportedKeyType(format!(
                 "Unsupported key type codec (0x{:x}, {} key bytes)",
                 codec.to_u64(),
@@ -97,6 +120,54 @@ impl JWK {
 pub enum Params {
     EC(ECParams),
     OKP(OctectParams),
+    /// Algorithm Key Pair (RFC 9964 §3), the key type of ML-DSA JWKs.
+    AKP(AkpParams),
+}
+
+/// Algorithm Key Pair parameters (RFC 9964 §3): an ML-DSA key.
+///
+/// `alg` and `pub` are required, so a JWK missing either does not
+/// deserialize. `priv`, when present, is the 32-byte seed, and a public JWK
+/// has none. Parsing checks only the shape: with the `ml-dsa` feature,
+/// [`crate::ml_dsa::decode_akp`] checks that `alg` is an ML-DSA parameter set,
+/// that `pub` has its length, and that `priv` is a 32-byte seed deriving `pub`.
+///
+/// `#[non_exhaustive]`: construct via [`AkpParams::new`]. Fields stay public
+/// for reads. `Debug` never prints `priv`.
+#[derive(Serialize, Deserialize, Clone, Zeroize, PartialEq, ZeroizeOnDrop)]
+#[non_exhaustive]
+pub struct AkpParams {
+    /// The algorithm the key is for, e.g. `ML-DSA-65`.
+    pub alg: String,
+    /// The public key, base64url.
+    #[serde(rename = "pub")]
+    pub public: String,
+    /// The private key (for ML-DSA, the 32-byte seed), base64url. Omitted
+    /// from the serialized form when `None`.
+    #[serde(rename = "priv", default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<String>,
+}
+
+impl AkpParams {
+    /// Construct AKP parameters (`private` is the seed, `None` for a public
+    /// key).
+    pub fn new(alg: String, public: String, private: Option<String>) -> Self {
+        Self {
+            alg,
+            public,
+            private,
+        }
+    }
+}
+
+impl std::fmt::Debug for AkpParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AkpParams")
+            .field("alg", &self.alg)
+            .field("pub", &self.public)
+            .field("priv", &self.private.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// Elliptic Curve parameters (P-256, P-384, secp256k1)
@@ -313,6 +384,27 @@ mod tests {
             JWK::from_multikey(&short),
             Err(CryptoError::KeyError(_))
         ));
+    }
+
+    /// An ML-DSA multikey becomes the public AKP JWK of its parameter set.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn from_multikey_ml_dsa_is_a_public_akp_jwk() {
+        use crate::ml_dsa::ParameterSet;
+        for set in ParameterSet::ALL {
+            let kp = set.generate(Some(&[6u8; 32]));
+            let key = affinidi_encoding::encode_multikey(set.public_codec(), &kp.public_bytes);
+            let jwk = JWK::from_multikey(&key).unwrap();
+            assert_eq!(jwk.key_type(), set.key_type());
+            let Params::AKP(params) = &jwk.params else {
+                panic!("{set}: not AKP");
+            };
+            assert!(params.private.is_none());
+            assert_eq!(
+                crate::ml_dsa::decode_public_akp(params).unwrap().public_key,
+                kp.public_bytes
+            );
+        }
     }
 
     #[test]

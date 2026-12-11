@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.17.2] - 2026-12-11
+
+ML-DSA-44 and ML-DSA-87 JWS signatures beside ML-DSA-65, the parameter set fixed by the key
+
+- **Added (feature `post-quantum`): `jws::sign::{sign_ml_dsa, sign_ml_dsa_44,
+  sign_ml_dsa_87}`, `ALG_ML_DSA_44`, `ALG_ML_DSA_87`, and
+  `jws::verify::{verify_ml_dsa_signature, verify_ml_dsa_bound,
+  MlDsaParameterSet}`.**
+- The verifier takes the parameter set of the *resolved key*, never the JWS
+  header. A header `alg` naming another set (or no ML-DSA set) is refused
+  as `UnsupportedAlgorithm` before any signature check, so a header cannot
+  choose the algorithm (JOSE algorithm confusion).
+- The ML-DSA-65 functions are unchanged and now wrap the generic ones.
+- Requires affinidi-crypto 0.5.2.
+
 ## [0.17.1] - 2026-12-07
 
 Opt-in hybrid post-quantum envelopes and ML-DSA-65 signatures, behind a new `post-quantum` feature

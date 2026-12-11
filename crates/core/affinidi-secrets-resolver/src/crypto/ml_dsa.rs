@@ -1,9 +1,10 @@
 //! ML-DSA (FIPS 204) Secret generation.
 //!
 //! Private material is stored as the 32-byte seed `xi`. Public material is
-//! the FIPS 204 encoded verifying key. No JWK representation is defined by
-//! W3C `di-quantum-safe`, so `SecretMaterial::JWK` is not produced for these
-//! keys — callers should use `from_multibase` / `get_*_keymultibase` instead.
+//! the FIPS 204 encoded verifying key. Generated secrets carry their key as
+//! `privateKeyMultibase` (the `-priv-seed` multicodec). An RFC 9964 AKP JWK
+//! is also read, by [`Secret::from_jwk`], and written, by
+//! [`Secret::to_ml_dsa_jwk`].
 
 use affinidi_crypto::KeyType;
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -71,6 +72,80 @@ impl Secret {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use affinidi_crypto::ml_dsa::ParameterSet;
+    use serde_json::json;
+
+    /// An AKP JWK (RFC 9964) round-trips through `Secret` for every
+    /// parameter set, and the secret it loads is the generated one.
+    #[test]
+    fn akp_jwk_round_trips_for_every_parameter_set() {
+        for set in ParameterSet::ALL {
+            let seed = [12u8; 32];
+            let generated = match set {
+                ParameterSet::MlDsa44 => Secret::generate_ml_dsa_44(Some("k"), Some(&seed)),
+                ParameterSet::MlDsa65 => Secret::generate_ml_dsa_65(Some("k"), Some(&seed)),
+                _ => Secret::generate_ml_dsa_87(Some("k"), Some(&seed)),
+            };
+            let jwk = generated.to_ml_dsa_jwk().unwrap();
+            let value = serde_json::to_value(&jwk).unwrap();
+            assert_eq!(value["kty"], "AKP");
+            assert_eq!(value["alg"], set.alg());
+
+            let loaded = Secret::from_jwk_value("did:example:1#k", &value).unwrap();
+            assert_eq!(loaded.get_key_type(), set.key_type(), "{set}");
+            assert_eq!(loaded.get_private_bytes(), seed.as_slice(), "{set}");
+            assert_eq!(
+                loaded.get_public_bytes(),
+                generated.get_public_bytes(),
+                "{set}"
+            );
+            assert_eq!(
+                loaded.get_public_keymultibase().unwrap(),
+                generated.get_public_keymultibase().unwrap()
+            );
+
+            // The serde round trip every secret store performs.
+            let text = serde_json::to_string(&loaded).unwrap();
+            let restored: Secret = serde_json::from_str(&text).unwrap();
+            assert_eq!(restored.get_public_bytes(), generated.get_public_bytes());
+            assert_eq!(restored.get_key_type(), set.key_type());
+        }
+    }
+
+    fn akp_value(set: ParameterSet, seed: [u8; 32]) -> serde_json::Value {
+        serde_json::to_value(affinidi_crypto::ml_dsa::private_jwk(set, &seed)).unwrap()
+    }
+
+    #[test]
+    fn akp_jwk_with_a_wrong_seed_length_is_refused() {
+        let mut value = akp_value(ParameterSet::MlDsa65, [1u8; 32]);
+        value["priv"] = json!(BASE64_URL_SAFE_NO_PAD.encode([1u8; 31]));
+        let err = Secret::from_jwk_value("k", &value).expect_err("31-byte seed");
+        assert!(err.to_string().contains("32-byte"), "{err}");
+    }
+
+    #[test]
+    fn akp_jwk_whose_alg_does_not_match_the_key_is_refused() {
+        let mut value = akp_value(ParameterSet::MlDsa65, [1u8; 32]);
+        for alg in ["ML-DSA-44", "ML-DSA-87"] {
+            value["alg"] = json!(alg);
+            Secret::from_jwk_value("k", &value).expect_err("alg mismatch");
+        }
+    }
+
+    /// A public AKP JWK is not a secret: it carries no seed.
+    #[test]
+    fn akp_jwk_without_priv_is_not_a_secret() {
+        let mut value = akp_value(ParameterSet::MlDsa44, [1u8; 32]);
+        value.as_object_mut().unwrap().remove("priv");
+        Secret::from_jwk_value("k", &value).expect_err("no seed");
+    }
+
+    #[test]
+    fn to_ml_dsa_jwk_is_refused_for_other_keys() {
+        let secret = Secret::generate_ed25519(None, Some(&[1u8; 32]));
+        secret.to_ml_dsa_jwk().expect_err("Ed25519 has no AKP JWK");
+    }
 
     #[test]
     fn generate_ml_dsa_44_deterministic() {

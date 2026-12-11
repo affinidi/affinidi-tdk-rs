@@ -1,4 +1,4 @@
-//! Hybrid post-quantum envelope (ECDH + ML-KEM-768) and ML-DSA-65 JWS.
+//! Hybrid post-quantum envelope (ECDH + ML-KEM-768) and ML-DSA-44/65/87 JWS.
 #![cfg(feature = "post-quantum")]
 
 use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
@@ -13,7 +13,8 @@ use affinidi_messaging_didcomm::jwe::envelope::{
 };
 use affinidi_messaging_didcomm::jws::sign;
 use affinidi_messaging_didcomm::jws::verify::{
-    SignerKey, VerifyKey, verify_bound, verify_ml_dsa_65_bound,
+    MlDsaParameterSet, SignerKey, VerifyKey, verify_bound, verify_ml_dsa_65_bound,
+    verify_ml_dsa_bound,
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
 
@@ -271,6 +272,116 @@ fn ml_dsa_65_jws_round_trip_and_alg_binding() {
     // The classical verifier refuses it: its signature is not 64 bytes.
     let ed = VerifyKey::Ed25519([0u8; 32]);
     assert!(verify_bound(&jws, SignerKey::new(KID, &ed)).is_err());
+}
+
+/// Every ML-DSA parameter set signs and verifies a JWS whose `alg` is its
+/// RFC 9964 name.
+#[test]
+fn ml_dsa_jws_round_trip_for_every_parameter_set() {
+    const KID: &str = "did:example:alice#mldsa";
+    for set in MlDsaParameterSet::ALL {
+        let seed = [7u8; 32];
+        let kp = set.generate(Some(&seed));
+        let jws = sign::sign_ml_dsa(b"{\"type\":\"pq\"}", KID, set, &seed).unwrap();
+        assert_eq!(protected_alg(&jws), set.alg());
+
+        let verified = verify_ml_dsa_bound(&jws, KID, set, &kp.public_bytes).unwrap();
+        assert_eq!(verified.payload, b"{\"type\":\"pq\"}", "{set}");
+        assert_eq!(verified.signer_kid.as_deref(), Some(KID));
+
+        // Another key of the same set does not verify it.
+        let other = set.generate(Some(&[1u8; 32]));
+        assert!(verify_ml_dsa_bound(&jws, KID, set, &other.public_bytes).is_err());
+    }
+
+    // The per-set helpers name the same algorithms.
+    let seed = [3u8; 32];
+    for (jws, set) in [
+        (
+            sign::sign_ml_dsa_44(b"{}", KID, &seed).unwrap(),
+            MlDsaParameterSet::MlDsa44,
+        ),
+        (
+            sign::sign_ml_dsa_65(b"{}", KID, &seed).unwrap(),
+            MlDsaParameterSet::MlDsa65,
+        ),
+        (
+            sign::sign_ml_dsa_87(b"{}", KID, &seed).unwrap(),
+            MlDsaParameterSet::MlDsa87,
+        ),
+    ] {
+        assert_eq!(protected_alg(&jws), set.alg());
+        let public = set.generate(Some(&seed)).public_bytes.clone();
+        verify_ml_dsa_bound(&jws, KID, set, &public).unwrap();
+    }
+}
+
+/// The parameter set is the resolved key's, never the header's: a JWS whose
+/// `alg` names another set than the key's is refused as an unsupported
+/// algorithm, for every pair of sets, before any signature check.
+#[test]
+fn ml_dsa_jws_refuses_a_header_alg_of_another_parameter_set() {
+    const KID: &str = "did:example:alice#mldsa";
+    let seed = [9u8; 32];
+    for signed_with in MlDsaParameterSet::ALL {
+        let jws = sign::sign_ml_dsa(b"{}", KID, signed_with, &seed).unwrap();
+        for key_set in MlDsaParameterSet::ALL
+            .into_iter()
+            .filter(|s| *s != signed_with)
+        {
+            let key = key_set.generate(Some(&seed));
+            let Err(err) = verify_ml_dsa_bound(&jws, KID, key_set, &key.public_bytes) else {
+                panic!("a {signed_with} JWS verified under a {key_set} key");
+            };
+            assert!(
+                matches!(err, DIDCommError::UnsupportedAlgorithm(_)),
+                "{signed_with} JWS, {key_set} key: {err:?}"
+            );
+        }
+    }
+}
+
+/// Rewriting the header `alg` to match a different key does not help: the
+/// header is integrity-protected, and a key of the wrong length for the set
+/// the caller resolved is refused.
+#[test]
+fn ml_dsa_jws_with_a_rewritten_alg_is_refused() {
+    const KID: &str = "did:example:alice#mldsa";
+    let seed = [4u8; 32];
+    let k44 = MlDsaParameterSet::MlDsa44.generate(Some(&seed));
+    let jws = sign::sign_ml_dsa_44(b"{}", KID, &seed).unwrap();
+    let forged = rewrite_alg(&jws, "ML-DSA-65");
+
+    // The resolved key is ML-DSA-44: the forged ML-DSA-65 header is refused.
+    assert!(matches!(
+        verify_ml_dsa_bound(&forged, KID, MlDsaParameterSet::MlDsa44, &k44.public_bytes),
+        Err(DIDCommError::UnsupportedAlgorithm(_))
+    ));
+    // A caller wrongly claiming the 44 key is ML-DSA-65 is refused on length.
+    assert!(matches!(
+        verify_ml_dsa_bound(&forged, KID, MlDsaParameterSet::MlDsa65, &k44.public_bytes),
+        Err(DIDCommError::Verification(_))
+    ));
+}
+
+fn protected_alg(jws: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(jws).unwrap();
+    let protected = value["signatures"][0]["protected"].as_str().unwrap();
+    let header: serde_json::Value =
+        serde_json::from_slice(&Base64UrlUnpadded::decode_vec(protected).unwrap()).unwrap();
+    header["alg"].as_str().unwrap().to_string()
+}
+
+fn rewrite_alg(jws: &str, alg: &str) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(jws).unwrap();
+    let protected = value["signatures"][0]["protected"].as_str().unwrap();
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&Base64UrlUnpadded::decode_vec(protected).unwrap()).unwrap();
+    header["alg"] = serde_json::json!(alg);
+    value["signatures"][0]["protected"] = serde_json::json!(Base64UrlUnpadded::encode_string(
+        header.to_string().as_bytes()
+    ));
+    value.to_string()
 }
 
 #[test]

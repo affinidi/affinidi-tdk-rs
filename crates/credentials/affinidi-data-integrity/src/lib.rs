@@ -25,15 +25,20 @@ proof.verify_with_public_key(&doc, secret.get_public_bytes(), VerifyOptions::new
 # Post-quantum cryptography
 
 Enable the `post-quantum` feature (off by default) to sign with
-ML-DSA-44 or SLH-DSA-SHA2-128s:
+ML-DSA-44, ML-DSA-65, ML-DSA-87 or SLH-DSA-SHA2-128s:
 
 ```ignore
 [dependencies]
 affinidi-data-integrity = { version = "0.8", features = ["post-quantum"] }
 ```
 
-Then generate a PQC key — the library selects `mldsa44-jcs-2024` or
-`slhdsa128-jcs-2024` automatically from the key type.
+Then generate a PQC key — the library selects `mldsa44-jcs-2024`,
+`mldsa65-jcs-2024`, `mldsa87-jcs-2024` or `slhdsa128-jcs-2024`
+automatically from the key type.
+The ML-DSA-65 suites hash with SHA-384, as W3C Quantum-Resistant
+Cryptosuites v1.0 specifies. An ML-DSA-87 key gets `mldsa87-jcs-2024`
+(SHA-512, base58btc `proofValue`): the name follows the W3C pattern, but the
+suite is not defined by the W3C draft, which comments its ML-DSA-87 rows out.
 
 # Cryptosuites
 
@@ -64,11 +69,10 @@ the IETF.
 
 use chrono::{DateTime, Utc};
 use crypto_suites::CryptoSuite;
-use multibase::Base;
 use serde::{Deserialize, Serialize};
 use serde_json_canonicalizer::to_string;
-use sha2::{Digest, Sha256};
 use signer::Signer;
+use suite_ops::HashAlgorithm;
 use tracing::debug;
 
 pub mod caching_signer;
@@ -292,28 +296,21 @@ impl DataIntegrityProof {
                 //
                 // `Signer::cryptosuite()`'s default is
                 // `default_for_key_type(..).unwrap_or(EddsaJcs2022)`, so a key
-                // type with no suite compiled in arrives carrying an Ed25519
+                // type with no default suite arrives carrying an Ed25519
                 // suite the caller never asked for. Reporting that as
                 // `KeyTypeMismatch { expected: Ed25519, .. }` blames them for
                 // the library's own invention, and names an algorithm that
                 // appears nowhere in their configuration.
                 //
-                // The honest message for that case is that no cryptosuite
-                // exists for the key — which for ML-DSA-65/87 is a fact about
-                // W3C Quantum-Resistant Cryptosuites v1.0, which defines only
-                // the ML-DSA-44 variants, not a defect to be worked around. It
-                // is reachable: a VTA can mint an ML-DSA-65 key.
+                // The honest message for that case names the suites this
+                // build has for the key, or says there are none. It is
+                // reachable: a VTA can mint a P-384 key, or an ML-DSA key
+                // while this crate's `ml-dsa` feature is off.
                 if !caller_chose_the_suite
                     && CryptoSuite::default_for_key_type(signer.key_type()).is_none()
                 {
                     return DataIntegrityError::UnsupportedCryptoSuite {
-                        name: format!(
-                            "no Data Integrity cryptosuite is available for {:?}; W3C \
-                             Quantum-Resistant Cryptosuites v1.0 defines suites for ML-DSA-44 \
-                             only, so a credential proof needs an ML-DSA-44 key (the key is \
-                             usable for other signing, just not for a Data Integrity proof)",
-                            signer.key_type(),
-                        ),
+                        name: no_default_suite_message(signer.key_type()),
                     };
                 }
                 // A genuine mismatch: the caller named a suite and handed it a
@@ -496,6 +493,39 @@ async fn sign_jcs<S>(
 where
     S: Serialize,
 {
+    let ops = proof_options.cryptosuite.ops();
+    // VC Data Integrity 1.1 `hoistContext`: a suite that sets it (the W3C
+    // Quantum-Resistant `jcs` suites) gives a proof configuration with no
+    // `@context` the document's, which then sits in the signed proof.
+    if ops.hoists_context() && proof_options.context.is_none() {
+        let doc_value = serde_json::to_value(data_doc).map_err(|e| {
+            DataIntegrityError::Canonicalization(format!("document serialize: {e}"))
+        })?;
+        proof_options.context = match doc_value.get("@context") {
+            None => None,
+            Some(serde_json::Value::String(s)) => Some(vec![s.clone()]),
+            Some(serde_json::Value::Array(entries)) => Some(
+                entries
+                    .iter()
+                    .map(|v| {
+                        v.as_str().map(str::to_string).ok_or_else(|| {
+                            DataIntegrityError::MalformedProof(
+                                "document @context has an entry that is not a URL; pass the \
+                                 proof context explicitly"
+                                    .to_string(),
+                            )
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+            Some(_) => {
+                return Err(DataIntegrityError::MalformedProof(
+                    "Invalid @context format in document".to_string(),
+                ));
+            }
+        };
+    }
+
     let jcs = to_string(data_doc)
         .map_err(|e| DataIntegrityError::Canonicalization(format!("document: {e}")))?;
     debug!(len = jcs.len(), "document canonicalized (JCS)");
@@ -504,9 +534,9 @@ where
         .map_err(|e| DataIntegrityError::Canonicalization(format!("proof config: {e}")))?;
     debug!(len = proof_jcs.len(), "proof options canonicalized (JCS)");
 
-    let hash_data = hashing_jcs(&jcs, &proof_jcs);
+    let hash_data = hashing_jcs(ops.hash_algorithm(), &jcs, &proof_jcs);
     let signed = signer.sign(&hash_data).await?;
-    proof_options.proof_value = Some(multibase::encode(Base::Base58Btc, &signed));
+    proof_options.proof_value = Some(ops.proof_value_encoding().encode(&signed));
 
     Ok(proof_options)
 }
@@ -555,46 +585,67 @@ where
         DataIntegrityError::Canonicalization(format!("proof config serialize: {e}"))
     })?;
 
-    let hash_data = hashing_rdfc(&doc_value, &proof_value)?;
+    let ops = proof_options.cryptosuite.ops();
+    let hash_data = hashing_rdfc(ops.hash_algorithm(), &doc_value, &proof_value)?;
     let signed = signer.sign(&hash_data).await?;
-    proof_options.proof_value = Some(multibase::encode(Base::Base58Btc, &signed));
+    proof_options.proof_value = Some(ops.proof_value_encoding().encode(&signed));
 
     Ok(proof_options)
 }
 
 /// The canonical document hashes computed while verifying, kept so several
 /// proofs over the same document hash it once per canonicalization kind
-/// (JCS, RDFC). A failure is kept too, as its message, so every proof gets
-/// the same error it would have got on its own.
+/// (JCS, RDFC) and hash algorithm. A failure is kept too, as its message, so
+/// every proof gets the same error it would have got on its own.
 #[derive(Default)]
 pub(crate) struct DocumentHashCache {
-    jcs: Option<Result<[u8; 32], String>>,
-    rdfc: Option<Result<[u8; 32], String>>,
+    entries: Vec<(bool, HashAlgorithm, Result<Vec<u8>, String>)>,
 }
 
 impl DocumentHashCache {
-    /// SHA-256 of the JCS form of `doc`.
-    fn jcs<S: Serialize>(&mut self, doc: &S) -> Result<[u8; 32], DataIntegrityError> {
-        self.jcs
-            .get_or_insert_with(|| {
-                to_string(doc)
-                    .map(|jcs| Sha256::digest(jcs).into())
-                    .map_err(|e| format!("document: {e}"))
-            })
-            .clone()
-            .map_err(DataIntegrityError::Canonicalization)
+    fn cached(
+        &mut self,
+        rdfc: bool,
+        hash: HashAlgorithm,
+        compute: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, DataIntegrityError> {
+        if let Some((_, _, cached)) = self
+            .entries
+            .iter()
+            .find(|(r, h, _)| *r == rdfc && *h == hash)
+        {
+            return cached.clone().map_err(DataIntegrityError::Canonicalization);
+        }
+        let computed = compute();
+        self.entries.push((rdfc, hash, computed.clone()));
+        computed.map_err(DataIntegrityError::Canonicalization)
     }
 
-    /// SHA-256 of the RDFC-1.0 canonical form of `doc` (safe-mode expansion).
-    fn rdfc<S: Serialize>(&mut self, doc: &S) -> Result<[u8; 32], DataIntegrityError> {
-        self.rdfc
-            .get_or_insert_with(|| {
-                let doc_value =
-                    serde_json::to_value(doc).map_err(|e| format!("document serialize: {e}"))?;
-                rdfc_hash_safe(&doc_value).map_err(|e| format!("RDFC document hash: {e}"))
-            })
-            .clone()
-            .map_err(DataIntegrityError::Canonicalization)
+    /// `hash` of the JCS form of `doc`.
+    fn jcs<S: Serialize>(
+        &mut self,
+        hash: HashAlgorithm,
+        doc: &S,
+    ) -> Result<Vec<u8>, DataIntegrityError> {
+        self.cached(false, hash, || {
+            to_string(doc)
+                .map(|jcs| hash.digest(jcs.as_bytes()))
+                .map_err(|e| format!("document: {e}"))
+        })
+    }
+
+    /// `hash` of the RDFC-1.0 canonical form of `doc` (safe-mode expansion,
+    /// blank nodes labelled with `hash`).
+    fn rdfc<S: Serialize>(
+        &mut self,
+        hash: HashAlgorithm,
+        doc: &S,
+    ) -> Result<Vec<u8>, DataIntegrityError> {
+        self.cached(true, hash, || {
+            let doc_value =
+                serde_json::to_value(doc).map_err(|e| format!("document serialize: {e}"))?;
+            rdfc_hash_safe(hash, &doc_value).map_err(|e| format!("RDFC document hash: {e}"))
+        })
     }
 }
 
@@ -680,12 +731,31 @@ where
     // Canonicalize & hash (JCS or RDFC depending on suite).
     // The document hash is the same for every proof over this document, so it
     // comes from (and is kept in) `doc_hashes`; only the proof config differs.
+    // The suite fixes the hash (SHA-384 for ML-DSA-65); the proof cannot.
+    let hash = proof_config.cryptosuite.ops().hash_algorithm();
     let hash_data = if proof_config.cryptosuite.is_rdfc() {
-        let doc_hash = doc_hashes.rdfc(signed_doc)?;
-        let proof_value_json = serde_json::to_value(&proof_config).map_err(|e| {
+        let doc_hash = doc_hashes.rdfc(hash, signed_doc)?;
+        let mut proof_value_json = serde_json::to_value(&proof_config).map_err(|e| {
             DataIntegrityError::Canonicalization(format!("proof config serialize: {e}"))
         })?;
-        let proof_hash = rdfc_hash_safe(&proof_value_json).map_err(|e| {
+        // The proof configuration of an RDFC suite is canonicalized under the
+        // document's `@context` (VC Data Integrity proof configuration:
+        // "set proofConfig.@context to unsecuredDocument.@context"), and a
+        // signer need not repeat it in the proof: the W3C reference vectors
+        // for the rdfc suites carry none. Without it the proof's terms cannot
+        // be expanded at all, so this only turns a refusal into the
+        // specified result.
+        if proof_config.context.is_none()
+            && let Some(object) = proof_value_json.as_object_mut()
+        {
+            let doc_context = serde_json::to_value(signed_doc)
+                .ok()
+                .and_then(|doc| doc.get("@context").cloned());
+            if let Some(doc_context) = doc_context {
+                object.insert("@context".to_string(), doc_context);
+            }
+        }
+        let proof_hash = rdfc_hash_safe(hash, &proof_value_json).map_err(|e| {
             DataIntegrityError::Canonicalization(format!("RDFC proof config hash: {e}"))
         })?;
         [proof_hash.as_slice(), doc_hash.as_slice()].concat()
@@ -699,11 +769,11 @@ where
                     .to_string(),
             });
         }
-        let doc_hash = doc_hashes.jcs(signed_doc)?;
+        let doc_hash = doc_hashes.jcs(hash, signed_doc)?;
         let jcs_proof_config = to_string(&proof_config)
             .map_err(|e| DataIntegrityError::Canonicalization(format!("proof config: {e}")))?;
         [
-            Sha256::digest(jcs_proof_config).as_slice(),
+            hash.digest(jcs_proof_config.as_bytes()).as_slice(),
             doc_hash.as_slice(),
         ]
         .concat()
@@ -718,19 +788,45 @@ where
 // Hashing pipelines (shared by all cryptosuites in this family)
 // -----------------------------------------------------------------------
 
-/// Hashing Algorithm for EDDSA JCS
-fn hashing_jcs(transformed_document: &str, canonical_proof_config: &str) -> Vec<u8> {
+/// The JCS hashing algorithm: `hash(proof config) || hash(document)`.
+fn hashing_jcs(
+    hash: HashAlgorithm,
+    transformed_document: &str,
+    canonical_proof_config: &str,
+) -> Vec<u8> {
     [
-        Sha256::digest(canonical_proof_config),
-        Sha256::digest(transformed_document),
+        hash.digest(canonical_proof_config.as_bytes()),
+        hash.digest(transformed_document.as_bytes()),
     ]
     .concat()
 }
 
-/// Hashing Algorithm for EDDSA RDFC.
+/// Why a key type with no default cryptosuite cannot sign, worded from the
+/// suites compiled into this build.
+fn no_default_suite_message(key_type: affinidi_secrets_resolver::secrets::KeyType) -> String {
+    let suites: Vec<String> = CryptoSuite::COMPILED
+        .iter()
+        .filter(|suite| suite.compatible_key_types().contains(&key_type))
+        .map(ToString::to_string)
+        .collect();
+    if suites.is_empty() {
+        format!(
+            "no Data Integrity cryptosuite in this build accepts {key_type:?} keys (the key is \
+             usable for other signing, just not for a Data Integrity proof)"
+        )
+    } else {
+        format!(
+            "{key_type:?} has no default Data Integrity cryptosuite; name one with \
+             SignOptions::with_cryptosuite: {}",
+            suites.join(", ")
+        )
+    }
+}
+
+/// The RDFC hashing algorithm.
 /// Runs both document and proof config through the RDFC pipeline
-/// (JSON-LD expansion → RDF Dataset → RDFC-1.0 canonicalization → SHA-256)
-/// and concatenates the two 32-byte hashes.
+/// (JSON-LD expansion → RDF Dataset → RDFC-1.0 canonicalization → `hash`)
+/// and concatenates the two hashes, proof config first.
 ///
 /// Expansion runs in safe mode for both inputs. VC Data Integrity 1.0 §2.4.3
 /// (Securing Data Losslessly) requires implementations that use JSON-LD
@@ -740,23 +836,28 @@ fn hashing_jcs(transformed_document: &str, canonical_proof_config: &str) -> Vec<
 /// dataset while it stays in the JSON, unsigned. Signing and verifying use the
 /// same pipeline, so a document this crate signs is one it can verify.
 fn hashing_rdfc(
+    hash: HashAlgorithm,
     document: &serde_json::Value,
     proof_config: &serde_json::Value,
 ) -> Result<Vec<u8>, DataIntegrityError> {
-    let doc_hash = rdfc_hash_safe(document)
+    let doc_hash = rdfc_hash_safe(hash, document)
         .map_err(|e| DataIntegrityError::Canonicalization(format!("RDFC document hash: {e}")))?;
 
-    let proof_hash = rdfc_hash_safe(proof_config).map_err(|e| {
+    let proof_hash = rdfc_hash_safe(hash, proof_config).map_err(|e| {
         DataIntegrityError::Canonicalization(format!("RDFC proof config hash: {e}"))
     })?;
 
     Ok([proof_hash.as_slice(), doc_hash.as_slice()].concat())
 }
 
-/// Safe-mode JSON-LD expansion, RDFC-1.0 canonicalization, SHA-256.
-fn rdfc_hash_safe(document: &serde_json::Value) -> affinidi_rdf_encoding::Result<[u8; 32]> {
+/// Safe-mode JSON-LD expansion, RDFC-1.0 canonicalization (blank nodes
+/// labelled with `hash`), then `hash` over the canonical N-Quads.
+fn rdfc_hash_safe(
+    hash: HashAlgorithm,
+    document: &serde_json::Value,
+) -> affinidi_rdf_encoding::Result<Vec<u8>> {
     let dataset = affinidi_rdf_encoding::jsonld::expand_and_to_rdf_safe(document)?;
-    affinidi_rdf_encoding::rdfc1::canonicalize_and_hash(&dataset)
+    affinidi_rdf_encoding::rdfc1::canonicalize_and_hash_with(&dataset, hash)
 }
 
 // -----------------------------------------------------------------------
@@ -768,6 +869,10 @@ fn rdfc_hash_safe(document: &serde_json::Value) -> affinidi_rdf_encoding::Result
 /// Returns the byte string a [`Signer`] is expected to sign over, given
 /// a document, a partial proof config, and the target cryptosuite.
 ///
+/// The bytes are `H(proof_config) || H(document)` with the suite's
+/// [`CryptoSuite::hash_algorithm`]: 64 bytes for SHA-256 suites, 96 for the
+/// `mldsa65-*` suites (SHA-384), 128 for `mldsa87-jcs-2024` (SHA-512).
+///
 /// Remote signers (KMS, HSM) typically want this so they can submit a
 /// well-formed "sign these bytes" request to their backend without
 /// re-implementing canonicalization. The returned bytes are exactly
@@ -776,6 +881,10 @@ fn rdfc_hash_safe(document: &serde_json::Value) -> affinidi_rdf_encoding::Result
 /// `proof_config` should be the proof JSON value with `proofValue`
 /// absent but all other fields set (cryptosuite, verificationMethod,
 /// proofPurpose, created, optional @context).
+///
+/// `cryptosuite` must equal `proof_config.cryptosuite`, else
+/// [`DataIntegrityError::MalformedProof`]: hashing under one suite while the
+/// config names another yields a proof no verifier accepts.
 pub fn prepare_sign_input<S>(
     data_doc: &S,
     proof_config: &DataIntegrityProof,
@@ -784,6 +893,12 @@ pub fn prepare_sign_input<S>(
 where
     S: Serialize,
 {
+    if proof_config.cryptosuite != cryptosuite {
+        return Err(DataIntegrityError::MalformedProof(format!(
+            "proof config names cryptosuite {} but the sign input was requested for {cryptosuite}",
+            proof_config.cryptosuite
+        )));
+    }
     if cryptosuite.is_rdfc() {
         let doc_value = serde_json::to_value(data_doc).map_err(|e| {
             DataIntegrityError::Canonicalization(format!("document serialize: {e}"))
@@ -791,13 +906,17 @@ where
         let proof_value = serde_json::to_value(proof_config).map_err(|e| {
             DataIntegrityError::Canonicalization(format!("proof config serialize: {e}"))
         })?;
-        hashing_rdfc(&doc_value, &proof_value)
+        hashing_rdfc(cryptosuite.ops().hash_algorithm(), &doc_value, &proof_value)
     } else {
         let jcs_doc = to_string(data_doc)
             .map_err(|e| DataIntegrityError::Canonicalization(format!("document: {e}")))?;
         let jcs_proof = to_string(proof_config)
             .map_err(|e| DataIntegrityError::Canonicalization(format!("proof config: {e}")))?;
-        Ok(hashing_jcs(&jcs_doc, &jcs_proof))
+        Ok(hashing_jcs(
+            cryptosuite.ops().hash_algorithm(),
+            &jcs_doc,
+            &jcs_proof,
+        ))
     }
 }
 
@@ -953,11 +1072,14 @@ mod tests {
     use chrono::Utc;
     use serde_json::json;
 
-    use crate::{DataIntegrityError, DataIntegrityProof, SignOptions, VerifyOptions, hashing_jcs};
+    use crate::{
+        DataIntegrityError, DataIntegrityProof, SignOptions, VerifyOptions, hashing_jcs,
+        suite_ops::HashAlgorithm,
+    };
 
     #[test]
     fn hashing_working() {
-        let hash = hashing_jcs("test1", "test2");
+        let hash = hashing_jcs(HashAlgorithm::Sha256, "test1", "test2");
         let mut output = String::new();
         for x in hash {
             output.push_str(&format!("{x:02x}"));
@@ -1263,7 +1385,7 @@ mod tests {
     async fn test_sign_p256_key_now_produces_an_ecdsa_jcs_2019_proof() {
         let generic_doc = json!({"test": "test_data"});
         let pub_key = "zruqgFba156mDWfMUjJUSAKUvgCgF5NfgSYwSuEZuXpixts8tw3ot5BasjeyM65f8dzk5k6zgXf7pkbaaBnPrjCUmcJ";
-        let pri_key = "z42tmXtqqQBLmEEwn8tfi1bA2ghBx9cBo6wo8a44kVJEiqyA";
+        let pri_key = "z42tmXtqqQBLmEEwn8tfi1bA2ghBx9cBo6wo8a44kVJEiqyA"; // gitleaks:allow (fixed test key)
         let secret = Secret::from_multibase(pri_key, Some(&format!("did:key:{pub_key}#{pub_key}")))
             .expect("Couldn't create test key data");
         assert_eq!(
@@ -1300,7 +1422,7 @@ mod tests {
     async fn test_sign_good() {
         let generic_doc = json!({"test": "test_data"});
         let pub_key = "z6MktDNePDZTvVcF5t6u362SsonU7HkuVFSMVCjSspQLDaBm";
-        let pri_key = "z3u2UQyiY96d7VQaua8yiaSyQxq5Z5W5Qkpz7o2H2pc9BkEa";
+        let pri_key = "z3u2UQyiY96d7VQaua8yiaSyQxq5Z5W5Qkpz7o2H2pc9BkEa"; // gitleaks:allow (fixed test key)
         let secret = Secret::from_multibase(pri_key, Some(&format!("did:key:{pub_key}#{pub_key}")))
             .expect("Couldn't create test key data");
         let context = vec![

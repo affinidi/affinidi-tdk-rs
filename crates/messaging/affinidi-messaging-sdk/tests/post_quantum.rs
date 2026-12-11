@@ -64,6 +64,12 @@ struct Party {
     atm: ATM,
     /// ML-DSA-65 signing key (`#key-sig`, in `authentication`).
     signing: Secret,
+    /// ML-DSA-44 signing key (`#key-sig-44`, in `authentication`).
+    signing_44: Secret,
+    /// ML-DSA-87 signing key (`#key-sig-87`, a Multikey, and `#key-sig-87-jwk`,
+    /// the same key as an RFC 9964 AKP `publicKeyJwk`; both in
+    /// `authentication`).
+    signing_87: Secret,
 }
 
 /// A did:webvh party on loopback, with its secrets loaded into its own ATM.
@@ -77,6 +83,12 @@ async fn party(opt_in: OptIn) -> Party {
     let mut x25519 = Secret::generate_x25519(None, None).unwrap();
     let mut mlkem = Secret::generate_ml_kem_768(None, None);
     let signing = Secret::generate_ml_dsa_65(None, None);
+    let signing_44 = Secret::generate_ml_dsa_44(None, None);
+    let signing_87 = Secret::generate_ml_dsa_87(None, None);
+    let mut public_87_jwk = serde_json::to_value(signing_87.to_ml_dsa_jwk().unwrap()).unwrap();
+    let public_87_jwk_object = public_87_jwk.as_object_mut().unwrap();
+    public_87_jwk_object.remove("priv");
+    public_87_jwk_object.remove("kid");
 
     let template = format!("did:webvh:{{SCID}}:localhost%3A{port}");
     let mut methods = vec![
@@ -90,6 +102,24 @@ async fn party(opt_in: OptIn) -> Party {
             "id": format!("{template}#key-sig"),
             "type": "Multikey",
             "publicKeyMultibase": signing.get_public_keymultibase().unwrap(),
+            "controller": template
+        }),
+        json!({
+            "id": format!("{template}#key-sig-44"),
+            "type": "Multikey",
+            "publicKeyMultibase": signing_44.get_public_keymultibase().unwrap(),
+            "controller": template
+        }),
+        json!({
+            "id": format!("{template}#key-sig-87"),
+            "type": "Multikey",
+            "publicKeyMultibase": signing_87.get_public_keymultibase().unwrap(),
+            "controller": template
+        }),
+        json!({
+            "id": format!("{template}#key-sig-87-jwk"),
+            "type": "JsonWebKey2020",
+            "publicKeyJwk": public_87_jwk,
             "controller": template
         }),
     ];
@@ -112,7 +142,12 @@ async fn party(opt_in: OptIn) -> Party {
         "@context": ["https://www.w3.org/ns/did/v1"],
         "verificationMethod": methods,
         "keyAgreement": key_agreement,
-        "authentication": [format!("{template}#key-sig")],
+        "authentication": [
+            format!("{template}#key-sig"),
+            format!("{template}#key-sig-44"),
+            format!("{template}#key-sig-87"),
+            format!("{template}#key-sig-87-jwk"),
+        ],
         "service": [{
             "id": format!("{template}#didcomm"),
             "type": "DIDCommMessaging",
@@ -171,7 +206,13 @@ async fn party(opt_in: OptIn) -> Party {
         .build()
         .unwrap();
     let atm = ATM::new(config, tdk).await.unwrap();
-    Party { did, atm, signing }
+    Party {
+        did,
+        atm,
+        signing,
+        signing_44,
+        signing_87,
+    }
 }
 
 fn alg(packed: &str) -> String {
@@ -259,4 +300,77 @@ async fn an_ml_dsa_65_signed_message_verifies_against_the_signer_document() {
     let seed: [u8; 32] = mallory.get_private_bytes().try_into().unwrap();
     let forged = sign::sign_ml_dsa_65(&message.to_json().unwrap(), &kid, &seed).unwrap();
     assert!(bob.atm.unpack(&forged).await.is_err());
+}
+
+fn seed_of(secret: &Secret) -> [u8; 32] {
+    secret.get_private_bytes().try_into().unwrap()
+}
+
+/// ML-DSA-44 and ML-DSA-87 signers verify against the signer's document, the
+/// ML-DSA-87 key both as a Multikey and as an AKP `publicKeyJwk`.
+#[tokio::test]
+async fn ml_dsa_44_and_87_signed_messages_verify_against_the_signer_document() {
+    use affinidi_messaging_didcomm::jws::verify::MlDsaParameterSet;
+    let (alice, bob) = (party(OptIn::None).await, party(OptIn::None).await);
+    let message = Message::build("m-3", "example/v1", json!({"k": 3}))
+        .from(alice.did.clone())
+        .to(bob.did.clone())
+        .finalize();
+    let payload = message.to_json().unwrap();
+    for (fragment, set, secret) in [
+        ("key-sig-44", MlDsaParameterSet::MlDsa44, &alice.signing_44),
+        ("key-sig-87", MlDsaParameterSet::MlDsa87, &alice.signing_87),
+        (
+            "key-sig-87-jwk",
+            MlDsaParameterSet::MlDsa87,
+            &alice.signing_87,
+        ),
+    ] {
+        let kid = format!("{}#{fragment}", alice.did);
+        let jws = sign::sign_ml_dsa(&payload, &kid, set, &seed_of(secret)).unwrap();
+        let (received, meta) = bob
+            .atm
+            .unpack(&jws)
+            .await
+            .unwrap_or_else(|e| panic!("{fragment}: {e}"));
+        assert_eq!(received.body, json!({"k": 3}));
+        assert!(meta.non_repudiation);
+        assert_eq!(meta.signers, vec![kid.clone()]);
+    }
+}
+
+/// The signer's resolved key fixes the parameter set: a JWS whose `alg`
+/// names another set than the key under its `kid` is refused, even when the
+/// signature is valid for the set the header names.
+#[tokio::test]
+async fn an_ml_dsa_signature_of_another_parameter_set_than_the_key_is_refused() {
+    use affinidi_messaging_didcomm::jws::verify::MlDsaParameterSet;
+    let (alice, bob) = (party(OptIn::None).await, party(OptIn::None).await);
+    let message = Message::build("m-4", "example/v1", json!({"k": 4}))
+        .from(alice.did.clone())
+        .to(bob.did.clone())
+        .finalize();
+    let payload = message.to_json().unwrap();
+    // (kid's key, set and key the JWS is actually signed with)
+    for (fragment, set, secret) in [
+        ("key-sig", MlDsaParameterSet::MlDsa44, &alice.signing_44),
+        ("key-sig", MlDsaParameterSet::MlDsa87, &alice.signing_87),
+        ("key-sig-44", MlDsaParameterSet::MlDsa65, &alice.signing),
+        ("key-sig-87", MlDsaParameterSet::MlDsa65, &alice.signing),
+        (
+            "key-sig-87-jwk",
+            MlDsaParameterSet::MlDsa44,
+            &alice.signing_44,
+        ),
+    ] {
+        let kid = format!("{}#{fragment}", alice.did);
+        let jws = sign::sign_ml_dsa(&payload, &kid, set, &seed_of(secret)).unwrap();
+        let Err(err) = bob.atm.unpack(&jws).await else {
+            panic!("{set} JWS accepted under {fragment}");
+        };
+        assert!(
+            err.to_string().contains("the resolved key's parameter set"),
+            "{set} JWS under {fragment} refused for the wrong reason: {err}"
+        );
+    }
 }
