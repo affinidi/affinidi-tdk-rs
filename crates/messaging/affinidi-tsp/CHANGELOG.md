@@ -22,6 +22,14 @@
   ML-DSA-65 alone is refused, now with an error that says so. Carrying a VID's
   signature key type in `ResolvedVid` is the remaining model change
   (`docs/tsp/post-quantum.md`).
+- **Fixed: a `refresh` racing an in-flight `resolve_did` no longer leaves the
+  evicted key state cached.** `resolve_did` cached its answer unconditionally,
+  so a fetch that started before `refresh` evicted the VID wrote the
+  distrusted state back afterwards, with no `completed_refresh` signal.
+  It now checks, under the cache lock that `refresh` holds for the whole
+  eviction, whether the VID was evicted during the fetch. If it was, it
+  fetches again from the provenance chain (at most three times, then
+  `DidResolution`).
 - `pq` turns on affinidi-did-common's `ml-dsa` feature (for AKP
   `publicKeyJwk`s); requires affinidi-did-common 0.6.2.
 

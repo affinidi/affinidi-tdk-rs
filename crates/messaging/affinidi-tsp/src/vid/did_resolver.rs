@@ -27,6 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use affinidi_did_common::verification_method::VerificationRelationship;
 use affinidi_did_common::{Document, DocumentExt};
@@ -45,6 +46,10 @@ use crate::vid::resolver::VidResolver;
 /// Matches the ToIP Trust Tasks `bindings/tsp/0.1` convention and the
 /// OpenWallet Foundation Labs `tsp` reference resolver.
 pub const TSP_SERVICE_TYPE: &str = "TSPTransport";
+
+/// How many times `resolve_did` fetches a DID that `refresh` keeps evicting
+/// while the fetch is in flight before it gives up.
+const MAX_RESOLVE_ATTEMPTS: usize = 3;
 
 /// An ML-DSA-65 verifying key (FIPS 204, 1952 bytes).
 #[cfg(feature = "pq")]
@@ -68,6 +73,9 @@ pub struct DidVidResolver {
     evicted: RwLock<HashSet<String>>,
     /// DIDs re-resolved by `resolve_did` since `refresh` evicted them.
     re_resolved: RwLock<HashSet<String>>,
+    /// Count of `refresh` evictions, so `resolve_did` can tell that one
+    /// happened while its fetch was in flight.
+    evictions: AtomicU64,
 }
 
 impl DidVidResolver {
@@ -78,6 +86,7 @@ impl DidVidResolver {
             cache: RwLock::new(HashMap::new()),
             evicted: RwLock::new(HashSet::new()),
             re_resolved: RwLock::new(HashSet::new()),
+            evictions: AtomicU64::new(0),
         }
     }
 
@@ -97,31 +106,46 @@ impl DidVidResolver {
             return Ok(cached.vid.clone());
         }
 
-        let after_eviction = self.evicted.read().unwrap().contains(did);
-        if after_eviction {
-            self.client.remove(did).await;
-        }
+        // A `refresh` of `did` while the fetch below is in flight means the
+        // answer may be the key state that refresh distrusts: caching it would
+        // undo the eviction. So the eviction count is read before the fetch
+        // and checked again, under the cache lock `refresh` also takes, before
+        // anything is cached; if `did` was evicted meanwhile, the fetch is
+        // repeated from the provenance chain. Bounded, so a VID evicted
+        // without pause is an error rather than a loop.
+        for _ in 0..MAX_RESOLVE_ATTEMPTS {
+            let evictions = self.evictions.load(Ordering::SeqCst);
+            let after_eviction = self.evicted.read().unwrap().contains(did);
+            if after_eviction {
+                self.client.remove(did).await;
+            }
 
-        let response = self
-            .client
-            .resolve(did)
-            .await
-            .map_err(|e| TspError::DidResolution(format!("could not resolve {did}: {e}")))?;
+            let response =
+                self.client.resolve(did).await.map_err(|e| {
+                    TspError::DidResolution(format!("could not resolve {did}: {e}"))
+                })?;
 
-        let resolution = Resolution {
-            vid: extract_vid(did, &response.doc)?,
-            #[cfg(feature = "pq")]
-            ml_dsa_65: ml_dsa_65_key(did, &response.doc)?,
-        };
-        let resolved = resolution.vid.clone();
-        self.cache
-            .write()
-            .unwrap()
-            .insert(did.to_string(), resolution);
-        if after_eviction && self.evicted.write().unwrap().remove(did) {
-            self.re_resolved.write().unwrap().insert(did.to_string());
+            let resolution = Resolution {
+                vid: extract_vid(did, &response.doc)?,
+                #[cfg(feature = "pq")]
+                ml_dsa_65: ml_dsa_65_key(did, &response.doc)?,
+            };
+            let resolved = resolution.vid.clone();
+
+            let mut cache = self.cache.write().unwrap();
+            let mut evicted = self.evicted.write().unwrap();
+            if evictions != self.evictions.load(Ordering::SeqCst) && evicted.contains(did) {
+                continue;
+            }
+            cache.insert(did.to_string(), resolution);
+            if after_eviction && evicted.remove(did) {
+                self.re_resolved.write().unwrap().insert(did.to_string());
+            }
+            return Ok(resolved);
         }
-        Ok(resolved)
+        Err(TspError::DidResolution(format!(
+            "{did}: key state was evicted again during each of {MAX_RESOLVE_ATTEMPTS} resolutions"
+        )))
     }
 
     /// Drop any cached resolution for `did` (e.g. after a known DID-doc update).
@@ -183,9 +207,15 @@ impl VidResolver for DidVidResolver {
     /// [`VidResolver::completed_refresh`] returns the new value, and a
     /// `TspAgent` using this resolver treats the key state as confirmed.
     fn refresh(&self, vid: &str) -> Result<ResolvedVid, TspError> {
-        self.cache.write().unwrap().remove(vid);
+        // One critical section under the cache lock, which `resolve_did`
+        // holds while it decides whether to cache: it sees either none of the
+        // eviction or all of it.
+        let mut cache = self.cache.write().unwrap();
+        cache.remove(vid);
         self.re_resolved.write().unwrap().remove(vid);
         self.evicted.write().unwrap().insert(vid.to_string());
+        self.evictions.fetch_add(1, Ordering::SeqCst);
+        drop(cache);
         Err(TspError::Vid(format!(
             "key state for {vid} was evicted and cannot be re-resolved synchronously; \
              call resolve_did to return to the provenance chain"
@@ -583,6 +613,43 @@ mod tests {
 
         // The synchronous trait now serves the cached result.
         assert!(VidResolver::resolve(&resolver, &did).is_ok());
+    }
+
+    /// A `refresh` racing an in-flight `resolve_did` never leaves the evicted
+    /// key state cached: whenever `did` is marked evicted, nothing is cached
+    /// for it (code-scanning #585).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn refresh_during_resolve_never_recaches_the_evicted_state() {
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+        use std::sync::Arc;
+
+        let vid = PrivateVid::generate("placeholder");
+        let did = format!(
+            "did:key:{}",
+            encode_multikey(ED25519_PUB, &vid.verifying_key)
+        );
+        let client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("client builds");
+        let resolver = Arc::new(DidVidResolver::new(client));
+
+        for _ in 0..200 {
+            resolver.invalidate(&did);
+            let task = {
+                let (resolver, did) = (resolver.clone(), did.clone());
+                tokio::spawn(async move { resolver.resolve_did(&did).await })
+            };
+            tokio::task::yield_now().await;
+            let _ = VidResolver::refresh(resolver.as_ref(), &did);
+            task.await.expect("joins").expect("resolves");
+
+            let cached = resolver.cache.read().unwrap().contains_key(&did);
+            let evicted = resolver.evicted.read().unwrap().contains(&did);
+            assert!(
+                !(cached && evicted),
+                "an evicted key state was cached again"
+            );
+        }
     }
 
     /// The ML-DSA-65 key resolution, against the specification's `pq_alice`
