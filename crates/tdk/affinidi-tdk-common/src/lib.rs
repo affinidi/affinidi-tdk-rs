@@ -275,6 +275,39 @@ fn user_agent() -> String {
     )
 }
 
+/// Make every TLS client in this process offer ML-KEM-1024 first, for servers
+/// that follow CNSA 2.0. The other groups stay as fallback, in rustls's
+/// default order, so servers without ML-KEM-1024 still connect; one that
+/// supports only the `X25519MLKEM768` hybrid costs one extra round trip.
+///
+/// Call it once at program start, before any client is built. It installs the
+/// process-wide rustls crypto provider, which this crate's clients, `reqwest`
+/// and the websocket connector all read.
+///
+/// # Errors
+///
+/// [`TDKError::Config`] if a provider is already installed: building any
+/// client of this crate installs the default one, and only the first
+/// installation takes effect.
+pub fn install_cnsa2_tls_provider() -> Result<(), TDKError> {
+    cnsa2_tls_provider().install_default().map_err(|_| {
+        TDKError::Config(
+            "a rustls crypto provider is already installed; call \
+             install_cnsa2_tls_provider before any TLS client is built"
+                .to_string(),
+        )
+    })
+}
+
+fn cnsa2_tls_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{DEFAULT_KX_GROUPS, default_provider, kx_group};
+    let mut provider = default_provider();
+    provider.kx_groups = std::iter::once(kx_group::MLKEM1024)
+        .chain(DEFAULT_KX_GROUPS.iter().copied())
+        .collect();
+    provider
+}
+
 /// The rustls configuration both client constructors share: the platform
 /// verifier, plus `extra_roots` where the platform allows it.
 fn platform_tls_config(extra_roots: &[CertificateDer<'static>]) -> Result<ClientConfig, TDKError> {
@@ -553,6 +586,22 @@ impl TDKSharedState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cnsa2_provider_offers_ml_kem_1024_before_the_default_groups() {
+        use rustls::NamedGroup;
+        use rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS;
+
+        let names = |groups: &[&'static dyn rustls::crypto::SupportedKxGroup]| -> Vec<NamedGroup> {
+            groups.iter().map(|g| g.name()).collect()
+        };
+        let defaults = names(DEFAULT_KX_GROUPS);
+        assert!(!defaults.contains(&NamedGroup::MLKEM1024));
+        assert_eq!(
+            names(&super::cnsa2_tls_provider().kx_groups),
+            [vec![NamedGroup::MLKEM1024], defaults].concat()
+        );
+    }
+
     use super::*;
     use std::io::{Read, Write};
 
