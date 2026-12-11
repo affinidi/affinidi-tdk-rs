@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn decode_multikey_variants_agree() {
-        let multikey = "z3u2c8oS2oKgATvakQzVF66EAcZWJqPUzGQzWMUTKnFkv5DR";
+        let multikey = "z3u2c8oS2oKgATvakQzVF66EAcZWJqPUzGQzWMUTKnFkv5DR"; // gitleaks:allow (fixed test key)
         let plain = Secret::decode_multikey(multikey).unwrap();
         let zeroizing = Secret::decode_multikey_zeroizing(multikey).unwrap();
         assert_eq!(plain.len(), 32);
