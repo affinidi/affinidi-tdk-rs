@@ -47,19 +47,34 @@ affinidi-did-resolver-cache-sdk = "0.10"
 | `did-webvh` | — | WebVH DID method support |
 | `did-scid` | — | Self-Certifying Identifier DID method |
 | `did_example` | — | Example DID method for testing |
-| `ml-dsa` | No | ML-DSA-44/65/87 `did:key` / `did:peer` resolution, with a size-guard allowance for ML-DSA keys |
+| `ml-dsa` | No | ML-DSA-44/65/87 `did:key` / `did:peer` resolution, with a size-guard allowance for one ML-DSA key per DID |
 
 ### ML-DSA DIDs and the size guard
 
-`with_max_did_size_in_bytes` (default 1000) is this client's own
-denial-of-service guard; no DID specification sets a maximum length. An
-ML-DSA `did:key` is 1804, 2678 or 3552 characters, so with the `ml-dsa`
-feature the guard does not count an ML-DSA public key the DID carries: the
-multikey of a `did:key` / `did:peer:0` (and the same multikey as its fragment,
-the verification method's id) and each signing-purpose key of a `did:peer:2`,
-at most `max_did_parts` of them. Every other byte still counts, and a key the
-guard did not count must parse as an ML-DSA key, or the DID is refused as
-oversized.
+`with_max_did_size_in_bytes` (default 1000) and `with_max_did_parts`
+(default 12) are this client's own denial-of-service guard; no DID
+specification sets a maximum length. Both are checked on the DID string before
+anything in it is decoded or parsed. An ML-DSA `did:key` is 1804, 2678 or 3552
+characters, so with the `ml-dsa` feature the guard does not count **one**
+ML-DSA public key per DID: the multikey of a `did:key` / `did:peer:0` (and the
+same multikey as its fragment, the verification method's id), or the first
+ML-DSA key under purpose `V` of a `did:peer:2`. Every other byte counts,
+including any second ML-DSA key, so a DID that passes is at most
+`max_did_size_in_bytes` + 7088 bytes. The key the guard did not count must
+parse as an ML-DSA key: the parse accepts a key only at its codec's fixed
+length, and only ML-DSA keys have those lengths.
+
+### The cache is bounded in bytes as well as entries
+
+`with_cache_capacity` (default 100) bounds the number of cached documents and
+`with_cache_max_bytes` (default 32 MiB) their total size, weighed by the length
+of each document's JSON serialisation; whichever is reached first evicts. A
+document's size is chosen by whoever chose the DID — a `did:peer:2` document
+repeats the whole DID in every verification method and reference — so an entry
+count alone does not bound memory. At the default guard settings the largest
+locally resolved document is about 190 KB (a `did:peer:2` of one ML-DSA-87 key
+and ten classical keys); an ML-DSA-87 `did:key` document is about 46 KB and a
+classical one about 1 KB.
 
 ### `did:ethr`, `did:pkh` and `did:jwk` are resolved in-tree
 

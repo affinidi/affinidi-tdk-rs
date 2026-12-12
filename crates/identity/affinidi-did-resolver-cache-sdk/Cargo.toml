@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.3"
+version = "0.10.4"
 description = "Affinidi DID Resolver SDK"
 edition.workspace = true
 authors.workspace = true
@@ -48,7 +48,7 @@ did-ebsi = ["dep:did-ebsi", "did-ebsi/resolver-traits"]
 did-webs = ["dep:affinidi-did-webs", "affinidi-did-webs/resolver-traits"]
 # ML-DSA-44/65/87 did:key and did:peer resolution. An ML-DSA key is 1312 to
 # 2592 bytes, so its DID is 1804 to 3552 characters: the size guard does not
-# count an ML-DSA key the DID carries (see `src/did_size.rs`).
+# count one ML-DSA key per DID (see `src/did_size.rs`).
 ml-dsa = ["affinidi-did-common/ml-dsa", "dep:affinidi-encoding"]
 
 [package.metadata.cargo-machete]

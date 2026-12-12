@@ -1,24 +1,39 @@
-//! The DID size guard, and the allowance it makes for ML-DSA keys.
+//! The DID size guard, and the allowance it makes for one ML-DSA key.
 //!
-//! `max_did_size_in_bytes` (default 1000) bounds what an untrusted DID string
-//! can cost before it is parsed. Neither W3C DID Core nor the did:key and
-//! did:peer specifications set a maximum DID length; the cap is this client's
-//! own denial-of-service guard. An ML-DSA public key (FIPS 204) is 1312, 1952
-//! or 2592 bytes, so its `did:key` is 1804, 2678 or 3552 characters and could
-//! never pass a cap sized for classical keys.
+//! `max_did_size_in_bytes` (default 1000) and `max_did_parts` (default 12)
+//! bound what an untrusted DID string can cost before it is parsed. Neither
+//! W3C DID Core nor the did:key and did:peer specifications set a maximum DID
+//! length; the caps are this client's own denial-of-service guard. Both are
+//! checked on the raw string, before any base58 decode or parse: the DID is
+//! resolved before anything it signed or encrypted is checked, so whoever
+//! sends it chooses the work.
 //!
-//! With the `ml-dsa` feature, the guard does not count an ML-DSA public key
-//! that the DID itself carries: the multikey of a `did:key` or `did:peer:0`
-//! (and the same multikey as the DID URL's fragment, the verification
-//! method's id), and each signing-purpose key of a `did:peer:2`. A key is
-//! recognised by the exact length of its multikey, before parsing, and only
-//! for at most `max_did_parts` keys, so a DID that passes the guard is at
-//! most `max_did_size_in_bytes + max_did_parts × 3544` bytes with no single
-//! multikey over 3544 characters (one base58 decode each). After parsing,
-//! every key the guard did not count must decode to an ML-DSA codec, or the
-//! DID is refused as oversized after all: the allowance is for ML-DSA keys
-//! only, not for anything of their length. Every other part of the DID — the
-//! method, other keys, services, the path, the query — still counts.
+//! An ML-DSA public key (FIPS 204) is 1312, 1952 or 2592 bytes, so its
+//! `did:key` is 1804, 2678 or 3552 characters and could never pass a cap
+//! sized for classical keys. With the `ml-dsa` feature the guard leaves **one**
+//! ML-DSA-shaped key per DID uncounted:
+//!
+//! - the multikey of a `did:key` or `did:peer:0`, and the same multikey as the
+//!   DID URL's fragment (the verification method's id), or
+//! - the first ML-DSA-shaped key under purpose `V` of a `did:peer:2`.
+//!
+//! Every other byte counts, including any further ML-DSA key, so a DID that
+//! passes is at most `max_did_size_in_bytes + 2 × 3544` bytes and carries at
+//! most one ML-DSA key. One exemption per DID, not one per key: any 2592 bytes
+//! are a valid ML-DSA-87 public key, so an allowance per key let a sender mint
+//! unlimited distinct `did:peer:2`s of eleven keys (about 39 KB, 32 bytes of
+//! it counted), each decoded at about 2.3 ms a key and cached as a document of
+//! about 1.8 MB.
+//!
+//! The exemption is recognised by the exact length of the multikey, without
+//! decoding it. That it really is an ML-DSA key is left to the parse that
+//! follows, which decodes every key once: affinidi-did-common (0.6.3 and
+//! later) accepts a `did:key`, `did:peer:0` or `did:peer:2` key only if its
+//! codec is a public-key codec and its length the codec's fixed length, and no
+//! public-key codec other than ML-DSA has a multikey of an ML-DSA length
+//! (`only_ml_dsa_keys_have_ml_dsa_multikey_lengths` holds that). A second
+//! decode here, as 0.10.3 made, would double the cost of the one key the
+//! allowance admits.
 
 use crate::errors::DIDCacheError;
 
@@ -29,39 +44,12 @@ use crate::errors::DIDCacheError;
 #[cfg(feature = "ml-dsa")]
 const ML_DSA_MULTIKEY_LENS: [usize; 3] = [1796, 2670, 3544];
 
-/// What the guard has measured: how many bytes it did not count, and the
-/// multikeys that account for them, which must turn out to be ML-DSA keys.
-pub(crate) struct Measured<'a> {
-    /// Bytes of the DID that count against `max_did_size_in_bytes`.
-    pub(crate) counted: usize,
-    /// The multikeys left uncounted.
-    #[cfg_attr(not(feature = "ml-dsa"), allow(dead_code))]
-    uncounted_keys: Vec<&'a str>,
-}
-
-impl Measured<'_> {
-    /// Confirm that every uncounted key is an ML-DSA public key.
-    pub(crate) fn confirm(&self, did: &str, limit: usize) -> Result<(), DIDCacheError> {
-        #[cfg(feature = "ml-dsa")]
-        for key in &self.uncounted_keys {
-            let is_ml_dsa = affinidi_encoding::decode_multikey_checked(key)
-                .map(|(codec, _)| {
-                    matches!(
-                        codec.to_u64(),
-                        affinidi_encoding::ML_DSA_44_PUB
-                            | affinidi_encoding::ML_DSA_65_PUB
-                            | affinidi_encoding::ML_DSA_87_PUB
-                    )
-                })
-                .unwrap_or(false);
-            if !is_ml_dsa {
-                return Err(too_large(did.len(), limit));
-            }
-        }
-        let _ = (did, limit);
-        Ok(())
-    }
-}
+/// The most bytes the guard leaves uncounted in one DID: the multikey of an
+/// ML-DSA-87 `did:key` and the same multikey as its fragment.
+#[cfg(feature = "ml-dsa")]
+const MAX_UNCOUNTED: usize = 2 * ML_DSA_MULTIKEY_LENS[2];
+#[cfg(not(feature = "ml-dsa"))]
+const MAX_UNCOUNTED: usize = 0;
 
 /// The size error, as the guard has always reported it.
 pub(crate) fn too_large(size: usize, limit: usize) -> DIDCacheError {
@@ -70,73 +58,114 @@ pub(crate) fn too_large(size: usize, limit: usize) -> DIDCacheError {
     ))
 }
 
-/// Measure `did` for the size guard. Without the `ml-dsa` feature every
-/// byte counts.
-pub(crate) fn measure(did: &str, max_keys: usize) -> Measured<'_> {
-    #[cfg(feature = "ml-dsa")]
-    {
-        let uncounted_keys = ml_dsa_shaped_keys(did, max_keys);
-        let uncounted: usize = uncounted_keys.iter().map(|key| key.len()).sum();
-        Measured {
-            counted: did.len() - uncounted,
-            uncounted_keys,
+/// The structural checks a DID string must pass before it is parsed: its
+/// size, less at most one ML-DSA key, against `limit`, and the number of
+/// `.`-separated parts of its method-specific id against `max_parts`.
+///
+/// Linear in the length of `did` and decodes nothing.
+pub(crate) fn check(did: &str, limit: usize, max_parts: usize) -> Result<(), DIDCacheError> {
+    // Longer than anything the allowance could admit: refused without looking.
+    if did.len() > limit.saturating_add(MAX_UNCOUNTED) || did.len() - uncounted(did) > limit {
+        return Err(too_large(did.len(), limit));
+    }
+
+    if let Some(id) = method_specific_id(did) {
+        let parts = id.matches('.').count() + 1;
+        if parts > max_parts {
+            return Err(DIDCacheError::DIDError(format!(
+                "The total number of keys and/or services must be less than or equal to {max_parts}, but {parts} were found."
+            )));
         }
     }
-    #[cfg(not(feature = "ml-dsa"))]
-    {
-        let _ = max_keys;
-        Measured {
-            counted: did.len(),
-            uncounted_keys: Vec::new(),
-        }
-    }
+    Ok(())
 }
 
-/// The substrings of `did` that have the length of an ML-DSA multikey, where
-/// a did:key, did:peer:0 or did:peer:2 carries a key: at most `max_keys`.
+/// The method-specific id of `did`, split as `DID::from_str` splits it: after
+/// `did:<method>:`, up to the path, query or fragment. `None` for a string the
+/// parse will refuse anyway.
+fn method_specific_id(did: &str) -> Option<&str> {
+    let (_method, rest) = did.strip_prefix("did:")?.split_once(':')?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// How many bytes of `did` the guard leaves uncounted. Without the `ml-dsa`
+/// feature every byte counts.
+#[cfg(not(feature = "ml-dsa"))]
+fn uncounted(_did: &str) -> usize {
+    0
+}
+
+/// How many bytes of `did` the guard leaves uncounted: the one ML-DSA-shaped
+/// key it allows, as described in the module documentation.
 #[cfg(feature = "ml-dsa")]
-fn ml_dsa_shaped_keys(did: &str, max_keys: usize) -> Vec<&str> {
+fn uncounted(did: &str) -> usize {
     let is_ml_dsa_shaped =
         |key: &str| key.starts_with('z') && ML_DSA_MULTIKEY_LENS.contains(&key.len());
     // The DID ends at its path, query or fragment.
     let end = did.find(['/', '?', '#']).unwrap_or(did.len());
     let (bare, rest) = did.split_at(end);
-    let mut keys = Vec::new();
 
     let single = bare
         .strip_prefix("did:key:")
         .or_else(|| bare.strip_prefix("did:peer:0"));
     if let Some(key) = single {
-        if is_ml_dsa_shaped(key) {
-            keys.push(key);
-            // A verification method's id: `<did>#<multikey>`.
-            if let Some(fragment) = rest.strip_prefix('#')
-                && fragment == key
-            {
-                keys.push(fragment);
-            }
+        if !is_ml_dsa_shaped(key) {
+            return 0;
         }
-    } else if let Some(parts) = bare.strip_prefix("did:peer:2.") {
-        // Signing purposes only: an ML-DSA key under `E` is refused at
-        // resolution, so it gets no allowance.
-        keys.extend(
-            parts
-                .split('.')
-                .filter(|part| part.starts_with(['V', 'A', 'I', 'D']))
-                .map(|part| &part[1..])
-                .filter(|key| is_ml_dsa_shaped(key))
-                .take(max_keys),
-        );
+        // A verification method's id is `<did>#<multikey>`: the same key, so
+        // the same allowance.
+        let fragment = rest.strip_prefix('#').filter(|fragment| *fragment == key);
+        return key.len() + fragment.map_or(0, str::len);
     }
-    keys
+
+    if let Some(parts) = bare.strip_prefix("did:peer:2.") {
+        // One signing (`V`) key: authentication and assertion. Any other
+        // ML-DSA key, under any purpose, counts in full, which a single one
+        // (1796 bytes or more) is enough to push over the default cap. An
+        // ML-DSA key under `E` is refused at parse in any case.
+        return parts
+            .split('.')
+            .filter_map(|part| part.strip_prefix('V'))
+            .find(|key| is_ml_dsa_shaped(key))
+            .map_or(0, str::len);
+    }
+    0
 }
 
-#[cfg(all(test, feature = "ml-dsa"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn classical_dids_count_in_full() {
+        let did = "did:key:z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
+        assert_eq!(uncounted(did), 0);
+        assert!(check(did, did.len(), 12).is_ok());
+        assert!(check(did, did.len() - 1, 12).is_err());
+    }
+
+    /// The part count is read from the raw string, as `DID::from_str` would
+    /// split it: the path, query and fragment are not parts.
+    #[test]
+    fn the_part_count_is_checked_before_parsing() {
+        let did = "did:peer:2.Va.Vb.Vc#x.y.z";
+        // `2`, `Va`, `Vb`, `Vc`.
+        assert!(check(did, 1000, 4).is_ok());
+        let err = check(did, 1000, 3).unwrap_err().to_string();
+        assert!(err.contains("but 4 were found"), "got: {err}");
+        // Not a DID: left to the parse to refuse.
+        assert!(check("not-a-did", 1000, 1).is_ok());
+    }
+
+    #[cfg(feature = "ml-dsa")]
+    fn ml_dsa(codec: u64, len: usize) -> String {
+        affinidi_encoding::encode_multikey(codec, &vec![7u8; len])
+    }
+
     /// The multikey of every ML-DSA public key has its set's length, from the
     /// smallest key value to the largest.
+    #[cfg(feature = "ml-dsa")]
     #[test]
     fn ml_dsa_multikey_lengths_are_fixed() {
         let sets = [
@@ -152,43 +181,117 @@ mod tests {
         }
     }
 
+    /// The guard does not decode the key it leaves uncounted, because the
+    /// parse accepts a key only under a public-key codec at that codec's
+    /// fixed length. That is only sound while no public-key codec but ML-DSA
+    /// has a multikey of an ML-DSA length, and while every public-key codec
+    /// has a fixed length (a variable-length one could be padded to an
+    /// ML-DSA length). Checked over every codec value a two-byte varint can
+    /// carry, so a codec added to affinidi-encoding is checked too.
+    #[cfg(feature = "ml-dsa")]
     #[test]
-    fn classical_dids_count_in_full() {
-        let did = "did:key:z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
-        assert_eq!(measure(did, 12).counted, did.len());
+    fn only_ml_dsa_keys_have_ml_dsa_multikey_lengths() {
+        use affinidi_encoding::Codec;
+        for value in 0..0x1_0000u64 {
+            let codec = Codec::from_u64(value);
+            if !codec.is_public() {
+                continue;
+            }
+            let len = codec
+                .expected_key_length()
+                .unwrap_or_else(|| panic!("public codec 0x{value:x} has no fixed length"));
+            let is_ml_dsa = matches!(
+                value,
+                affinidi_encoding::ML_DSA_44_PUB
+                    | affinidi_encoding::ML_DSA_65_PUB
+                    | affinidi_encoding::ML_DSA_87_PUB
+            );
+            for fill in [0x00, 0xff] {
+                let multikey = affinidi_encoding::encode_multikey(value, &vec![fill; len]);
+                assert_eq!(
+                    ML_DSA_MULTIKEY_LENS.contains(&multikey.len()),
+                    is_ml_dsa,
+                    "codec 0x{value:x} ({len} bytes) has a {}-character multikey",
+                    multikey.len()
+                );
+            }
+        }
     }
 
+    #[cfg(feature = "ml-dsa")]
     #[test]
-    fn an_ml_dsa_shaped_key_is_uncounted_but_must_be_ml_dsa() {
-        let ml_dsa =
-            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_65_PUB, &[7u8; 1952]);
-        let did = format!("did:key:{ml_dsa}#{ml_dsa}");
-        let measured = measure(&did, 12);
-        assert_eq!(measured.counted, "did:key:#".len());
-        assert!(measured.confirm(&did, 1000).is_ok());
+    fn a_did_key_leaves_its_key_and_fragment_uncounted() {
+        for (codec, len) in [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ] {
+            let key = ml_dsa(codec, len);
+            let did = format!("did:key:{key}#{key}");
+            assert_eq!(did.len() - uncounted(&did), "did:key:#".len());
+            assert!(check(&did, 1000, 12).is_ok());
 
-        // Something else of the same length is not an ML-DSA key.
-        let other = format!("z{}", "1".repeat(ml_dsa.len() - 1));
-        let did = format!("did:key:{other}");
-        let measured = measure(&did, 12);
-        assert_eq!(measured.counted, "did:key:".len());
-        assert!(measured.confirm(&did, 1000).is_err());
+            let did = format!("did:peer:0{key}#{key}");
+            assert_eq!(did.len() - uncounted(&did), "did:peer:0#".len());
+            assert!(check(&did, 1000, 12).is_ok());
+        }
+
+        // A different fragment counts.
+        let key = ml_dsa(affinidi_encoding::ML_DSA_44_PUB, 1312);
+        let did = format!("did:key:{key}#{}", "a".repeat(key.len()));
+        assert!(check(&did, 1000, 12).is_err());
     }
 
+    /// One `V` key of a did:peer:2 is uncounted; a second ML-DSA key, under
+    /// any purpose, counts in full and the DID is refused before anything is
+    /// decoded.
+    #[cfg(feature = "ml-dsa")]
     #[test]
-    fn did_peer_2_allowance_is_per_signing_key_and_bounded() {
-        let ml_dsa =
-            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_44_PUB, &[7u8; 1312]);
+    fn a_did_peer_2_leaves_one_signing_key_uncounted() {
         let x25519 = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
-        let did = format!("did:peer:2.V{ml_dsa}.E{x25519}");
-        assert_eq!(measure(&did, 12).counted, did.len() - ml_dsa.len());
+        for (codec, len) in [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ] {
+            let key = ml_dsa(codec, len);
+            let did = format!("did:peer:2.V{key}.E{x25519}");
+            assert_eq!(uncounted(&did), key.len());
+            assert!(check(&did, 1000, 12).is_ok());
 
-        // Under `E` the key gets no allowance.
-        let did = format!("did:peer:2.E{ml_dsa}");
-        assert_eq!(measure(&did, 12).counted, did.len());
+            for second in ["V", "A", "I", "D"] {
+                let did = format!("did:peer:2.V{key}.{second}{key}.E{x25519}");
+                assert_eq!(uncounted(&did), key.len(), "second key under {second}");
+                let err = check(&did, 1000, 12).unwrap_err().to_string();
+                assert!(err.contains("exceeds the limit"), "got: {err}");
+            }
+        }
 
-        // No more than `max_keys` keys go uncounted.
-        let did = format!("did:peer:2.V{ml_dsa}.A{ml_dsa}.I{ml_dsa}");
-        assert_eq!(measure(&did, 2).counted, did.len() - 2 * ml_dsa.len());
+        // Only `V`: a lone ML-DSA key under another purpose counts.
+        let key = ml_dsa(affinidi_encoding::ML_DSA_44_PUB, 1312);
+        for purpose in ["A", "I", "D", "E"] {
+            let did = format!("did:peer:2.{purpose}{key}");
+            assert_eq!(uncounted(&did), 0, "purpose {purpose}");
+        }
+    }
+
+    /// The attack of the review: eleven ML-DSA-87 keys, about 39 KB. Refused
+    /// by length alone.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn eleven_ml_dsa_keys_are_refused_by_length() {
+        let key = ml_dsa(affinidi_encoding::ML_DSA_87_PUB, 2592);
+        let parts: Vec<String> = (0..11).map(|_| format!("V{key}")).collect();
+        let did = format!("did:peer:2.{}", parts.join("."));
+        assert!(did.len() > 1000 + MAX_UNCOUNTED);
+        let err = check(&did, 1000, 12).unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "got: {err}");
+    }
+
+    #[cfg(not(feature = "ml-dsa"))]
+    #[test]
+    fn without_the_feature_every_byte_counts() {
+        let did = format!("did:key:z{}", "2".repeat(2669));
+        assert!(check(&did, 1000, 12).is_err());
     }
 }
