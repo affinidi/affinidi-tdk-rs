@@ -140,6 +140,14 @@ if let Some(health) = alice.receive_health().await {
 sent when inbound has been silent for `with_receive_probe`, default 60s, with
 a reconnect if it goes unanswered) and frames that could not be unpacked.
 
+When the mediator cannot push a message live to a connected socket, it keeps
+it in the inbox and sends an unthreaded Message Pickup `status` saying how many
+wait (mediator 0.52 onward). The transport recognises that status when its
+own mediator sent it, and asks for the inbox to be redelivered (live delivery
+off, then on), at most once every 5 s; the messages then arrive as usual. The
+status is still passed to the application. `with_inbox_resync(false)` turns
+this off.
+
 For a transport-agnostic interface with acknowledgement after handoff, wrap a
 profile in `DidCommTransport` (an `affinidi-messaging-core` `MessageTransport`).
 
@@ -168,6 +176,7 @@ deleted and skipped.
 | `with_unpack_policy` | authcrypt only | Which envelope wrappings `unpack` and the pickup drain accept. |
 | `with_unprocessable_message_channel` | off | Report messages that could not be processed before they are deleted. |
 | `with_receive_probe` | 60s | Probe a silent receive leg; `None` turns it off. |
+| `with_inbox_resync` | on | Ask for redelivery when the mediator reports a live push it could not make. |
 | `with_tsp_policy` (`tsp`) | off | Whether `send_to` picks TSP. |
 
 ## Debug logging

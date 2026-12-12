@@ -16,6 +16,7 @@ use crate::messages::compat::UnpackMetadata;
 
 pub(crate) mod proxy;
 pub(crate) mod receive_leg;
+pub(crate) mod resync;
 pub(crate) mod websocket;
 pub(crate) mod ws_cache;
 
@@ -50,6 +51,9 @@ pub struct ReceiveHealth {
     pub probe_outstanding_since: Option<u64>,
     /// How many times an unanswered probe forced a reconnect.
     pub probe_reconnects: u64,
+    /// How many times the mediator's resync signal (a live push it could not
+    /// make) made the transport ask for the inbox to be redelivered.
+    pub resync_redeliveries: u64,
     /// Inbound frames that could not be unpacked and were deleted from the
     /// mediator so they stop counting against their sender's queue.
     pub unprocessable_deleted: u64,

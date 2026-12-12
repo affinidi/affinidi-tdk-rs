@@ -8,6 +8,7 @@ use super::{
         CONSUMER_STALL_AFTER, ProbeStep, UnpackFailure, UnpackSightings, classify_unpack_failure,
         consumer_stalled, frame_hint, probe_step, unpack_failure_disposition,
     },
+    resync::{Resync, STATUS_TYPE, is_resync_signal},
     ws_cache::MessageCache,
 };
 use crate::{ATM, SharedState, errors::ATMError, profiles::ATMProfile};
@@ -68,8 +69,9 @@ const PROBE_PACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// hung resolver stalled reads, sends and the watchdog behind one event.
 const MUX_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The Message Pickup 3.0 status type — the mediator's answer to a probe.
-const STATUS_TYPE: &str = "https://didcomm.org/messagepickup/3.0/status";
+/// How many of the transport's own recent pickup request ids are remembered,
+/// so the mediator's threaded answers to them are consumed here.
+const OWN_REQUEST_IDS: usize = 8;
 
 /// How often the watchdog pings an idle socket, and how long a ping may go
 /// unanswered before the socket is declared dead.
@@ -239,9 +241,15 @@ pub(crate) struct WebSocketTransport {
     /// written. Cleared by any inbound data frame.
     probe: Option<(String, tokio::time::Instant)>,
 
-    /// Ids of recent probes, so their answers can be recognised and consumed
-    /// here rather than handed to the application. Bounded (a handful).
-    probe_ids: VecDeque<String>,
+    /// Ids of the transport's own recent pickup requests (receive-leg probes
+    /// and resync redeliveries), so their answers can be recognised and
+    /// consumed here rather than handed to the application. Bounded
+    /// ([`OWN_REQUEST_IDS`]).
+    own_request_ids: VecDeque<String>,
+
+    /// Redelivery owed on the mediator's resync signal. See
+    /// [`Self::redeliver_on_resync`].
+    resync: Resync,
 
     /// When the caches last went from empty to holding frames.
     held_since: Option<tokio::time::Instant>,
@@ -457,7 +465,8 @@ impl WebSocketTransport {
             skip_unpack_messages,
             last_data_frame_at: tokio::time::Instant::now(),
             probe: None,
-            probe_ids: VecDeque::new(),
+            own_request_ids: VecDeque::new(),
+            resync: Resync::default(),
             held_since: None,
             last_take_at: None,
             unpack_sightings: UnpackSightings::default(),
@@ -490,6 +499,7 @@ impl WebSocketTransport {
             let mut refresh_deadline: Option<tokio::time::Instant> = None;
 
             loop {
+                let resync_at = self.resync.due_at(tokio::time::Instant::now());
                 if self.web_socket.is_none() && self.connect_delay_timer.is_none() {
                     debug!("WebSocket not connected, starting connection attempt in {} seconds", self.connect_delay);
                     if self.connect_delay == 0 {
@@ -540,6 +550,9 @@ impl WebSocketTransport {
                             rearm_watchdog(&mut watchdog);
                             // Arm the proactive-refresh timer for this socket.
                             refresh_deadline = self.refresh_deadline();
+                            // The connect's own live-delivery change redelivers
+                            // the inbox, which covers any resync still owed.
+                            self.resync.clear();
                             if let Some(waiter) = notify_connection.take() {
                                 let _ = waiter.send(Ok(()));
                             }
@@ -569,6 +582,14 @@ impl WebSocketTransport {
                             close_bounded(web_socket).await;
                         }
                         self.drop_socket_for_token_refresh();
+                    },
+                    // A redelivery owed on the mediator's resync signal, once
+                    // the floor allows. Not while reads are paused: then the
+                    // congestion is ours, and re-pushing the inbox into it
+                    // would only raise the signal again. Reads resuming
+                    // re-enables this arm, and the redelivery is still owed.
+                    Some(_) = Self::conditional_refresh(resync_at), if self.web_socket.is_some() && !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
+                        self.redeliver_on_resync(&atm).await;
                     },
                     _ = watchdog.tick(), if self.web_socket.is_some() => {
                         let reads_paused =
@@ -1083,18 +1104,32 @@ impl WebSocketTransport {
         };
         match unpacked {
             Ok((message, metadata)) => {
-                // The answer to our own receive-leg probe. Already counted as
-                // evidence of delivery when its frame arrived; it is ours, not
-                // the application's, and the mediator does not store it, so
-                // there is nothing to hand on or delete.
+                // The answer to our own receive-leg probe or resync
+                // redelivery. Already counted as evidence of delivery when
+                // its frame arrived; it is ours, not the application's, and
+                // the mediator does not store it, so there is nothing to hand
+                // on or delete.
                 if message.typ == STATUS_TYPE
                     && message
                         .thid
                         .as_deref()
-                        .is_some_and(|thid| self.probe_ids.iter().any(|id| id == thid))
+                        .is_some_and(|thid| self.own_request_ids.iter().any(|id| id == thid))
                 {
-                    debug!("Consumed the mediator's answer to a receive-leg probe");
+                    debug!("Consumed the mediator's answer to a pickup request of ours");
                     return;
+                }
+
+                // The mediator's resync signal: a live push to this socket it
+                // could not queue is waiting in the inbox. Owe a redelivery
+                // (see `redeliver_on_resync`), then hand the status on as
+                // before: applications that handle it keep working, and it is
+                // not stored, so there is nothing to delete.
+                if self.resync_signal(&message, &metadata) {
+                    debug!(
+                        profile = %self.profile.inner.alias,
+                        "the mediator reports messages it could not push live; redelivery owed"
+                    );
+                    self.resync.raise();
                 }
 
                 // On a mux connection the mediator's own `mux/event`
@@ -1485,6 +1520,128 @@ impl WebSocketTransport {
         }
     }
 
+    /// Remember the id of a pickup request of ours, so its answer is consumed.
+    fn remember_own_request(&mut self, msg_id: String) {
+        self.own_request_ids.push_back(msg_id);
+        while self.own_request_ids.len() > OWN_REQUEST_IDS {
+            self.own_request_ids.pop_front();
+        }
+    }
+
+    /// Whether an unpacked inbound message is the mediator's resync signal and
+    /// this transport should act on it. See [`is_resync_signal`] for what is
+    /// checked; on top of that, the transport must be connected, the
+    /// application must not have turned the behaviour off
+    /// (`with_inbox_resync`), and it must not manage live delivery itself
+    /// (`skip_toggle_live_delivery`).
+    fn resync_signal(
+        &self,
+        message: &affinidi_messaging_didcomm::message::Message,
+        metadata: &crate::messages::compat::UnpackMetadata,
+    ) -> bool {
+        if !self.shared.config.inbox_resync()
+            || self.skip_toggle_live_delivery
+            || self.web_socket.is_none()
+        {
+            return false;
+        }
+        let Ok((own_did, mediator_did)) = self.profile.dids() else {
+            return false;
+        };
+        is_resync_signal(message, metadata, own_did, mediator_did)
+    }
+
+    /// Act on the mediator's resync signal: ask it to redeliver this profile's
+    /// stored inbox down the live stream, by turning live delivery off and then
+    /// on again on this socket.
+    ///
+    /// # Why off-then-on
+    ///
+    /// The mediator redelivers the stored inbox only when live delivery turns
+    /// on; a live-delivery `true` on a socket already live is ignored (0.52
+    /// onward: "a client repeating it must not be able to re-dump its inbox
+    /// each time"), so `true` alone asks for nothing. Off-then-on is a real
+    /// transition on every mediator that sends the signal, and stays one on a
+    /// mediator that later redelivers on an explicit request, so it needs no
+    /// version check. The redelivered messages take the ordinary inbound path
+    /// (unpack, mux handling, TSP sniffing, unprocessable handling, the caches
+    /// and their backpressure), and their deletion stays the application's, as
+    /// for any live message (R1.7). A Message Pickup delivery-request drain
+    /// would instead hand back attachments in a reply this task would have to
+    /// unwrap and route itself, in batches, beside the live stream.
+    ///
+    /// # The window between the two
+    ///
+    /// Both frames are packed before either is written, and written back to
+    /// back on this task, so nothing of ours can come between them. A message
+    /// that reaches the mediator between the two is stored rather than pushed,
+    /// and the redelivery that follows includes it. If the second write fails,
+    /// [`Self::write_frame`] drops the socket, and the reconnect turns live
+    /// delivery on again. Redelivery is at-least-once: a message the
+    /// application already has may arrive again, as after any reconnect.
+    ///
+    /// The mediator's answers to both changes are consumed here.
+    async fn redeliver_on_resync(&mut self, atm: &ATM) {
+        if !self.resync.take(tokio::time::Instant::now()) {
+            return;
+        }
+        let off = Self::pack_live_delivery_change(atm, &self.profile, false).await;
+        let on = Self::pack_live_delivery_change(atm, &self.profile, true).await;
+        let ((off, off_id), (on, on_id)) = match (off, on) {
+            (Ok(off), Ok(on)) => (off, on),
+            (Err(e), _) | (_, Err(e)) => {
+                // Owed again: the floor just restarted, so the next attempt is
+                // at least `RESYNC_MIN_INTERVAL` away.
+                warn!(
+                    profile = %self.profile.inner.alias,
+                    "could not pack the live-delivery changes for a redelivery ({e}); \
+                     trying again shortly"
+                );
+                self.resync.raise();
+                return;
+            }
+        };
+        self.remember_own_request(off_id);
+        self.remember_own_request(on_id);
+        if let Err(e) = self.write_frame(Message::text(off)).await {
+            debug!("Resync redelivery not sent ({e}); the reconnect redelivers");
+            return;
+        }
+        if let Err(e) = self.write_frame(Message::text(on)).await {
+            debug!("Resync redelivery cut short ({e}); the reconnect turns live delivery on");
+            return;
+        }
+        info!(
+            profile = %self.profile.inner.alias,
+            "the mediator could not push some messages live; asked it to redeliver the inbox"
+        );
+        self.health.resync_redeliveries += 1;
+        self.publish_health();
+    }
+
+    /// Pack a live-delivery change for this profile's mediator, within
+    /// [`PROBE_PACK_TIMEOUT`] (packing can resolve the mediator's DID).
+    async fn pack_live_delivery_change(
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        live_delivery: bool,
+    ) -> Result<(String, String), ATMError> {
+        tokio::time::timeout(
+            PROBE_PACK_TIMEOUT,
+            crate::protocols::message_pickup::MessagePickup::packed_live_delivery_change(
+                atm,
+                profile,
+                live_delivery,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(ATMError::TransportError(format!(
+                "packing a live-delivery change did not complete within {PROBE_PACK_TIMEOUT:?}"
+            )))
+        })
+    }
+
     /// Write a receive-leg probe — a live-delivery-change(true) — straight to
     /// the socket. Never via `ATM::send_message`: that queues a command for this
     /// very task and waits for a reply only this task could produce (#611).
@@ -1518,10 +1675,7 @@ impl WebSocketTransport {
             Ok(Ok(())) => {
                 debug!("Receive-leg probe sent (inbound silent)");
                 self.probe = Some((msg_id.clone(), now));
-                self.probe_ids.push_back(msg_id);
-                while self.probe_ids.len() > 4 {
-                    self.probe_ids.pop_front();
-                }
+                self.remember_own_request(msg_id);
                 self.health.probe_outstanding_since = Some(self.shared.config.clock().unix_secs());
                 self.publish_health();
             }
@@ -2523,7 +2677,7 @@ mod tests {
     async fn a_probe_answer_is_consumed_not_delivered() {
         let atm = plaintext_atm().await;
         let mut ws = test_transport(&atm);
-        ws.probe_ids.push_back("probe-1".to_string());
+        ws.own_request_ids.push_back("probe-1".to_string());
         let waiter = park_next(&mut ws, 1);
 
         let status = {
@@ -2695,6 +2849,328 @@ mod tests {
         );
         assert!(ws.web_socket.is_none(), "the dead socket is dropped");
         assert_eq!(*state.borrow_and_update(), ConnState::Disconnected);
+        server.abort();
+    }
+
+    // ─── the mediator's resync signal ────────────────────────────────────
+
+    /// A did:peer:2 with an Ed25519 verification key and an X25519 key
+    /// agreement key (`#key-2`), and that key's secret.
+    fn peer_party() -> (String, affinidi_secrets_resolver::secrets::Secret) {
+        use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose, PeerKeyType};
+        use affinidi_secrets_resolver::secrets::Secret;
+        let mut secret = Secret::generate_x25519(Some("temp"), None).unwrap();
+        let multibase = secret.get_public_keymultibase().unwrap();
+        let keys = vec![
+            PeerCreateKey::new(PeerKeyPurpose::Verification, PeerKeyType::Ed25519),
+            PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, multibase),
+        ];
+        let (did, _) = DID::generate_peer(&keys, None).unwrap();
+        let did = did.to_string();
+        secret.id = format!("{did}#key-2");
+        (did, secret)
+    }
+
+    /// A profile, its mediator and a stranger, as real did:peer DIDs, with an
+    /// ATM holding all their keys: it packs as the mediator (or the stranger)
+    /// and unpacks what the profile writes to the mediator. Default (secure)
+    /// unpack policy.
+    struct ResyncWorld {
+        atm: ATM,
+        me: String,
+        mediator: String,
+        stranger: String,
+        profile: Arc<ATMProfile>,
+    }
+
+    async fn resync_world(inbox_resync: bool) -> ResyncWorld {
+        use crate::config::ATMConfig;
+        use affinidi_secrets_resolver::SecretsResolver;
+        use affinidi_tdk_common::{TDKSharedState, config::TDKConfig};
+
+        let (me, my_secret) = peer_party();
+        let (mediator, mediator_secret) = peer_party();
+        let (stranger, stranger_secret) = peer_party();
+        let config = ATMConfig::builder()
+            .with_inbox_resync(inbox_resync)
+            .build()
+            .unwrap();
+        let tdk = Arc::new(
+            TDKSharedState::new(TDKConfig::headless().unwrap())
+                .await
+                .unwrap(),
+        );
+        for secret in [my_secret, mediator_secret, stranger_secret] {
+            tdk.secrets_resolver().insert(secret).await;
+        }
+        let atm = ATM::new(config, tdk).await.unwrap();
+        let profile = Arc::new(
+            ATMProfile::new(
+                &atm,
+                Some("resync".to_string()),
+                me.clone(),
+                Some(mediator.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        ResyncWorld {
+            atm,
+            me,
+            mediator,
+            stranger,
+            profile,
+        }
+    }
+
+    impl ResyncWorld {
+        fn transport(&self) -> WebSocketTransport {
+            let (conn_state_tx, _rx) = watch::channel(ConnState::Connecting);
+            let (health_tx, _rx) = watch::channel(ReceiveHealth::default());
+            WebSocketTransport::new(
+                self.profile.clone(),
+                self.atm.inner.clone(),
+                None,
+                false,
+                false,
+                conn_state_tx,
+                health_tx,
+            )
+        }
+
+        /// A pickup `status` to this profile, authcrypted by `from`.
+        async fn status(&self, from: &str, thid: Option<&str>, body: serde_json::Value) -> String {
+            use affinidi_messaging_didcomm::message::Message as DcMessage;
+            let mut msg = DcMessage::build(
+                uuid::Uuid::new_v4().to_string(),
+                STATUS_TYPE.to_string(),
+                body,
+            )
+            .from(from.to_string())
+            .to(self.me.clone());
+            if let Some(thid) = thid {
+                msg = msg.thid(thid.to_string());
+            }
+            self.atm
+                .pack_encrypted(&msg.finalize(), &self.me, Some(from), None)
+                .await
+                .unwrap()
+                .0
+        }
+
+        /// What the mediator sends after a dropped live push.
+        async fn mediator_signal(&self) -> String {
+            self.status(
+                &self.mediator,
+                None,
+                serde_json::json!({
+                    "recipient_did": self.me, "message_count": 2, "live_delivery": true
+                }),
+            )
+            .await
+        }
+    }
+
+    /// A websocket client connected to a local server that forwards every text
+    /// frame it reads, standing in for the mediator's end of the socket.
+    async fn recording_socket() -> (
+        WebSocket,
+        mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(frame)) = ws.next().await {
+                if let Message::Text(text) = frame {
+                    let _ = tx.send(text.to_string());
+                }
+            }
+        });
+        let (client, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+            .await
+            .unwrap();
+        (client, rx, server)
+    }
+
+    /// The application-visible messages the transport is holding.
+    fn held_types(ws: &mut WebSocketTransport) -> Vec<(String, Option<String>)> {
+        let mut held = Vec::new();
+        while let Some((msg, _)) = ws.inbound_cache.next() {
+            held.push((msg.typ, msg.thid));
+        }
+        held
+    }
+
+    /// The whole loop against a stand-in mediator: signals are recognised and
+    /// coalesced, one off-then-on redelivery is written to the socket, the
+    /// mediator's answers to it are consumed, and the signal itself still
+    /// reaches the application.
+    #[tokio::test]
+    async fn the_resync_signal_asks_for_one_redelivery_and_still_reaches_the_app() {
+        let world = resync_world(true).await;
+        let mut ws = world.transport();
+        let (client, mut frames, server) = recording_socket().await;
+        ws.web_socket = Some(client);
+
+        for _ in 0..3 {
+            let signal = world.mediator_signal().await;
+            ws.process_inbound_didcomm_message(&world.atm, signal).await;
+        }
+        assert!(ws.resync.is_owed(), "the signal owes a redelivery");
+        let held = held_types(&mut ws);
+        assert_eq!(held.len(), 3, "each status still reaches the application");
+        assert!(
+            held.iter()
+                .all(|(t, thid)| t == STATUS_TYPE && thid.is_none())
+        );
+
+        ws.redeliver_on_resync(&world.atm).await;
+        assert!(!ws.resync.is_owed(), "three signals were one redelivery");
+        assert_eq!(ws.health.resync_redeliveries, 1);
+
+        // The stand-in mediator reads: live delivery off, then on, from this
+        // profile, and nothing else.
+        let mut changes = Vec::new();
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("a live-delivery change reaches the mediator")
+                .unwrap();
+            let (msg, meta) = world.atm.unpack(&frame).await.unwrap();
+            assert_eq!(
+                msg.typ,
+                "https://didcomm.org/messagepickup/3.0/live-delivery-change"
+            );
+            assert_eq!(msg.to.as_deref(), Some(&[world.mediator.clone()][..]));
+            assert!(meta.authenticated, "authcrypted by the profile");
+            changes.push((msg.id, msg.body["live_delivery"].as_bool()));
+        }
+        assert_eq!(
+            changes.iter().map(|(_, on)| *on).collect::<Vec<_>>(),
+            vec![Some(false), Some(true)],
+            "off first, then on: the transition that redelivers the inbox"
+        );
+
+        // A signal straight after is owed, not acted on: the floor holds it.
+        let signal = world.mediator_signal().await;
+        ws.process_inbound_didcomm_message(&world.atm, signal).await;
+        ws.redeliver_on_resync(&world.atm).await;
+        assert!(ws.resync.is_owed(), "held for the floor, not dropped");
+        assert_eq!(ws.health.resync_redeliveries, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), frames.recv())
+                .await
+                .is_err(),
+            "nothing written inside the floor"
+        );
+        held_types(&mut ws);
+
+        // The mediator's threaded answers to both changes are ours.
+        for (id, on) in &changes {
+            let answer = world
+                .status(
+                    &world.mediator,
+                    Some(id),
+                    serde_json::json!({"message_count": 2, "live_delivery": on}),
+                )
+                .await;
+            ws.process_inbound_didcomm_message(&world.atm, answer).await;
+        }
+        assert!(
+            held_types(&mut ws).is_empty(),
+            "answers to our own changes do not reach the application"
+        );
+        server.abort();
+    }
+
+    /// Statuses that are not the connected mediator's resync signal are passed
+    /// on and owe nothing.
+    #[tokio::test]
+    async fn a_status_not_from_the_connected_mediator_owes_nothing() {
+        let world = resync_world(true).await;
+        let mut ws = world.transport();
+        let (client, _frames, server) = recording_socket().await;
+        ws.web_socket = Some(client);
+
+        let waiting = serde_json::json!({"recipient_did": world.me, "message_count": 1});
+        let not_signals = [
+            // Authcrypted by someone else, claiming nothing.
+            world.status(&world.stranger, None, waiting.clone()).await,
+            // A peer naming the mediator in `from` cannot authcrypt as it:
+            // anoncrypt carries no sender, so this is anonymous.
+            {
+                use affinidi_messaging_didcomm::message::Message as DcMessage;
+                let msg =
+                    DcMessage::build("anon".to_string(), STATUS_TYPE.to_string(), waiting.clone())
+                        .to(world.me.clone())
+                        .finalize();
+                world
+                    .atm
+                    .pack_encrypted(&msg, &world.me, None, None)
+                    .await
+                    .unwrap()
+                    .0
+            },
+            // The mediator, but threaded, empty, or about another inbox.
+            world
+                .status(&world.mediator, Some("theirs"), waiting.clone())
+                .await,
+            world
+                .status(
+                    &world.mediator,
+                    None,
+                    serde_json::json!({"recipient_did": world.me, "message_count": 0}),
+                )
+                .await,
+            world
+                .status(
+                    &world.mediator,
+                    None,
+                    serde_json::json!({"recipient_did": world.stranger, "message_count": 4}),
+                )
+                .await,
+        ];
+        for frame in not_signals {
+            ws.process_inbound_didcomm_message(&world.atm, frame).await;
+            assert!(!ws.resync.is_owed());
+        }
+        server.abort();
+    }
+
+    /// Off by configuration, or with no socket to ask on, the signal owes
+    /// nothing; a reconnect forgets what was owed.
+    #[tokio::test]
+    async fn the_signal_is_ignored_when_disabled_or_disconnected() {
+        let world = resync_world(false).await;
+        let mut ws = world.transport();
+        let (client, _frames, server) = recording_socket().await;
+        ws.web_socket = Some(client);
+        ws.process_inbound_didcomm_message(&world.atm, world.mediator_signal().await)
+            .await;
+        assert!(!ws.resync.is_owed(), "turned off with `with_inbox_resync`");
+        assert_eq!(held_types(&mut ws).len(), 1, "still passed on");
+        server.abort();
+
+        let world = resync_world(true).await;
+        let mut ws = world.transport();
+        ws.process_inbound_didcomm_message(&world.atm, world.mediator_signal().await)
+            .await;
+        assert!(!ws.resync.is_owed(), "no socket: its reconnect redelivers");
+
+        let mut ws = world.transport();
+        ws.skip_toggle_live_delivery = true;
+        let (client, _frames, server) = recording_socket().await;
+        ws.web_socket = Some(client);
+        ws.process_inbound_didcomm_message(&world.atm, world.mediator_signal().await)
+            .await;
+        assert!(
+            !ws.resync.is_owed(),
+            "an application that manages live delivery itself is left to it"
+        );
         server.abort();
     }
 }

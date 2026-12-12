@@ -161,6 +161,11 @@ pub struct ATMConfig {
     /// [`ATMConfigBuilder::with_receive_probe`].
     pub(crate) receive_probe_after: Option<Duration>,
 
+    /// Whether the websocket transport asks for redelivery when the mediator
+    /// reports a live push it could not make. See
+    /// [`ATMConfigBuilder::with_inbox_resync`].
+    pub(crate) inbox_resync: bool,
+
     /// Should we auto unpack forwarded messages?
     pub(crate) unpack_forwards: bool,
 
@@ -278,6 +283,11 @@ impl ATMConfig {
     /// The receive-leg probe threshold, `None` when probing is off.
     pub fn receive_probe_after(&self) -> Option<Duration> {
         self.receive_probe_after
+    }
+
+    /// Whether the websocket transport acts on the mediator's resync signal.
+    pub fn inbox_resync(&self) -> bool {
+        self.inbox_resync
     }
 
     /// Whether unpack tolerates non-authoritative signatures that don't verify
@@ -457,6 +467,7 @@ pub struct ATMConfigBuilder {
     allow_invalid_signatures: bool,
     delete_unprocessable: bool,
     receive_probe_after: Option<Duration>,
+    inbox_resync: bool,
     unpack_forwards: bool,
     unpack_policy: UnpackPolicy,
     discover_features: DiscoverFeatures,
@@ -495,6 +506,7 @@ impl Default for ATMConfigBuilder {
             allow_invalid_signatures: false,
             delete_unprocessable: true,
             receive_probe_after: Some(DEFAULT_RECEIVE_PROBE_AFTER),
+            inbox_resync: true,
             unpack_forwards: true,
             unpack_policy: UnpackPolicy::default(),
             discover_features: DiscoverFeatures::default(),
@@ -680,6 +692,31 @@ impl ATMConfigBuilder {
     /// answer is consumed by the transport, not handed to the application.
     pub fn with_receive_probe(mut self, idle: Option<Duration>) -> Self {
         self.receive_probe_after = idle;
+        self
+    }
+
+    /// Collect a live push the mediator could not make. Default `true`.
+    ///
+    /// A mediator (0.52 onward) that cannot queue a live push to this socket
+    /// keeps the message in the inbox and sends an unthreaded Message Pickup
+    /// 3.0 `status` saying how many wait. Nothing pushes that message again
+    /// until live delivery is turned on afresh, so without help it waits for
+    /// the next reconnect. With this on, the websocket transport recognises
+    /// that status (authcrypted by this profile's own mediator, no `thid`,
+    /// `message_count` above zero, about this profile's inbox) and asks the
+    /// mediator to redeliver the inbox by turning live delivery off and on
+    /// again on the same socket. The waiting messages then arrive through the
+    /// ordinary inbound path, already-received ones possibly a second time
+    /// (delivery is at-least-once, as after any reconnect). Any number of
+    /// statuses are folded into one redelivery, redeliveries are at least 5 s
+    /// apart, and none is asked for while the socket is down or while the
+    /// transport's own caches are full.
+    ///
+    /// The status itself still reaches the application, as before. Turn this
+    /// off if the application asks for redelivery on that status itself, or
+    /// manages live delivery itself.
+    pub fn with_inbox_resync(mut self, enabled: bool) -> Self {
+        self.inbox_resync = enabled;
         self
     }
 
@@ -960,6 +997,7 @@ impl ATMConfigBuilder {
             allow_invalid_signatures: self.allow_invalid_signatures,
             delete_unprocessable: self.delete_unprocessable,
             receive_probe_after: self.receive_probe_after,
+            inbox_resync: self.inbox_resync,
             unpack_forwards: self.unpack_forwards,
             unpack_policy: self.unpack_policy,
             discover_features: Arc::new(RwLock::new(discover_features)),
