@@ -1,5 +1,17 @@
 # Affinidi Secrets Manager
 
+## [0.7.4] - 2026-12-13
+
+ML-KEM-1024 key-agreement secrets, behind `ml-kem`
+
+- **Added: `Secret::generate_ml_kem_1024` and `Secret::from_ml_kem_1024_bytes`**,
+  and the set-generic `generate_ml_kem` / `from_ml_kem_bytes`. As for
+  ML-KEM-768, `private_bytes` is the expanded decapsulation key (3168 bytes)
+  and the secret round-trips through its `mlkem-1024-priv` (`0x1315`)
+  multibase; the public multikey uses `mlkem-1024-pub` (`0x120d`).
+- `Secret::from_multibase` accepts an `mlkem-1024-priv` key.
+- Requires affinidi-crypto 0.5.4 and affinidi-encoding 0.2.3.
+
 ## [0.7.3] - 2026-12-13
 
 Canonical (W3C) Multikeys for ML-DSA public keys
