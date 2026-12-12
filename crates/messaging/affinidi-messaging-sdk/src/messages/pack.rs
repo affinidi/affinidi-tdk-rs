@@ -128,8 +128,9 @@ impl SharedState {
                 };
 
                 // Hybrid post-quantum authcrypt only when both DID documents
-                // opt in (an ML-KEM-768 key plus the pq-hybrid accept
-                // profile); otherwise standard DIDComm v2.1.
+                // opt in (an ML-KEM key plus the pq-hybrid accept profile);
+                // the recipient's strongest set (1024, then 768) picks the
+                // alg. Otherwise standard DIDComm v2.1.
                 #[cfg(feature = "post-quantum")]
                 let pq = pq_pairing(&recipient_doc.doc, &recipient_ka_kids)
                     .filter(|_| pq_pairing(&sender_doc.doc, &sender_ka_kids).is_some());
@@ -232,13 +233,13 @@ impl SharedState {
     }
 }
 
-/// The ML-KEM-768 key a DID document opts in to hybrid post-quantum DIDComm
-/// with, or `None` when it does not (no ML-KEM key in `keyAgreement`, or no
-/// `didcomm/v2;env=pq-hybrid` accept profile).
+/// The strongest ML-KEM key (1024, then 768) a DID document opts in to hybrid
+/// post-quantum DIDComm with, or `None` when it does not (no ML-KEM key in
+/// `keyAgreement`, or no `didcomm/v2;env=pq-hybrid` accept profile).
 #[cfg(feature = "post-quantum")]
 fn pq_pairing<'a>(
     doc: &affinidi_did_common::Document,
     ka_kids: &[&'a str],
-) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKem768PublicKey)> {
-    affinidi_did_common::key_negotiation::recipient_pq_key(doc, ka_kids)
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKemPublicKey)> {
+    affinidi_did_common::key_negotiation::recipient_ml_kem_key(doc, ka_kids)
 }

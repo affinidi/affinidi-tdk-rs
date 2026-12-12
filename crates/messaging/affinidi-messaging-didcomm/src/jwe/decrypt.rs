@@ -23,14 +23,14 @@ pub struct DecryptedJwe {
 }
 
 impl DecryptedJwe {
-    /// Whether the envelope used a hybrid post-quantum `alg`
-    /// (`ECDH-1PU+MLKEM768+A256KW` or `ECDH-ES+MLKEM768+A256KW`).
+    /// Whether the envelope used a hybrid post-quantum `alg` (ECDH-1PU or
+    /// ECDH-ES with ML-KEM-768 or ML-KEM-1024).
     pub fn is_post_quantum(&self) -> bool {
         is_post_quantum_alg(&self.header.alg)
     }
 }
 
-/// The ML-KEM-768 key id a hybrid post-quantum JWE names for `recipient_kid`
+/// The ML-KEM key id a hybrid post-quantum JWE names for `recipient_kid`
 /// (its per-recipient `pq_kid`), or `None` for a classical JWE or a recipient
 /// entry without one. Look up exactly this key and pass it to
 /// [`decrypt_bound_pq`].
@@ -113,17 +113,20 @@ pub fn decrypt_bound(
 
 /// Decrypt a JWE that may be a hybrid post-quantum envelope.
 ///
-/// Like [`decrypt_bound`], plus the recipient's ML-KEM-768 private key, used
-/// only when the JWE `alg` is `ECDH-1PU+MLKEM768+A256KW` or
-/// `ECDH-ES+MLKEM768+A256KW`. A classical JWE decrypts exactly as with
-/// [`decrypt_bound`] and the ML-KEM key is ignored. Find the key with
+/// Like [`decrypt_bound`], plus the recipient's ML-KEM private key
+/// (`MlKem768PrivateKey`, `MlKem1024PrivateKey` or `MlKemPrivateKey`), used
+/// only when the JWE `alg` is a hybrid one. A classical JWE decrypts exactly
+/// as with [`decrypt_bound`] and the ML-KEM key is ignored. Find the key with
 /// [`recipient_pq_kid`].
+///
+/// A hybrid `alg` for a different ML-KEM parameter set than the key's is
+/// refused.
 #[cfg(feature = "post-quantum")]
-pub fn decrypt_bound_pq(
+pub fn decrypt_bound_pq<K: affinidi_crypto::ml_kem::MlKemPrivate>(
     jwe_str: &str,
     recipient_kid: &str,
     recipient_private: &PrivateKeyAgreement,
-    recipient_pq: &affinidi_crypto::ml_kem::MlKem768PrivateKey,
+    recipient_pq: &K,
     sender: Option<SenderKey<'_>>,
 ) -> Result<DecryptedJwe, DIDCommError> {
     decrypt_inner(
@@ -136,7 +139,7 @@ pub fn decrypt_bound_pq(
 }
 
 #[cfg(feature = "post-quantum")]
-type PqPrivate<'a> = Option<&'a affinidi_crypto::ml_kem::MlKem768PrivateKey>;
+type PqPrivate<'a> = Option<&'a dyn affinidi_crypto::ml_kem::MlKemPrivate>;
 #[cfg(not(feature = "post-quantum"))]
 type PqPrivate<'a> = Option<&'a std::convert::Infallible>;
 
@@ -236,8 +239,8 @@ fn decrypt_inner(
             let cek = aes_kw::unwrap(&kek, &wrapped_key)?;
             (cek, false, None)
         }
-        ALG_AUTHCRYPT_PQ | ALG_ANONCRYPT_PQ => {
-            let authcrypt = header.alg == ALG_AUTHCRYPT_PQ;
+        alg if is_post_quantum_alg(alg) => {
+            let authcrypt = pq_alg_is_authcrypt(alg) == Some(true);
             let sender_binding = if authcrypt {
                 let skid = header.authcrypt_sender_kid()?.ok_or_else(|| {
                     DIDCommError::SenderKeyBinding("authcrypt header has no `skid`".into())
@@ -316,11 +319,21 @@ fn pq_unwrap(
 ) -> Result<Zeroizing<Vec<u8>>, DIDCommError> {
     use affinidi_crypto::jose::hybrid;
 
-    let recipient_pq = recipient_pq.ok_or_else(|| {
-        DIDCommError::KeyAgreement(
-            "post-quantum envelope: the recipient's ML-KEM-768 key is required".into(),
-        )
+    let (set, _) = hybrid::parse_alg(&header.alg).ok_or_else(|| {
+        DIDCommError::UnsupportedAlgorithm(format!("unsupported alg: {}", header.alg))
     })?;
+    let recipient_pq = recipient_pq.ok_or_else(|| {
+        DIDCommError::KeyAgreement(format!(
+            "post-quantum envelope: the recipient's {set} key is required"
+        ))
+    })?;
+    if recipient_pq.parameter_set() != set {
+        return Err(DIDCommError::KeyAgreement(format!(
+            "{} needs an {set} key, got an {} key",
+            header.alg,
+            recipient_pq.parameter_set()
+        )));
+    }
     let ek = recipient.ek.as_deref().ok_or_else(|| {
         DIDCommError::InvalidMessage("post-quantum recipient entry has no `ek`".into())
     })?;
@@ -342,7 +355,8 @@ fn pq_unwrap(
         .unwrap_or_default();
 
     let kek = match sender {
-        Some(sender) => hybrid::derive_recipient_key_1pu_pq(
+        Some(sender) => hybrid::derive_recipient_key_1pu_pq_for(
+            set,
             recipient_private,
             sender.public(),
             epk,
@@ -352,7 +366,8 @@ fn pq_unwrap(
             apv,
             tag,
         )?,
-        None => hybrid::derive_recipient_key_es_pq(
+        None => hybrid::derive_recipient_key_es_pq_for(
+            set,
             recipient_private,
             epk,
             &pq_secret,

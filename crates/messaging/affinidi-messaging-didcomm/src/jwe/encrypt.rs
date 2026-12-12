@@ -175,34 +175,69 @@ pub fn anoncrypt(
 }
 
 /// One recipient of a hybrid post-quantum envelope: its classical
-/// key-agreement key and its ML-KEM-768 key, each with the key id the DID
+/// key-agreement key and its ML-KEM key, each with the key id the DID
 /// document lists it under.
+///
+/// `K` is the ML-KEM public key type: [`MlKem768PublicKey`] (the default),
+/// [`MlKem1024PublicKey`], or [`MlKemPublicKey`] when the set is chosen at
+/// run time. Every recipient of one envelope must use the same set.
+///
+/// [`MlKem768PublicKey`]: affinidi_crypto::ml_kem::MlKem768PublicKey
+/// [`MlKem1024PublicKey`]: affinidi_crypto::ml_kem::MlKem1024PublicKey
+/// [`MlKemPublicKey`]: affinidi_crypto::ml_kem::MlKemPublicKey
 #[cfg(feature = "post-quantum")]
-#[derive(Clone, Copy, Debug)]
-pub struct PqRecipient<'a> {
+pub struct PqRecipient<'a, K = affinidi_crypto::ml_kem::MlKem768PublicKey> {
     /// Classical key-agreement key id (goes in the header's `kid`).
     pub kid: &'a str,
     /// Classical key-agreement public key.
     pub public: &'a PublicKeyAgreement,
-    /// ML-KEM-768 key id (goes in the header's `pq_kid`).
+    /// ML-KEM key id (goes in the header's `pq_kid`).
     pub pq_kid: &'a str,
-    /// ML-KEM-768 public key.
-    pub pq_public: &'a affinidi_crypto::ml_kem::MlKem768PublicKey,
+    /// ML-KEM public key.
+    pub pq_public: &'a K,
 }
 
-/// Encrypt for one or more recipients with hybrid post-quantum authcrypt
-/// (`ECDH-1PU+MLKEM768+A256KW`).
+// By hand: a derive would require `K: Clone + Copy`, and the key types are not
+// `Copy`; only references are held.
+#[cfg(feature = "post-quantum")]
+impl<K> Clone for PqRecipient<'_, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[cfg(feature = "post-quantum")]
+impl<K> Copy for PqRecipient<'_, K> {}
+
+#[cfg(feature = "post-quantum")]
+impl<K: std::fmt::Debug> std::fmt::Debug for PqRecipient<'_, K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqRecipient")
+            .field("kid", &self.kid)
+            .field("public", &self.public)
+            .field("pq_kid", &self.pq_kid)
+            .field("pq_public", &self.pq_public)
+            .finish()
+    }
+}
+
+/// Encrypt for one or more recipients with hybrid post-quantum authcrypt:
+/// `ECDH-1PU+MLKEM768+A256KW` or `ECDH-1PU+MLKEM1024+A256KW`, after the
+/// recipients' ML-KEM parameter set.
 ///
 /// Not part of DIDComm v2.1: only send this to recipients that advertise an
-/// ML-KEM-768 key and the `didcomm/v2;env=pq-hybrid` profile. The sender is
+/// ML-KEM key and the `didcomm/v2;env=pq-hybrid` profile. The sender is
 /// authenticated by the classical ECDH-1PU term, as in [`authcrypt`]; the
 /// content key is confidential while either the curve or ML-KEM holds.
+///
+/// Recipients with different ML-KEM parameter sets are refused: the `alg`
+/// is in the shared protected header.
 #[cfg(feature = "post-quantum")]
-pub fn authcrypt_pq(
+pub fn authcrypt_pq<K: affinidi_crypto::ml_kem::MlKemPublic>(
     plaintext: &[u8],
     sender_kid: &str,
     sender_private: &PrivateKeyAgreement,
-    recipients: &[PqRecipient<'_>],
+    recipients: &[PqRecipient<'_, K>],
 ) -> Result<String, DIDCommError> {
     if sender_kid.is_empty() {
         return Err(DIDCommError::InvalidMessage(
@@ -213,20 +248,21 @@ pub fn authcrypt_pq(
 }
 
 /// Encrypt for one or more recipients with hybrid post-quantum anoncrypt
-/// (`ECDH-ES+MLKEM768+A256KW`). See [`authcrypt_pq`] for when to use it.
+/// (`ECDH-ES+MLKEM768+A256KW` or `ECDH-ES+MLKEM1024+A256KW`). See
+/// [`authcrypt_pq`] for when to use it.
 #[cfg(feature = "post-quantum")]
-pub fn anoncrypt_pq(
+pub fn anoncrypt_pq<K: affinidi_crypto::ml_kem::MlKemPublic>(
     plaintext: &[u8],
-    recipients: &[PqRecipient<'_>],
+    recipients: &[PqRecipient<'_, K>],
 ) -> Result<String, DIDCommError> {
     encrypt_pq(plaintext, None, recipients)
 }
 
 #[cfg(feature = "post-quantum")]
-fn encrypt_pq(
+fn encrypt_pq<K: affinidi_crypto::ml_kem::MlKemPublic>(
     plaintext: &[u8],
     sender: Option<(&str, &PrivateKeyAgreement)>,
-    recipients: &[PqRecipient<'_>],
+    recipients: &[PqRecipient<'_, K>],
 ) -> Result<String, DIDCommError> {
     use affinidi_crypto::jose::hybrid;
 
@@ -234,7 +270,15 @@ fn encrypt_pq(
         .first()
         .ok_or_else(|| DIDCommError::InvalidMessage("no recipients".into()))?;
     let curve = first.public.curve();
+    let set = first.pq_public.parameter_set();
     for r in recipients {
+        if r.pq_public.parameter_set() != set {
+            return Err(DIDCommError::KeyAgreement(format!(
+                "all recipients must use the same ML-KEM parameter set; expected {set} but '{}' uses {}",
+                r.pq_kid,
+                r.pq_public.parameter_set()
+            )));
+        }
         if r.kid.is_empty() || r.pq_kid.is_empty() {
             return Err(DIDCommError::InvalidMessage(
                 "recipient KID and PQ KID must not be empty".into(),
@@ -260,9 +304,9 @@ fn encrypt_pq(
     let protected_header = ProtectedHeader {
         typ: Some("application/didcomm-encrypted+json".into()),
         alg: if sender.is_some() {
-            ALG_AUTHCRYPT_PQ
+            hybrid::authcrypt_alg(set)
         } else {
-            ALG_ANONCRYPT_PQ
+            hybrid::anoncrypt_alg(set)
         }
         .into(),
         enc: "A256CBC-HS512".into(),
@@ -282,7 +326,8 @@ fn encrypt_pq(
     for r in recipients {
         let (mlkem_ct, pq_secret) = r.pq_public.encapsulate();
         let kek = match sender {
-            Some((_, sender_private)) => hybrid::derive_sender_key_1pu_pq(
+            Some((_, sender_private)) => hybrid::derive_sender_key_1pu_pq_for(
+                set,
                 &ephemeral,
                 sender_private,
                 r.public,
@@ -292,8 +337,8 @@ fn encrypt_pq(
                 &apv_raw,
                 &tag,
             )?,
-            None => hybrid::derive_sender_key_es_pq(
-                &ephemeral, r.public, &pq_secret, &mlkem_ct, apu_raw, &apv_raw,
+            None => hybrid::derive_sender_key_es_pq_for(
+                set, &ephemeral, r.public, &pq_secret, &mlkem_ct, apu_raw, &apv_raw,
             )?,
         };
         let wrapped = aes_kw::wrap(&kek, cek.as_slice())?;

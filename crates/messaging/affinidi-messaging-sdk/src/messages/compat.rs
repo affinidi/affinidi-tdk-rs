@@ -47,8 +47,8 @@ pub struct UnpackMetadata {
     #[serde(default)]
     pub unverified_signers: Vec<String>,
     /// `true` when every encryption layer of the message used the opt-in
-    /// hybrid post-quantum envelope (`ECDH-1PU+MLKEM768+A256KW` or
-    /// `ECDH-ES+MLKEM768+A256KW`). `false` for unencrypted messages and for
+    /// hybrid post-quantum envelope (`ECDH-1PU+MLKEM{768,1024}+A256KW` or
+    /// `ECDH-ES+MLKEM{768,1024}+A256KW`). `false` for unencrypted messages and for
     /// standard DIDComm v2.1 encryption.
     #[serde(default)]
     pub post_quantum: bool,

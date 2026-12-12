@@ -25,9 +25,25 @@ pub const ALG_ANONCRYPT_PQ: &str = "ECDH-ES+MLKEM768+A256KW";
 /// endpoint opens hybrid post-quantum envelopes.
 pub const PQ_HYBRID_PROFILE: &str = "didcomm/v2;env=pq-hybrid";
 
+/// JOSE `alg` for hybrid post-quantum authcrypt with ML-KEM-1024 (the CNSA
+/// 2.0 parameter set). Same extension and opt-in as [`ALG_AUTHCRYPT_PQ`].
+pub const ALG_AUTHCRYPT_PQ_1024: &str = "ECDH-1PU+MLKEM1024+A256KW";
+/// JOSE `alg` for hybrid post-quantum anoncrypt with ML-KEM-1024.
+pub const ALG_ANONCRYPT_PQ_1024: &str = "ECDH-ES+MLKEM1024+A256KW";
+
 /// Whether `alg` is one of the hybrid post-quantum key-management algorithms.
 pub fn is_post_quantum_alg(alg: &str) -> bool {
-    alg == ALG_AUTHCRYPT_PQ || alg == ALG_ANONCRYPT_PQ
+    pq_alg_is_authcrypt(alg).is_some()
+}
+
+/// `Some(true)` for a hybrid authcrypt `alg`, `Some(false)` for a hybrid
+/// anoncrypt one, `None` otherwise.
+pub(crate) fn pq_alg_is_authcrypt(alg: &str) -> Option<bool> {
+    match alg {
+        ALG_AUTHCRYPT_PQ | ALG_AUTHCRYPT_PQ_1024 => Some(true),
+        ALG_ANONCRYPT_PQ | ALG_ANONCRYPT_PQ_1024 => Some(false),
+        _ => None,
+    }
 }
 
 /// JWE in JSON Serialization (General form).
@@ -88,7 +104,7 @@ impl ProtectedHeader {
     /// header where they differ names two senders and is refused with
     /// [`DIDCommError::SenderKeyBinding`].
     pub fn authcrypt_sender_kid(&self) -> Result<Option<&str>, DIDCommError> {
-        if self.alg != ALG_AUTHCRYPT && self.alg != ALG_AUTHCRYPT_PQ {
+        if self.alg != ALG_AUTHCRYPT && pq_alg_is_authcrypt(&self.alg) != Some(true) {
             return Ok(None);
         }
         let skid = self.skid.as_deref().ok_or_else(|| {
