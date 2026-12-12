@@ -1795,6 +1795,26 @@ impl WebSocketTransport {
             Ok(ws) => ws,
             Err(e) => {
                 error!("Error creating websocket connection: {:?}", e);
+                // A 401 at the upgrade means the mediator no longer honours
+                // the cached access token (it lost its sessions, say). Drop
+                // the pair's tokens so the next attempt authenticates afresh
+                // instead of retrying a dead token until it is due for
+                // refresh (#1193). The auth task handles commands in order, so
+                // this lands before the next attempt's `authenticate`.
+                if upgrade_refused_unauthorized(&e)
+                    && let Ok((profile_did, mediator_did)) = self.profile.dids()
+                {
+                    warn!(
+                        "Mediator {mediator_did} refused the websocket upgrade with 401; \
+                         dropping cached tokens to re-authenticate"
+                    );
+                    self.access_expires_at = None;
+                    self.shared
+                        .tdk_common
+                        .authentication()
+                        .invalidate(profile_did.to_string(), mediator_did.to_string())
+                        .await;
+                }
                 self.backoff_delay();
                 if let Some(retry_after) = e.http_status().and_then(|s| s.retry_after_secs) {
                     self.connect_delay = honour_retry_after(self.connect_delay, retry_after);
@@ -2026,6 +2046,12 @@ fn escalate_delay(current: u8) -> u8 {
     }
 }
 
+/// The mediator refused the websocket upgrade with HTTP 401: the access token
+/// the socket carried is no longer accepted.
+fn upgrade_refused_unauthorized(err: &ATMError) -> bool {
+    matches!(err, ATMError::HttpStatus(_)) && err.http_status().is_some_and(|s| s.status == 401)
+}
+
 /// Never reconnect sooner than a refusing server's `Retry-After` asked, within
 /// the backoff's 60s cap. A shorter wait is a reconnect the limiter is certain
 /// to refuse again, and each one spends another token of the client's quota.
@@ -2080,6 +2106,53 @@ fn deliver_packed(skip_unpack: bool, message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mediator that answers the upgrade with 401 is recognised, so the
+    /// transport drops its cached tokens before the next attempt (#1193).
+    /// Other refusals keep the cached token.
+    #[tokio::test]
+    async fn a_401_upgrade_is_recognised_as_a_dead_token() {
+        async fn refuse_with(status_line: &'static str) -> ATMError {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await;
+            });
+            let uri: Uri = format!("ws://127.0.0.1:{port}/ws").parse().unwrap();
+            let request =
+                ClientRequestBuilder::new(uri).with_header("Authorization", "Bearer dead-token");
+            match super::super::proxy::connect_websocket(request, "127.0.0.1", port, None).await {
+                Err(e) => e,
+                Ok(_) => panic!("the upgrade should be refused"),
+            }
+        }
+
+        let unauthorized = refuse_with("HTTP/1.1 401 Unauthorized").await;
+        assert!(
+            upgrade_refused_unauthorized(&unauthorized),
+            "{unauthorized:?}"
+        );
+
+        for status_line in ["HTTP/1.1 429 Too Many Requests", "HTTP/1.1 403 Forbidden"] {
+            let other = refuse_with(status_line).await;
+            assert!(
+                !upgrade_refused_unauthorized(&other),
+                "{status_line}: {other:?}"
+            );
+        }
+        assert!(!upgrade_refused_unauthorized(&ATMError::TransportError(
+            "connection refused".into()
+        )));
+    }
 
     #[test]
     fn retry_after_is_a_floor_on_the_reconnect_delay() {
