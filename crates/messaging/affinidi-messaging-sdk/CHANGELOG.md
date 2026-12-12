@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.54.6] - 2026-12-12
+
+The websocket transport collects a live push the mediator could not make
+
+- **Behaviour change (R3.6).** A mediator (affinidi-messaging-mediator 0.52
+  onward) that cannot queue a live push to a connected socket keeps the
+  message in the inbox and sends the socket an unthreaded Message Pickup 3.0
+  `status` (`recipient_did`, `message_count`, `live_delivery`), at most one
+  every 5 s. Nothing pushed that message again until the next reconnect: the
+  SDK handed the status to the application, and the mediator redelivers the
+  stored inbox only when live delivery turns on (a `true` on a socket that is
+  already live is ignored). The transport now recognises this resync signal
+  and asks the mediator to redeliver the inbox itself, by turning live
+  delivery off and on again on the same socket. The waiting messages arrive
+  through the ordinary inbound path, so no application code is needed.
+- **What counts as the signal.** A `status` with no `thid`, authcrypted by
+  this profile's own mediator (the transport-authenticated sender key, compared
+  as a DID without the fragment; the plaintext `from` is not trusted), with
+  `message_count` above zero and `recipient_did` absent or this profile's DID.
+  Anything else is left alone. The count is only a hint.
+- **Bounded.** Any number of signals before the transport acts are one
+  redelivery, and redeliveries are at least 5 s apart (the mediator's own
+  floor). None is asked for while the socket is down (the reconnect
+  redelivers anyway), while the transport's own caches are full (the
+  congestion is local, and re-pushing would make it worse), on a transport
+  started with `skip_toggle_live_delivery`, or with `skip_unpack_messages`
+  (frames are not unpacked there, so the signal cannot be authenticated).
+- **At-least-once, as after a reconnect.** A message the application already
+  has but has not deleted may arrive again. Deletion stays the application's,
+  as for any live message (R1.7).
+- **The status still reaches the application**, as before, so applications
+  that handle it keep working. An application that asks for redelivery on
+  that status itself, or manages live delivery itself, can turn the new
+  behaviour off with `ATMConfigBuilder::with_inbox_resync(false)`.
+- The mediator's threaded answers to the two live-delivery changes are
+  consumed by the transport, as the receive-leg probe's answers already were.
+- **Added:** `ATMConfigBuilder::with_inbox_resync`, `ATMConfig::inbox_resync`,
+  and `ReceiveHealth::resync_redeliveries` (how many redeliveries the signal
+  caused).
+- No wire change and no new dependency. A mediator older than 0.52 never
+  sends the signal, so nothing changes against one.
+
 ## [0.54.5] - 2026-12-11
 
 `unpack` verifies ML-DSA-44 and ML-DSA-87 signers as well as ML-DSA-65
