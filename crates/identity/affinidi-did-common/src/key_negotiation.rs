@@ -262,12 +262,33 @@ pub fn advertises_pq_hybrid(doc: &Document) -> bool {
 /// is an ML-KEM-768 public key, with the key decoded and validated.
 ///
 /// Keys that fail to decode or validate are skipped, as undecodable classical
-/// keys are in [`select_anoncrypt_key`].
+/// keys are in [`select_anoncrypt_key`]. [`select_ml_kem_key`] does the same
+/// for any parameter set.
 #[cfg(feature = "post-quantum")]
 pub fn select_pq_key<'a>(
     doc: &Document,
     recipient_ka_kids: &[&'a str],
 ) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKem768PublicKey)> {
+    use affinidi_crypto::ml_kem::MlKemPublicKey;
+    match select_ml_kem_key(
+        doc,
+        recipient_ka_kids,
+        affinidi_crypto::ml_kem::ParameterSet::MlKem768,
+    )? {
+        (kid, MlKemPublicKey::MlKem768(pk)) => Some((kid, pk)),
+        _ => None,
+    }
+}
+
+/// The first `keyAgreement` key in `recipient_ka_kids` (document order) that
+/// is an ML-KEM public key of `set`, decoded and validated. Keys that fail to
+/// decode or validate are skipped.
+#[cfg(feature = "post-quantum")]
+pub fn select_ml_kem_key<'a>(
+    doc: &Document,
+    recipient_ka_kids: &[&'a str],
+    set: affinidi_crypto::ml_kem::ParameterSet,
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKemPublicKey)> {
     recipient_ka_kids.iter().copied().find_map(|kid| {
         let vm = doc
             .key_agreement
@@ -280,10 +301,10 @@ pub fn select_pq_key<'a>(
             })
             .or_else(|| doc.get_verification_method(kid))?;
         let (codec, bytes) = vm.decode_public_key().ok()?;
-        if codec != affinidi_encoding::ML_KEM_768_PUB {
+        if codec != set.public_codec() {
             return None;
         }
-        affinidi_crypto::ml_kem::MlKem768PublicKey::from_bytes(&bytes)
+        affinidi_crypto::ml_kem::MlKemPublicKey::from_bytes(set, &bytes)
             .ok()
             .map(|pk| (kid, pk))
     })
@@ -293,6 +314,8 @@ pub fn select_pq_key<'a>(
 /// to the hybrid post-quantum envelope: it lists an ML-KEM-768 key under
 /// `keyAgreement` **and** a `DIDCommMessaging` service accepts
 /// [`PQ_HYBRID_PROFILE`]. `None` means "use standard DIDComm v2.1".
+///
+/// Considers ML-KEM-768 only; [`recipient_ml_kem_key`] prefers ML-KEM-1024.
 #[cfg(feature = "post-quantum")]
 pub fn recipient_pq_key<'a>(
     doc: &Document,
@@ -302,6 +325,24 @@ pub fn recipient_pq_key<'a>(
         return None;
     }
     select_pq_key(doc, recipient_ka_kids)
+}
+
+/// The recipient's strongest ML-KEM key, if and only if its DID document
+/// opts in to the hybrid post-quantum envelope ([`PQ_HYBRID_PROFILE`] on a
+/// `DIDCommMessaging` service). ML-KEM-1024 is preferred over ML-KEM-768
+/// ([`ParameterSet::ALL`](affinidi_crypto::ml_kem::ParameterSet::ALL) order),
+/// whatever the document order. `None` means "use standard DIDComm v2.1".
+#[cfg(feature = "post-quantum")]
+pub fn recipient_ml_kem_key<'a>(
+    doc: &Document,
+    recipient_ka_kids: &[&'a str],
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKemPublicKey)> {
+    if !advertises_pq_hybrid(doc) {
+        return None;
+    }
+    affinidi_crypto::ml_kem::ParameterSet::ALL
+        .into_iter()
+        .find_map(|set| select_ml_kem_key(doc, recipient_ka_kids, set))
 }
 
 /// Deduplicate curves preserving first-seen order, for stable, readable
@@ -546,10 +587,103 @@ mod tests {
     #[cfg(feature = "post-quantum")]
     mod post_quantum {
         use super::*;
-        use affinidi_crypto::ml_kem::MlKem768PrivateKey;
+        use affinidi_crypto::ml_kem::{
+            MlKem768PrivateKey, MlKem1024PrivateKey, MlKemPublic, ParameterSet,
+        };
 
         const X: &str = "did:web:example#x25519";
         const PQ: &str = "did:web:example#mlkem768";
+        const PQ1024: &str = "did:web:example#mlkem1024";
+
+        fn mlkem1024_vm(kid: &str, bytes: &[u8]) -> Value {
+            json!({
+                "id": kid,
+                "type": "Multikey",
+                "controller": "did:web:example",
+                "publicKeyMultibase":
+                    affinidi_encoding::encode_multikey(affinidi_encoding::ML_KEM_1024_PUB, bytes),
+            })
+        }
+
+        fn doc_with(vms: Vec<Value>, accept: &[&str]) -> Document {
+            serde_json::from_value(json!({
+                "id": "did:web:example",
+                "keyAgreement": vms,
+                "service": [didcomm_service(accept)],
+            }))
+            .unwrap()
+        }
+
+        #[test]
+        fn parses_an_ml_kem_1024_key_agreement_multikey() {
+            let pk = MlKem1024PrivateKey::generate().public_key().to_bytes();
+            let d = doc_with(
+                vec![ka_vm(X, Curve::X25519), mlkem1024_vm(PQ1024, &pk)],
+                &[],
+            );
+            let vm = d
+                .key_agreement
+                .iter()
+                .find_map(|ka| match ka {
+                    VerificationRelationship::VerificationMethod(vm)
+                        if vm.id.as_str() == PQ1024 =>
+                    {
+                        Some(vm.as_ref())
+                    }
+                    _ => None,
+                })
+                .expect("listed under keyAgreement");
+            let (codec, bytes) = vm.decode_public_key().unwrap();
+            assert_eq!(codec, affinidi_encoding::ML_KEM_1024_PUB);
+            assert_eq!(bytes, pk);
+            let (kid, key) = select_ml_kem_key(&d, &[X, PQ1024], ParameterSet::MlKem1024).unwrap();
+            assert_eq!((kid, key.to_bytes()), (PQ1024, pk));
+            // Not a 768 key, and never a classical one.
+            assert!(select_pq_key(&d, &[X, PQ1024]).is_none());
+            let (kid, _) =
+                select_anoncrypt_key(&d, &[PQ1024, X], &DEFAULT_CURVE_PREFERENCE).unwrap();
+            assert_eq!(kid, X);
+        }
+
+        #[test]
+        fn recipient_ml_kem_key_prefers_1024_over_768() {
+            let k768 = MlKem768PrivateKey::generate().public_key().to_bytes();
+            let k1024 = MlKem1024PrivateKey::generate().public_key().to_bytes();
+            // 768 listed first: document order does not beat the preference.
+            let both = doc_with(
+                vec![
+                    ka_vm(X, Curve::X25519),
+                    mlkem_vm(PQ, &k768),
+                    mlkem1024_vm(PQ1024, &k1024),
+                ],
+                &[PQ_HYBRID_PROFILE],
+            );
+            let (kid, key) = recipient_ml_kem_key(&both, &[X, PQ, PQ1024]).unwrap();
+            assert_eq!(
+                (kid, key.parameter_set()),
+                (PQ1024, ParameterSet::MlKem1024)
+            );
+            // The 768-only API still returns the 768 key.
+            assert_eq!(recipient_pq_key(&both, &[X, PQ, PQ1024]).unwrap().0, PQ);
+
+            let only768 = doc_with(
+                vec![ka_vm(X, Curve::X25519), mlkem_vm(PQ, &k768)],
+                &[PQ_HYBRID_PROFILE],
+            );
+            let (kid, key) = recipient_ml_kem_key(&only768, &[X, PQ]).unwrap();
+            assert_eq!((kid, key.parameter_set()), (PQ, ParameterSet::MlKem768));
+
+            // An invalid 1024 key falls back to the valid 768 one.
+            let bad1024 = doc_with(
+                vec![mlkem_vm(PQ, &k768), mlkem1024_vm(PQ1024, &[0xff; 1568])],
+                &[PQ_HYBRID_PROFILE],
+            );
+            assert_eq!(recipient_ml_kem_key(&bad1024, &[PQ, PQ1024]).unwrap().0, PQ);
+
+            // No profile: classical.
+            let no_profile = doc_with(vec![mlkem1024_vm(PQ1024, &k1024)], &["didcomm/v2"]);
+            assert!(recipient_ml_kem_key(&no_profile, &[PQ1024]).is_none());
+        }
 
         fn mlkem_vm(kid: &str, bytes: &[u8]) -> Value {
             json!({

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.4] - 2026-12-12
+
+ML-KEM-1024 keyAgreement keys are selected for the hybrid envelope, preferred over ML-KEM-768
+
+- **Added, behind `post-quantum`: `select_ml_kem_key`**, the first
+  `keyAgreement` key of a given ML-KEM parameter set (decoded and validated),
+  and **`recipient_ml_kem_key`**, the recipient's strongest ML-KEM key when
+  its document advertises the `didcomm/v2;env=pq-hybrid` profile:
+  ML-KEM-1024 before ML-KEM-768, whatever the document order. An invalid
+  1024 key falls back to a valid 768 one.
+- `select_pq_key` and `recipient_pq_key` are unchanged and still consider
+  ML-KEM-768 only.
+- An ML-KEM-1024 `Multikey` (`mlkem-1024-pub`) in `keyAgreement` parses and
+  is never picked by classical negotiation.
+
 ## [0.6.3] - 2026-12-11
 
 ML-DSA did:key and did:peer:0 resolve; an ML-DSA did:peer:2 key under `E` is refused
