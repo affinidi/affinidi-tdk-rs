@@ -1,5 +1,38 @@
 # Affinidi TSP Changelog
 
+## [0.6.1] - 2026-12-11
+
+`DidVidResolver` reads a VID's ML-DSA-65 signing key from its DID document (`pq`)
+
+- **Added, behind `pq` (with the default `did-resolver`):
+  `DidVidResolver::ml_dsa_65_signing_key`** and the `MlDsa65VerifyingKey`
+  alias. `resolve_did` now also reads the first ML-DSA-65 key (multicodec
+  `0x1211`, as a Multikey or an RFC 9964 AKP `publicKeyJwk`) in the
+  document's `authentication`, from the same document as the Ed25519 key, and
+  the new method serves it from the same cache entry: `Ok(None)` when the
+  document publishes none, `VidNotFound` before `resolve_did` and after
+  `refresh` or `invalidate` evicted the VID. That is the key
+  `message::direct::VerifyingKey::MlDsa65` verifies against (Rev 3 §8.1).
+- **Only ML-DSA-65 is a TSP signing key.** §8.1 and the `1AAQ` signature code
+  bind ML-DSA-65 alone, so ML-DSA-44 and ML-DSA-87 keys in the document are
+  never returned. An ML-DSA-65 key of the wrong length fails `resolve_did`
+  rather than being skipped. Without `pq`, resolution is unchanged.
+- `ResolvedVid` is unchanged (no new field, so no break for code that builds
+  one), and still needs an Ed25519 authentication key: a document publishing
+  ML-DSA-65 alone is refused, now with an error that says so. Carrying a VID's
+  signature key type in `ResolvedVid` is the remaining model change
+  (`docs/tsp/post-quantum.md`).
+- **Fixed: a `refresh` racing an in-flight `resolve_did` no longer leaves the
+  evicted key state cached.** `resolve_did` cached its answer unconditionally,
+  so a fetch that started before `refresh` evicted the VID wrote the
+  distrusted state back afterwards, with no `completed_refresh` signal.
+  It now checks, under the cache lock that `refresh` holds for the whole
+  eviction, whether the VID was evicted during the fetch. If it was, it
+  fetches again from the provenance chain (at most three times, then
+  `DidResolution`).
+- `pq` turns on affinidi-did-common's `ml-dsa` feature (for AKP
+  `publicKeyJwk`s); requires affinidi-did-common 0.6.2.
+
 ## [0.6.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-did-resolver-cache-sdk's `DIDCacheClient` and affinidi-did-common's types appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.

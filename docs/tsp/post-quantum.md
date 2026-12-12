@@ -69,7 +69,15 @@ be wrong on the wire:
 `encryption_key` are `[u8; 32]`, and an ML-DSA-65 verifying key is 1952 bytes
 and a hybrid encryption key 1216. So:
 
-- No resolver produces a post-quantum VID, and no store holds one.
+- `DidVidResolver` reads a VID's ML-DSA-65 key beside its `ResolvedVid`
+  (`ml_dsa_65_signing_key`, from 0.6.1): the first ML-DSA-65 key (multicodec
+  `0x1211`, Multikey or AKP `publicKeyJwk`) in `authentication`. ML-DSA-44 and
+  ML-DSA-87 keys are never taken, since §8.1 and `1AAQ` bind ML-DSA-65 only. A
+  document must still publish an Ed25519 key too, because `ResolvedVid`
+  requires one; carrying the VID's signature key type in `ResolvedVid` itself
+  is a breaking change left for the release that wires the receive path.
+- No resolver produces a hybrid encryption key, and no store holds a
+  post-quantum key.
 - The SDK and the mediator cannot send or receive one.
 - `pack_pq` is direct messages only — no hops, no padding, no referral. Those
   live in the payload frame, which is identical across key types, so widening it

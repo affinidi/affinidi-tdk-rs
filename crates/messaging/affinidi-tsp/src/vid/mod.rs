@@ -7,6 +7,8 @@ pub mod resolver;
 
 #[cfg(feature = "did-resolver")]
 pub mod did_resolver;
+#[cfg(all(feature = "did-resolver", feature = "pq"))]
+pub use did_resolver::MlDsa65VerifyingKey;
 #[cfg(feature = "did-resolver")]
 pub use did_resolver::{DidVidResolver, TSP_SERVICE_TYPE};
 

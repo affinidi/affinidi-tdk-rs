@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
