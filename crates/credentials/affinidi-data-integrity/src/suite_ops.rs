@@ -29,7 +29,12 @@ pub use affinidi_rdf_encoding::rdfc1::HashAlgorithm;
 /// The cryptosuite's specification fixes it: the EdDSA, ECDSA and earlier
 /// suites use base58btc (`z`); W3C Quantum-Resistant Cryptosuites v1.0 says
 /// its `proofValue` MUST be "encoded using the base-64-url-nopad header and
-/// alphabet" (`u`). Verification decodes either.
+/// alphabet" (`u`), for its `mldsa44-*` and `mldsa65-*` suites alike.
+///
+/// This governs signing only. Verification decodes `proofValue` by its
+/// multibase header, whatever the suite, so a `u` proof from another
+/// implementation and a `z` `mldsa44-*` proof signed by 0.10.1 or earlier
+/// (before those suites moved to `u`) both verify.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProofValueEncoding {
@@ -259,8 +264,15 @@ impl CryptoSuiteOps for Bbs2023 {
 }
 
 // ---------------------------------------------------------------------
-// ML-DSA-44 (FIPS 204)
+// ML-DSA-44 (FIPS 204) — W3C Quantum-Resistant Cryptosuites v1.0
 // ---------------------------------------------------------------------
+//
+// The spec's `proofValue` is multibase base64url-no-pad (`u`) for every
+// suite it defines, ML-DSA-44's included (§ "DataIntegrityProof"; the
+// `signed-mldsa44-jcs-2024.json` vector's `proofValue` starts with `u`).
+// 0.10.1 and earlier signed these suites base58btc (`z`). Verification
+// decodes `proofValue` by its multibase header, so those proofs still
+// verify, and must keep verifying: they are already in circulation.
 
 #[cfg(feature = "ml-dsa")]
 /// `mldsa44-jcs-2024` — ML-DSA-44 signatures over JCS-canonicalized documents.
@@ -294,6 +306,9 @@ impl CryptoSuiteOps for MlDsa44Jcs2024 {
     fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
         ml_dsa_44_verify(CryptoSuite::MlDsa44Jcs2024, key, data, sig)
     }
+    fn proof_value_encoding(&self) -> ProofValueEncoding {
+        ProofValueEncoding::Base64UrlNoPad
+    }
 }
 
 #[cfg(feature = "ml-dsa")]
@@ -309,6 +324,9 @@ impl CryptoSuiteOps for MlDsa44Rdfc2024 {
     }
     fn verify(&self, key: &[u8], data: &[u8], sig: &[u8]) -> Result<(), DataIntegrityError> {
         ml_dsa_44_verify(CryptoSuite::MlDsa44Rdfc2024, key, data, sig)
+    }
+    fn proof_value_encoding(&self) -> ProofValueEncoding {
+        ProofValueEncoding::Base64UrlNoPad
     }
 }
 
@@ -399,8 +417,9 @@ impl CryptoSuiteOps for MlDsa65Rdfc2024 {
 /// Experimental and not defined by W3C Quantum-Resistant Cryptosuites v1.0,
 /// whose ML-DSA-87 rows are commented out of the draft: the name follows that
 /// spec's pattern and the hash its Table 3 (category 5 → SHA-512).
-/// `proofValue` is base58btc (`z`) like this crate's other suites, not the
-/// draft's base64url (`u`).
+/// `proofValue` is base58btc (`z`), as this suite has signed since it was
+/// added, not the draft's base64url (`u`): the suite is TDK-defined, so
+/// changing its encoding would gain no interoperability.
 pub struct MlDsa87Jcs2024;
 
 #[cfg(feature = "ml-dsa")]

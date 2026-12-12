@@ -122,6 +122,9 @@ fn mldsa65_jcs_2024_spec_vector() {
 #[test]
 fn mldsa44_jcs_2024_spec_vector() {
     let (doc, proof) = signed("signed-mldsa44-jcs-2024.json");
+    // The specification's ML-DSA-44 `proofValue` is base64url (`u`), the
+    // encoding this crate's ML-DSA-44 suites sign since 0.10.2.
+    proof_value_bytes(&proof);
     let expected = json_fixture("hashing-combined.json")["mldsa44-jcs-2024"]
         .as_str()
         .unwrap()

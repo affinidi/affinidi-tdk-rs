@@ -35,3 +35,13 @@ the PR.
 
 Nothing else influences the signature because all supported suites use
 deterministic signing.
+
+## `legacy-base58btc/`
+
+The `mldsa44-jcs-2024` and `mldsa44-rdfc-2024` fixtures exactly as 0.10.1
+signed them, with a base58btc (`z`) `proofValue`. From 0.10.2 these suites
+sign base64url-no-pad (`u`), as W3C Quantum-Resistant Cryptosuites v1.0
+specifies, and the top-level fixtures were regenerated. The legacy files are
+kept unchanged: `tests/mldsa44_proof_value_encoding.rs` checks that proofs
+already issued in the old encoding still verify. They sit in a subdirectory
+so `fixtures.rs` does not re-sign them.
