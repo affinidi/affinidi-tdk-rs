@@ -1,5 +1,41 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.10.4] - 2026-12-12
+
+security: the size guard leaves one ML-DSA key per DID uncounted, not twelve, and the cache is bounded in bytes
+
+- **Fixed (security, denial of service): one ML-DSA key per DID.** With the
+  `ml-dsa` feature, 0.10.3 left every ML-DSA-shaped signing key of a
+  `did:peer:2` uncounted, up to `max_did_parts`. Any 2592 bytes are a valid
+  ML-DSA-87 public key, so anyone could mint unlimited distinct DIDs of eleven
+  keys (about 39 KB, 32 bytes of it counted), each costing about 50 ms of
+  base58 decoding and caching as a document of about 1.8 MB, before any
+  signature was checked. The guard now leaves at most one key uncounted: the
+  multikey of a `did:key` / `did:peer:0` (and the same multikey as its
+  fragment), or the first ML-DSA key under purpose `V` of a `did:peer:2`.
+  Every other ML-DSA key counts in full, so a `did:peer:2` with two is refused
+  as oversized.
+- **Changed: an ML-DSA key under `A`, `I` or `D` of a `did:peer:2` counts
+  against the size limit** (0.10.3 exempted it), so at the default limit such
+  a DID is refused. Put the ML-DSA key under `V`.
+- **Changed: the part-count limit is checked before the DID is parsed**, with
+  the size limit, so neither costs a base58 decode. The uncounted key is
+  decoded once, by the parse, which accepts a key only at its codec's fixed
+  length (only ML-DSA keys have ML-DSA multikey lengths, which a test over
+  every codec holds); 0.10.3 decoded it a second time to check its codec.
+- **Added: the document cache is bounded in bytes** as well as entries:
+  `DIDCacheConfigBuilder::with_cache_max_bytes` (default 32 MiB,
+  `config::DEFAULT_CACHE_MAX_BYTES`). Each document weighs one unit per
+  `cache_max_bytes / cache_capacity` bytes of its JSON serialisation, at least
+  one; whichever bound is reached first evicts. A document larger than the
+  whole budget is returned but not cached. A budget below
+  `config::MIN_CACHE_MAX_BYTES` (256 KiB, room for the largest admitted
+  document) is raised to it, and a `cache_capacity` of 0 is raised to 1, at
+  `build()`; there is no maximum (the budget is the operator's). At the default guard settings the
+  largest locally resolved document is about 190 KB. The cache returned by
+  `get_cache()` is now weighed: `weighted_size()` reports weight, not entries
+  (`entry_count()` is unchanged).
+
 ## [0.10.3] - 2026-12-11
 
 new `ml-dsa` feature: ML-DSA did:key and did:peer resolve under the default size limit

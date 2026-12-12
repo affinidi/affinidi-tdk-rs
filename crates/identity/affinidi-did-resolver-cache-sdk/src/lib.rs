@@ -287,6 +287,38 @@ impl std::fmt::Display for DidShortcut {
     }
 }
 
+/// How many bytes of document one unit of cache weight stands for: the byte
+/// budget shared out over the entry capacity, so an entry of average size for
+/// the budget weighs one.
+fn cache_weight_unit(capacity: u32, max_bytes: u64) -> u64 {
+    (max_bytes / u64::from(capacity.max(1))).max(1)
+}
+
+/// The approximate size of a document: the length of its JSON serialisation,
+/// counted without building it.
+fn document_size(doc: &Document) -> u64 {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Serialising a `Document` to a writer that cannot fail does not fail;
+    // were it to, the count so far still weighs the entry.
+    let _ = serde_json::to_writer(&mut count, doc);
+    count.0
+}
+
+/// A document's weight in the cache: one per `unit` bytes, at least one.
+fn document_weight(doc: &Document, unit: u64) -> u32 {
+    u32::try_from(document_size(doc).div_ceil(unit).max(1)).unwrap_or(u32::MAX)
+}
+
 /// Per-entry expiry policy for the DID document cache.
 ///
 /// - **Immutable methods** (key, peer, jwk, ethr, pkh): no expiry — entries
@@ -647,30 +679,21 @@ impl DIDCacheClient {
         &self,
         did: &str,
     ) -> Result<ResolveResponse, DIDCacheError> {
-        // Size guard before any parsing. With the `ml-dsa` feature an ML-DSA
-        // public key the DID carries does not count (see `did_size`).
-        let limit = self.config.max_did_size_in_bytes;
-        let measured = did_size::measure(did, self.config.max_did_parts);
-        if measured.counted > limit {
-            return Err(did_size::too_large(did.len(), limit));
-        }
+        // Size and part-count guards, on the raw string before any decode or
+        // parse. With the `ml-dsa` feature one ML-DSA public key the DID
+        // carries does not count (see `did_size`).
+        did_size::check(
+            did,
+            self.config.max_did_size_in_bytes,
+            self.config.max_did_parts,
+        )?;
 
-        // Parse the DID string (validates "did:method:specific-id" format)
+        // Parse the DID string (validates "did:method:specific-id" format).
+        // This decodes each key once, and is what confirms that a key the
+        // size guard left uncounted is an ML-DSA key.
         let parsed_did: DID = did
             .parse()
             .map_err(|e| DIDCacheError::DIDError(format!("Failed to parse DID: {e}")))?;
-        measured.confirm(did, limit)?;
-
-        // Check max parts in the method-specific-id
-        let method_specific_id = parsed_did.method_specific_id();
-        let key_parts: Vec<&str> = method_specific_id.split('.').collect();
-        if key_parts.len() > self.config.max_did_parts {
-            return Err(DIDCacheError::DIDError(format!(
-                "The total number of keys and/or services must be less than or equal to {}, but {} were found.",
-                self.config.max_did_parts,
-                key_parts.len()
-            )));
-        }
 
         // Map the parsed method onto the cache's method tag. An unknown method is
         // tagged `OTHER` (rather than rejected) so a registered custom resolver
@@ -841,6 +864,10 @@ impl DIDCacheClient {
     /// If you want to interact directly with the DID Document cache
     /// This will return a clone of the cache (the clone is cheap, and the cache is shared)
     /// For example, accessing cache statistics or manually inserting a DID Document
+    ///
+    /// The cache is weighed (see
+    /// [`with_cache_max_bytes`](config::DIDCacheConfigBuilder::with_cache_max_bytes)):
+    /// `entry_count` counts documents, `weighted_size` their weight.
     pub fn get_cache(&self) -> Cache<[u64; 2], Document> {
         self.cache.clone()
     }
@@ -945,8 +972,18 @@ impl DIDCacheClient {
         // Create the cache with per-entry expiry:
         // - Immutable DID methods (key, peer, jwk, ethr, pkh) → no TTL (evicted only by capacity)
         // - Mutable DID methods (web, webvh, cheqd, scid, ebsi) → expire after cache_ttl seconds
+        //
+        // Bounded by entry count and by bytes at once, through moka's one
+        // weighted capacity: an entry weighs one per `unit` bytes of its
+        // document, at least one, against a capacity of `cache_capacity`.
+        // Every entry weighs at least one, so there are at most
+        // `cache_capacity` of them, and the weights sum to at least the bytes
+        // over `unit`, so the documents total at most
+        // `cache_capacity × unit ≤ cache_max_bytes`.
+        let unit = cache_weight_unit(config.cache_capacity, config.cache_max_bytes);
         let cache = Cache::builder()
             .max_capacity(config.cache_capacity.into())
+            .weigher(move |_key, doc: &Document| document_weight(doc, unit))
             .expire_after(DIDExpiry {
                 mutable_ttl: Duration::from_secs(config.cache_ttl.into()),
             })
@@ -1509,6 +1546,88 @@ mod tests {
         assert!(err.contains("exceeds the limit"), "got: {err}");
     }
 
+    /// One ML-DSA key per DID: a did:peer:2 with a second ML-DSA key, under
+    /// any signing purpose, is refused as oversized by the guard, before the
+    /// parse decodes anything. 0.10.3 left up to `max_did_parts` of them
+    /// uncounted.
+    #[cfg(feature = "ml-dsa")]
+    #[tokio::test]
+    async fn a_did_peer_2_with_two_ml_dsa_keys_is_refused_before_decoding() {
+        let client = basic_local_client().await;
+        let x25519 = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        let key =
+            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_44_PUB, &[9u8; 1312]);
+        for second in ["V", "A", "I", "D"] {
+            let did = format!("did:peer:2.V{key}.{second}{key}.E{x25519}");
+            let err = client.resolve(&did).await.unwrap_err().to_string();
+            assert!(err.contains("exceeds the limit"), "got: {err}");
+        }
+
+        // Refused by the guard, not the parse: the same DID with its keys
+        // replaced by strings no parse would accept is refused the same way.
+        let junk = format!("z{}", "0".repeat(key.len() - 1));
+        let did = format!("did:peer:2.V{junk}.V{junk}");
+        let err = client.resolve(&did).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "got: {err}");
+
+        // Too many parts is refused before parsing too.
+        let parts: Vec<String> = (0..12).map(|_| format!("E{x25519}")).collect();
+        let did = format!("did:peer:2.{}", parts.join("."));
+        let err = client.resolve(&did).await.unwrap_err().to_string();
+        assert!(
+            err.contains("must be less than or equal to 12"),
+            "got: {err}"
+        );
+    }
+
+    /// A did:peer:2 of one ML-DSA key under `V` and an X25519 key under `E`
+    /// still resolves, for every parameter set, and so does every parameter
+    /// set's did:key (`resolve_ml_dsa_dids_under_the_default_size_limit`).
+    #[cfg(feature = "ml-dsa")]
+    #[tokio::test]
+    async fn a_did_peer_2_with_one_ml_dsa_signing_key_resolves() {
+        let client = basic_local_client().await;
+        let x25519 = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        for (codec, len) in [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ] {
+            let key = affinidi_encoding::encode_multikey(codec, &vec![3u8; len]);
+            let did = format!("did:peer:2.V{key}.E{x25519}");
+            let doc = client.resolve(&did).await.unwrap().doc;
+            assert_eq!(doc.verification_method.len(), 2);
+            assert_eq!(doc.authentication.len(), 1);
+            assert_eq!(doc.assertion_method.len(), 1);
+            assert_eq!(doc.key_agreement.len(), 1);
+        }
+    }
+
+    /// The largest document the guard admits for local resolution, at the
+    /// defaults: a did:peer:2 of one ML-DSA-87 `V` key and ten classical `V`
+    /// keys (each `V` key is two references, each repeating the whole DID).
+    /// `with_cache_max_bytes` documents this bound; 0.10.3 admitted about
+    /// 1.8 MB.
+    #[cfg(feature = "ml-dsa")]
+    #[tokio::test]
+    async fn the_largest_admitted_document_is_bounded() {
+        let client = basic_local_client().await;
+        let ml_dsa =
+            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_87_PUB, &[5u8; 2592]);
+        let ed25519 = "Vz6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
+        let mut parts = vec![format!("V{ml_dsa}")];
+        parts.extend((0..10).map(|_| ed25519.to_string()));
+        let did = format!("did:peer:2.{}", parts.join("."));
+        let doc = client.resolve(&did).await.unwrap().doc;
+        let size = document_size(&doc);
+        // `MIN_CACHE_MAX_BYTES` is sized so this document fits.
+        assert!(size < config::MIN_CACHE_MAX_BYTES, "{size} bytes");
+
+        let key = format!("did:key:{ml_dsa}");
+        let size = document_size(&client.resolve(&key).await.unwrap().doc);
+        assert!(size < 64 * 1024, "{size} bytes");
+    }
+
     /// Without the feature an ML-DSA did:key is over the cap.
     #[cfg(not(feature = "ml-dsa"))]
     #[tokio::test]
@@ -1647,6 +1766,86 @@ mod tests {
     // -----------------------------------------------------------------------
     // Per-method cache TTL
     // -----------------------------------------------------------------------
+
+    /// The cache holds no more document bytes than `cache_max_bytes`, and no
+    /// more entries than `cache_capacity`, whichever is reached first.
+    #[tokio::test]
+    async fn the_cache_is_bounded_in_bytes_and_in_entries() {
+        // A zero capacity still caches (it is raised to one entry).
+        let config = config::DIDCacheConfigBuilder::default()
+            .with_cache_capacity(0)
+            .with_cache_max_bytes(0)
+            .build();
+        let client = DIDCacheClient::new(config).await.unwrap();
+        client.resolve(DID_KEY).await.unwrap();
+        assert!(client.resolve(DID_KEY).await.unwrap().cache_hit);
+
+        let doc_for = |i: usize, padding: usize| -> Document {
+            let did = format!("did:example:{i}{}", "a".repeat(padding));
+            serde_json::from_value(serde_json::json!({ "id": did })).unwrap()
+        };
+
+        // Large documents: the byte budget binds, well before the count.
+        let budget: u64 = config::MIN_CACHE_MAX_BYTES;
+        let config = config::DIDCacheConfigBuilder::default()
+            .with_cache_capacity(1000)
+            .with_cache_max_bytes(budget)
+            .build();
+        let mut client = DIDCacheClient::new(config).await.unwrap();
+        for i in 0..200 {
+            client
+                .add_did_document(&format!("did:example:{i}"), doc_for(i, 4000))
+                .await;
+        }
+        client.cache.run_pending_tasks().await;
+        let total: u64 = client
+            .cache
+            .iter()
+            .map(|(_, doc)| document_size(&doc))
+            .sum();
+        assert!(total <= budget, "{total} bytes cached");
+        assert!(total > budget / 2, "the budget is used: {total} bytes");
+        assert!(client.cache.entry_count() < 200);
+
+        // Small documents: the entry count still binds.
+        let config = config::DIDCacheConfigBuilder::default()
+            .with_cache_capacity(10)
+            .build();
+        let mut client = DIDCacheClient::new(config).await.unwrap();
+        for i in 0..100 {
+            client
+                .add_did_document(&format!("did:example:{i}"), doc_for(i, 0))
+                .await;
+        }
+        client.cache.run_pending_tasks().await;
+        assert!(client.cache.entry_count() <= 10);
+
+        // A document larger than the whole budget is not cached.
+        let config = config::DIDCacheConfigBuilder::default()
+            .with_cache_capacity(10)
+            .with_cache_max_bytes(config::MIN_CACHE_MAX_BYTES)
+            .build();
+        let mut client = DIDCacheClient::new(config).await.unwrap();
+        client
+            .add_did_document("did:example:big", doc_for(0, 300 * 1024))
+            .await;
+        client.cache.run_pending_tasks().await;
+        assert_eq!(client.cache.entry_count(), 0);
+    }
+
+    #[test]
+    fn a_document_weighs_one_unit_per_unit_of_bytes_and_at_least_one() {
+        assert_eq!(cache_weight_unit(100, 32 * 1024 * 1024), 335_544);
+        assert_eq!(cache_weight_unit(0, 10), 10);
+        assert_eq!(cache_weight_unit(1000, 10), 1);
+        let doc: Document =
+            serde_json::from_value(serde_json::json!({ "id": "did:example:1" })).unwrap();
+        let size = document_size(&doc);
+        assert_eq!(size, serde_json::to_vec(&doc).unwrap().len() as u64);
+        assert_eq!(document_weight(&doc, size * 10), 1);
+        assert_eq!(document_weight(&doc, 1), u32::try_from(size).unwrap());
+        assert_eq!(document_weight(&doc, size - 1), 2);
+    }
 
     #[tokio::test]
     async fn immutable_did_survives_beyond_ttl() {
