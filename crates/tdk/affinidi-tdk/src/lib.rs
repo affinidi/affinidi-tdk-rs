@@ -194,7 +194,7 @@ impl TDK {
     where
         S: Serialize,
     {
-        use affinidi_did_common::document::DocumentExt;
+        use affinidi_did_common::document::{DocumentExt, absolutize_reference};
         use affinidi_did_common::scid::same_reference;
         use affinidi_tdk_common::errors::TDKError;
 
@@ -230,10 +230,16 @@ impl TDK {
                 )));
             }
         };
-        if !relationship
-            .iter()
-            .any(|entry| same_reference(entry.get_id(), &proof.verification_method))
-        {
+        // DID Core lets a relationship refer to its method by a relative DID
+        // URL (`#key-1`). Not every resolver makes those absolute (did:webvh
+        // documents are deserialized as published), so resolve one against
+        // the DID before comparing, or a correctly listed key is refused.
+        let listed = |reference: &str| {
+            same_reference(reference, &proof.verification_method)
+                || absolutize_reference(reference, did)
+                    .is_some_and(|absolute| same_reference(&absolute, &proof.verification_method))
+        };
+        if !relationship.iter().any(|entry| listed(entry.get_id())) {
             return Err(TDKError::DataIntegrity(DataIntegrityError::Conformance(
                 format!(
                     "{} is not listed under {} in the resolved DID Document",
@@ -400,6 +406,12 @@ mod tests {
             /// A TDK whose resolver holds Alice's DID Document, with `key-1`
             /// listed under exactly `relationships`, and the secret of `key-1`.
             async fn alice(relationships: &[&str]) -> (TDK, Secret) {
+                alice_listing(relationships, KEY).await
+            }
+
+            /// As [`alice`], listing `key-1` under each relationship as
+            /// `reference` (absolute, or a relative DID URL such as `#key-1`).
+            async fn alice_listing(relationships: &[&str], reference: &str) -> (TDK, Secret) {
                 let tdk = tdk().await;
                 let secret = Secret::generate_ed25519(Some(KEY), Some(&[7u8; 32]));
                 let mut doc = json!({
@@ -413,7 +425,7 @@ mod tests {
                     }],
                 });
                 for relationship in relationships {
-                    doc[*relationship] = json!([KEY]);
+                    doc[*relationship] = json!([reference]);
                 }
                 let doc: Document = serde_json::from_value(doc).expect("DID Document");
                 let mut resolver = tdk.did_resolver().clone();
@@ -448,6 +460,26 @@ mod tests {
                 let (doc, proof) = signed(&secret, "assertionMethod").await;
                 let verified = tdk.verify_data(&doc, None, &proof).await.expect("verifies");
                 assert!(verified.verified);
+            }
+
+            /// A relationship may name its method by a relative DID URL, and
+            /// not every resolver makes it absolute (did:webvh documents are
+            /// deserialized as published).
+            #[tokio::test]
+            async fn a_key_listed_by_a_relative_reference_verifies() {
+                for reference in ["#key-1", "key-1"] {
+                    let (tdk, secret) = alice_listing(&["assertionMethod"], reference).await;
+                    let (doc, proof) = signed(&secret, "assertionMethod").await;
+                    tdk.verify_data(&doc, None, &proof)
+                        .await
+                        .unwrap_or_else(|e| panic!("{reference}: {e:?}"));
+                }
+                let (tdk, secret) = alice_listing(&["authentication"], "#key-1").await;
+                let (doc, proof) = signed(&secret, "assertionMethod").await;
+                assert_refused(
+                    tdk.verify_data(&doc, None, &proof).await,
+                    "is not listed under assertionMethod",
+                );
             }
 
             #[tokio::test]

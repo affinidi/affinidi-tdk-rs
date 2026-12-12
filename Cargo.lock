@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.53.2"
+version = "0.54.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
