@@ -1,5 +1,21 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.10.3] - 2026-12-11
+
+new `ml-dsa` feature: ML-DSA did:key and did:peer resolve under the default size limit
+
+- **Added: the `ml-dsa` feature** (off by default) enables
+  affinidi-did-common 0.6.3's ML-DSA `did:key` / `did:peer` resolution.
+- With it, the `max_did_size_in_bytes` guard (default 1000) does not count an
+  ML-DSA public key the DID carries — the multikey of a `did:key` or
+  `did:peer:0` (and the same multikey as the DID URL's fragment) and each
+  signing-purpose key of a `did:peer:2`, at most `max_did_parts` of them — so
+  an ML-DSA `did:key` (1804 to 3552 characters) resolves without raising the
+  cap for every method. Every other byte still counts, and an uncounted key
+  must parse as an ML-DSA key or the DID is refused as oversized. Without the
+  feature nothing changes.
+- Requires affinidi-did-common 0.6.3.
+
 ## [0.10.2] - 2026-12-06
 
 requires affinidi-did-webs 0.16 and did-scid 0.6.2

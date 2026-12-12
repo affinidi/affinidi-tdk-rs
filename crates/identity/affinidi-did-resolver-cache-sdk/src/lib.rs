@@ -46,6 +46,7 @@ use wasm_bindgen::prelude::*;
 #[cfg(feature = "agent-names")]
 pub mod agent_names;
 pub mod config;
+mod did_size;
 pub mod errors;
 #[cfg(feature = "network")]
 pub mod networking;
@@ -646,19 +647,19 @@ impl DIDCacheClient {
         &self,
         did: &str,
     ) -> Result<ResolveResponse, DIDCacheError> {
-        // Size guard before any parsing
-        if did.len() > self.config.max_did_size_in_bytes {
-            return Err(DIDCacheError::DIDError(format!(
-                "The DID size of {0} bytes exceeds the limit of {1}. Please ensure the size is less than {1}.",
-                did.len(),
-                self.config.max_did_size_in_bytes
-            )));
+        // Size guard before any parsing. With the `ml-dsa` feature an ML-DSA
+        // public key the DID carries does not count (see `did_size`).
+        let limit = self.config.max_did_size_in_bytes;
+        let measured = did_size::measure(did, self.config.max_did_parts);
+        if measured.counted > limit {
+            return Err(did_size::too_large(did.len(), limit));
         }
 
         // Parse the DID string (validates "did:method:specific-id" format)
         let parsed_did: DID = did
             .parse()
             .map_err(|e| DIDCacheError::DIDError(format!("Failed to parse DID: {e}")))?;
+        measured.confirm(did, limit)?;
 
         // Check max parts in the method-specific-id
         let method_specific_id = parsed_did.method_specific_id();
@@ -1451,6 +1452,70 @@ mod tests {
         let result = client.resolve(DID_KEY).await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "got: {err}");
+    }
+
+    /// An ML-DSA did:key (1804 to 3552 characters) resolves under the default
+    /// 1000-byte cap, as does its verification method's DID URL, and a
+    /// did:peer:2 carrying one; the key in the document is the DID's.
+    #[cfg(feature = "ml-dsa")]
+    #[tokio::test]
+    async fn resolve_ml_dsa_dids_under_the_default_size_limit() {
+        let client = basic_local_client().await;
+        for (codec, len) in [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ] {
+            let key = affinidi_encoding::encode_multikey(codec, &vec![9u8; len]);
+            let did = format!("did:key:{key}");
+            assert!(did.len() > 1000);
+            let doc = client.resolve(&did).await.unwrap().doc;
+            assert_eq!(doc.verification_method.len(), 1);
+            assert_eq!(
+                doc.verification_method[0].property_set["publicKeyMultibase"],
+                key.as_str()
+            );
+            assert!(doc.key_agreement.is_empty());
+
+            let vm = format!("{did}#{key}");
+            assert_eq!(client.resolve(&vm).await.unwrap().doc.id.as_str(), did);
+
+            let peer =
+                format!("did:peer:2.V{key}.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc");
+            let doc = client.resolve(&peer).await.unwrap().doc;
+            assert_eq!(doc.authentication.len(), 1);
+            assert_eq!(doc.key_agreement.len(), 1);
+        }
+    }
+
+    /// The allowance is for ML-DSA keys only: a non-ML-DSA key of the same
+    /// length, or bytes beyond the key, still count against the cap.
+    #[cfg(feature = "ml-dsa")]
+    #[tokio::test]
+    async fn the_ml_dsa_allowance_admits_nothing_else() {
+        let client = basic_local_client().await;
+        let ml_dsa =
+            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_65_PUB, &[9u8; 1952]);
+
+        // A key of the same length under another codec: parsed (each such
+        // key is at most one bounded base58 decode), then refused.
+        let other = format!("z{}", "2".repeat(ml_dsa.len() - 1));
+        assert!(client.resolve(&format!("did:key:{other}")).await.is_err());
+
+        // The rest of the DID still counts.
+        let padded = format!("did:key:{ml_dsa}?{}", "a".repeat(1000));
+        let err = client.resolve(&padded).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "got: {err}");
+    }
+
+    /// Without the feature an ML-DSA did:key is over the cap.
+    #[cfg(not(feature = "ml-dsa"))]
+    #[tokio::test]
+    async fn ml_dsa_did_key_exceeds_the_size_limit_without_the_feature() {
+        let client = basic_local_client().await;
+        let did = format!("did:key:z{}", "2".repeat(2669));
+        let err = client.resolve(&did).await.unwrap_err().to_string();
         assert!(err.contains("exceeds the limit"), "got: {err}");
     }
 

@@ -47,6 +47,19 @@ affinidi-did-resolver-cache-sdk = "0.10"
 | `did-webvh` | — | WebVH DID method support |
 | `did-scid` | — | Self-Certifying Identifier DID method |
 | `did_example` | — | Example DID method for testing |
+| `ml-dsa` | No | ML-DSA-44/65/87 `did:key` / `did:peer` resolution, with a size-guard allowance for ML-DSA keys |
+
+### ML-DSA DIDs and the size guard
+
+`with_max_did_size_in_bytes` (default 1000) is this client's own
+denial-of-service guard; no DID specification sets a maximum length. An
+ML-DSA `did:key` is 1804, 2678 or 3552 characters, so with the `ml-dsa`
+feature the guard does not count an ML-DSA public key the DID carries: the
+multikey of a `did:key` / `did:peer:0` (and the same multikey as its fragment,
+the verification method's id) and each signing-purpose key of a `did:peer:2`,
+at most `max_did_parts` of them. Every other byte still counts, and a key the
+guard did not count must parse as an ML-DSA key, or the DID is refused as
+oversized.
 
 ### `did:ethr`, `did:pkh` and `did:jwk` are resolved in-tree
 

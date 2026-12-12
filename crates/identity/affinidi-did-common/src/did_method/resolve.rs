@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use affinidi_crypto::ed25519::ed25519_public_to_x25519;
-use affinidi_encoding::{ED25519_PUB, P256_PUB, P384_PUB, SECP256K1_PUB, X25519_PUB};
+use affinidi_encoding::{
+    ED25519_PUB, ML_DSA_44_PUB, ML_DSA_65_PUB, ML_DSA_87_PUB, P256_PUB, P384_PUB, SECP256K1_PUB,
+    X25519_PUB,
+};
 
 use super::DIDMethod;
 use super::peer::{PeerNumAlgo, PeerPurpose, PeerService};
@@ -88,6 +91,21 @@ fn resolve_key(subject: &url::Url, multikey: &str, codec: u64) -> Result<Documen
         }
         P256_PUB | P384_PUB | SECP256K1_PUB | X25519_PUB => {
             key_agreement.push(VerificationRelationship::Reference(vm_id.to_string()));
+        }
+        // ML-DSA (FIPS 204) is a signature scheme only: the key is a Multikey
+        // under the four signing relationships, and the document has no
+        // `keyAgreement` (did:key's document creation algorithm adds one only
+        // for an encryption key). The key's length was checked against its
+        // codec when the DID was parsed (`decode_multikey_checked`); FIPS 204
+        // `pkDecode` accepts every byte string of that length, so there is
+        // nothing further to validate here.
+        #[cfg(feature = "ml-dsa")]
+        ML_DSA_44_PUB | ML_DSA_65_PUB | ML_DSA_87_PUB => {}
+        #[cfg(not(feature = "ml-dsa"))]
+        ML_DSA_44_PUB | ML_DSA_65_PUB | ML_DSA_87_PUB => {
+            return Err(DIDError::ResolutionError(format!(
+                "ML-DSA key codec 0x{codec:x} needs affinidi-did-common's `ml-dsa` feature"
+            )));
         }
         _ => {
             return Err(DIDError::ResolutionError(format!(
@@ -209,7 +227,9 @@ fn resolve_peer_2(did: &DID, identifier: &str) -> Result<Document, DIDError> {
             // Key entry
             key_count += 1;
             let kid = format!("{did_string}#key-{key_count}");
-            let public_key_multibase = &part[1..]; // Skip purpose char
+            // Skip the purpose char. An ML-DSA key under `E` was refused when
+            // the DID was parsed.
+            let public_key_multibase = &part[1..];
 
             let vm = VerificationMethod {
                 id: Url::from_str(&kid)
@@ -432,5 +452,225 @@ mod tests {
         assert_eq!(doc.verification_method.len(), 1);
         assert_eq!(doc.service.len(), 1);
         assert_eq!(doc.service[0].type_, vec!["DIDCommMessaging".to_string()]);
+    }
+
+    /// The length of an ML-DSA `did:key` for each parameter set (FIPS 204
+    /// public keys of 1312, 1952 and 2592 bytes behind a two-byte varint).
+    #[cfg(feature = "ml-dsa")]
+    fn ml_dsa_did_key_len(set: affinidi_crypto::ml_dsa::ParameterSet) -> usize {
+        use affinidi_crypto::ml_dsa::ParameterSet;
+        match set {
+            ParameterSet::MlDsa44 => 1804,
+            ParameterSet::MlDsa65 => 2678,
+            ParameterSet::MlDsa87 => 3552,
+            other => unreachable!("no did:key length recorded for {other}"),
+        }
+    }
+
+    /// Assert `doc` is the single-key document of an ML-DSA key: one
+    /// Multikey under the four signing relationships, none in
+    /// `keyAgreement`, carrying exactly `public` as its key.
+    #[cfg(feature = "ml-dsa")]
+    fn assert_ml_dsa_document(
+        doc: &crate::Document,
+        subject: &str,
+        set: affinidi_crypto::ml_dsa::ParameterSet,
+        public: &[u8],
+    ) {
+        assert_eq!(doc.id.as_str(), subject);
+        assert_eq!(doc.verification_method.len(), 1, "{set}");
+        let vm = &doc.verification_method[0];
+        assert_eq!(vm.type_, "Multikey");
+        assert_eq!(vm.controller.as_str(), subject);
+        let multibase = vm.property_set["publicKeyMultibase"].as_str().unwrap();
+        assert_eq!(vm.id.as_str(), format!("{subject}#{multibase}"));
+        let (codec, bytes) = affinidi_encoding::decode_multikey_checked(multibase).unwrap();
+        assert_eq!(codec.to_u64(), set.public_codec(), "{set}");
+        assert_eq!(
+            bytes, public,
+            "{set}: the resolved key is the generated key"
+        );
+
+        for relationship in [
+            &doc.authentication,
+            &doc.assertion_method,
+            &doc.capability_invocation,
+            &doc.capability_delegation,
+        ] {
+            assert_eq!(relationship.len(), 1, "{set}");
+            assert_eq!(relationship[0].get_id(), vm.id.as_str(), "{set}");
+        }
+        assert!(
+            doc.key_agreement.is_empty(),
+            "{set}: ML-DSA never agrees keys"
+        );
+    }
+
+    /// Every ML-DSA parameter set: a generated `did:key` resolves to a
+    /// document carrying the generated public key, as does the `did:peer:0`
+    /// wrapping it.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_did_key_generates_and_resolves() {
+        use affinidi_crypto::ml_dsa::ParameterSet;
+        for set in ParameterSet::ALL {
+            let (did, key) = DID::generate_key(set.key_type()).unwrap();
+            let did_string = did.to_string();
+            assert_eq!(did_string.len(), ml_dsa_did_key_len(set), "{set}");
+
+            let doc = did.resolve().unwrap();
+            assert_ml_dsa_document(&doc, &did_string, set, key.public_bytes());
+            assert_eq!(doc.verification_method[0].id.as_str(), key.id);
+
+            let multikey = did_string.strip_prefix("did:key:").unwrap();
+            let peer = format!("did:peer:0{multikey}");
+            let doc = peer.parse::<DID>().unwrap().resolve().unwrap();
+            assert_ml_dsa_document(&doc, &peer, set, key.public_bytes());
+        }
+    }
+
+    /// An ML-DSA key in a did:peer:2 resolves under its purpose: `V` is
+    /// authentication and assertion, and an X25519 `E` key beside it stays
+    /// the only key-agreement key.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_did_peer_2_verification_key_resolves() {
+        use crate::{PeerCreateKey, PeerKeyPurpose};
+        use affinidi_crypto::ml_dsa::ParameterSet;
+        const X25519: &str = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        for set in ParameterSet::ALL {
+            let (_, key) = DID::generate_key(set.key_type()).unwrap();
+            let multikey = key.public_multibase().unwrap();
+            let (did, created) = DID::generate_peer(
+                &[
+                    PeerCreateKey::from_multibase(PeerKeyPurpose::Verification, multikey.clone()),
+                    PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, X25519.into()),
+                ],
+                None,
+            )
+            .unwrap();
+            assert!(created.is_empty());
+
+            let doc = did.resolve().unwrap();
+            assert_eq!(doc.verification_method.len(), 2, "{set}");
+            let vm = &doc.verification_method[0];
+            assert_eq!(vm.id.as_str(), format!("{did}#key-1"));
+            assert_eq!(vm.property_set["publicKeyMultibase"], multikey.as_str());
+            let (_, bytes) = affinidi_encoding::decode_multikey_checked(&multikey).unwrap();
+            assert_eq!(bytes, key.public_bytes());
+            assert_eq!(doc.authentication[0].get_id(), vm.id.as_str());
+            assert_eq!(doc.assertion_method[0].get_id(), vm.id.as_str());
+            assert_eq!(doc.key_agreement.len(), 1);
+            assert_eq!(
+                doc.key_agreement[0].get_id(),
+                format!("{did}#key-2"),
+                "{set}"
+            );
+        }
+    }
+
+    /// An ML-DSA key under `E` would be a key-agreement key that cannot
+    /// agree keys: refused when the DID is parsed, for every parameter set.
+    #[test]
+    fn ml_dsa_did_peer_2_key_agreement_key_is_refused() {
+        // Any byte string of the set's length is an ML-DSA public key's
+        // encoding.
+        for (codec, len) in [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ] {
+            let multikey = affinidi_encoding::encode_multikey(codec, &vec![7u8; len]);
+            let err = format!("did:peer:2.E{multikey}")
+                .parse::<DID>()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("signature-only"), "{err}");
+        }
+    }
+
+    /// Truncated, corrupted or mis-sized ML-DSA keys are refused, whether
+    /// the bytes are short for their codec or belong to another set.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn malformed_ml_dsa_did_keys_are_refused() {
+        use affinidi_crypto::ml_dsa::ParameterSet;
+        use affinidi_encoding::encode_multikey;
+        for set in ParameterSet::ALL {
+            let (did, key) = DID::generate_key(set.key_type()).unwrap();
+            let did_string = did.to_string();
+
+            // Truncated: one character, then one byte, short; one byte long.
+            let truncated = &did_string[..did_string.len() - 1];
+            assert!(truncated.parse::<DID>().is_err(), "{set}: truncated string");
+            let short = encode_multikey(set.public_codec(), &key.public_bytes()[1..]);
+            assert!(
+                format!("did:key:{short}").parse::<DID>().is_err(),
+                "{set}: a byte short"
+            );
+            let long = encode_multikey(set.public_codec(), &[key.public_bytes(), &[0]].concat());
+            assert!(
+                format!("did:key:{long}").parse::<DID>().is_err(),
+                "{set}: a byte long"
+            );
+            assert!(
+                format!("did:peer:2.V{short}").parse::<DID>().is_err(),
+                "{set}: did:peer:2 short key"
+            );
+
+            // Not base58btc: '0' is outside the alphabet.
+            let mut corrupt = did_string.clone();
+            corrupt.replace_range(20..21, "0");
+            assert!(corrupt.parse::<DID>().is_err(), "{set}: invalid character");
+
+            // Another parameter set's key under this set's codec.
+            for other in ParameterSet::ALL {
+                if other == set {
+                    continue;
+                }
+                let wrong = encode_multikey(set.public_codec(), &vec![1u8; other.public_key_len()]);
+                assert!(
+                    format!("did:key:{wrong}").parse::<DID>().is_err(),
+                    "{other} key under the {set} codec"
+                );
+            }
+        }
+    }
+
+    /// Without the `ml-dsa` feature an ML-DSA did:key is refused at
+    /// resolution, naming the feature.
+    #[cfg(not(feature = "ml-dsa"))]
+    #[test]
+    fn ml_dsa_did_key_needs_the_feature() {
+        let multikey =
+            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_65_PUB, &[7u8; 1952]);
+        let did: DID = format!("did:key:{multikey}").parse().unwrap();
+        let err = did.resolve().unwrap_err().to_string();
+        assert!(err.contains("`ml-dsa` feature"), "{err}");
+    }
+
+    /// A classical did:key keeps its document: the Ed25519 key signs and its
+    /// derived X25519 key agrees keys; a P-256 key does both.
+    #[test]
+    fn classical_did_key_documents_are_unchanged() {
+        let ed: DID = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+            .parse()
+            .unwrap();
+        let doc = ed.resolve().unwrap();
+        let signing = doc.verification_method[0].id.as_str();
+        assert_eq!(doc.authentication[0].get_id(), signing);
+        assert_eq!(doc.capability_delegation[0].get_id(), signing);
+        assert_eq!(
+            doc.key_agreement[0].get_id(),
+            doc.verification_method[1].id.as_str()
+        );
+
+        let p256: DID = "did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169"
+            .parse()
+            .unwrap();
+        let doc = p256.resolve().unwrap();
+        let vm = doc.verification_method[0].id.as_str();
+        assert_eq!(doc.authentication[0].get_id(), vm);
+        assert_eq!(doc.key_agreement[0].get_id(), vm);
     }
 }
