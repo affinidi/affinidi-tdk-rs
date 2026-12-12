@@ -74,7 +74,9 @@ repeats the whole DID in every verification method and reference — so an entry
 count alone does not bound memory. At the default guard settings the largest
 locally resolved document is about 190 KB (a `did:peer:2` of one ML-DSA-87 key
 and ten classical keys); an ML-DSA-87 `did:key` document is about 46 KB and a
-classical one about 1 KB.
+classical one about 1 KB. The budget is the operator's, with no maximum; at
+`build()` a budget below 256 KiB (`config::MIN_CACHE_MAX_BYTES`, room for that
+largest document) is raised to it, and a capacity of 0 is raised to 1.
 
 ### `did:ethr`, `did:pkh` and `did:jwk` are resolved in-tree
 

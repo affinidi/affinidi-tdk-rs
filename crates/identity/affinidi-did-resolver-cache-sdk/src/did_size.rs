@@ -44,8 +44,19 @@ use crate::errors::DIDCacheError;
 #[cfg(feature = "ml-dsa")]
 const ML_DSA_MULTIKEY_LENS: [usize; 3] = [1796, 2670, 3544];
 
-/// The most bytes the guard leaves uncounted in one DID: the multikey of an
-/// ML-DSA-87 `did:key` and the same multikey as its fragment.
+/// The most bytes the guard leaves uncounted in one DID. Two multikey lengths,
+/// but one key: the ML-DSA-87 multikey of a `did:key` / `did:peer:0` (3544
+/// characters) and the *same* multikey repeated as the DID URL's fragment,
+/// which is how that key's verification method is identified
+/// (`<did>#<multikey>`). A fragment that is not identical to the key counts
+/// in full. A `did:peer:2` leaves only one `V` key uncounted, at most 3544.
+///
+/// No DID gets a second key: `uncounted` returns the first exempt key and
+/// nothing more, and a second ML-DSA key counts at full length, as
+/// `a_did_peer_2_leaves_one_signing_key_uncounted` and
+/// `eleven_ml_dsa_keys_are_refused_by_length` (here) and
+/// `a_did_peer_2_with_two_ml_dsa_keys_is_refused_before_decoding` (in
+/// `lib.rs`) show.
 #[cfg(feature = "ml-dsa")]
 const MAX_UNCOUNTED: usize = 2 * ML_DSA_MULTIKEY_LENS[2];
 #[cfg(not(feature = "ml-dsa"))]
@@ -65,7 +76,17 @@ pub(crate) fn too_large(size: usize, limit: usize) -> DIDCacheError {
 /// Linear in the length of `did` and decodes nothing.
 pub(crate) fn check(did: &str, limit: usize, max_parts: usize) -> Result<(), DIDCacheError> {
     // Longer than anything the allowance could admit: refused without looking.
-    if did.len() > limit.saturating_add(MAX_UNCOUNTED) || did.len() - uncounted(did) > limit {
+    if did.len() > limit.saturating_add(MAX_UNCOUNTED) {
+        return Err(too_large(did.len(), limit));
+    }
+    // `uncounted` returns the length of substrings of `did` (at most the key
+    // and its fragment, disjoint), so it never exceeds `did.len()`. The
+    // subtraction saturates anyway: were that to break, the DID would count
+    // as zero bytes in release builds, which the length check above still
+    // bounds at `limit + MAX_UNCOUNTED`.
+    let uncounted = uncounted(did);
+    debug_assert!(uncounted <= did.len(), "uncounted bytes exceed the DID");
+    if did.len().saturating_sub(uncounted) > limit {
         return Err(too_large(did.len(), limit));
     }
 

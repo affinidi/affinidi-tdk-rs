@@ -1620,7 +1620,8 @@ mod tests {
         let did = format!("did:peer:2.{}", parts.join("."));
         let doc = client.resolve(&did).await.unwrap().doc;
         let size = document_size(&doc);
-        assert!(size < 256 * 1024, "{size} bytes");
+        // `MIN_CACHE_MAX_BYTES` is sized so this document fits.
+        assert!(size < config::MIN_CACHE_MAX_BYTES, "{size} bytes");
 
         let key = format!("did:key:{ml_dsa}");
         let size = document_size(&client.resolve(&key).await.unwrap().doc);
@@ -1770,13 +1771,22 @@ mod tests {
     /// more entries than `cache_capacity`, whichever is reached first.
     #[tokio::test]
     async fn the_cache_is_bounded_in_bytes_and_in_entries() {
+        // A zero capacity still caches (it is raised to one entry).
+        let config = config::DIDCacheConfigBuilder::default()
+            .with_cache_capacity(0)
+            .with_cache_max_bytes(0)
+            .build();
+        let client = DIDCacheClient::new(config).await.unwrap();
+        client.resolve(DID_KEY).await.unwrap();
+        assert!(client.resolve(DID_KEY).await.unwrap().cache_hit);
+
         let doc_for = |i: usize, padding: usize| -> Document {
             let did = format!("did:example:{i}{}", "a".repeat(padding));
             serde_json::from_value(serde_json::json!({ "id": did })).unwrap()
         };
 
         // Large documents: the byte budget binds, well before the count.
-        let budget: u64 = 64 * 1024;
+        let budget: u64 = config::MIN_CACHE_MAX_BYTES;
         let config = config::DIDCacheConfigBuilder::default()
             .with_cache_capacity(1000)
             .with_cache_max_bytes(budget)
@@ -1813,11 +1823,11 @@ mod tests {
         // A document larger than the whole budget is not cached.
         let config = config::DIDCacheConfigBuilder::default()
             .with_cache_capacity(10)
-            .with_cache_max_bytes(1024)
+            .with_cache_max_bytes(config::MIN_CACHE_MAX_BYTES)
             .build();
         let mut client = DIDCacheClient::new(config).await.unwrap();
         client
-            .add_did_document("did:example:big", doc_for(0, 4000))
+            .add_did_document("did:example:big", doc_for(0, 300 * 1024))
             .await;
         client.cache.run_pending_tasks().await;
         assert_eq!(client.cache.entry_count(), 0);

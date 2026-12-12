@@ -28,7 +28,10 @@ security: the size guard leaves one ML-DSA key per DID uncounted, not twelve, an
   `config::DEFAULT_CACHE_MAX_BYTES`). Each document weighs one unit per
   `cache_max_bytes / cache_capacity` bytes of its JSON serialisation, at least
   one; whichever bound is reached first evicts. A document larger than the
-  whole budget is returned but not cached. At the default guard settings the
+  whole budget is returned but not cached. A budget below
+  `config::MIN_CACHE_MAX_BYTES` (256 KiB, room for the largest admitted
+  document) is raised to it, and a `cache_capacity` of 0 is raised to 1, at
+  `build()`; there is no maximum (the budget is the operator's). At the default guard settings the
   largest locally resolved document is about 190 KB. The cache returned by
   `get_cache()` is now weighed: `weighted_size()` reports weight, not entries
   (`entry_count()` is unchanged).

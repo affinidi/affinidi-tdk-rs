@@ -12,7 +12,7 @@
 //! ```rust,ignore
 //! use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
 //! let config = DIDCacheConfigBuilder::default()
-//!     .with_network_mode("ws://127.0.0.1:8080/did/v1/ws")
+//!     .with_network_mode("wss://did-cache.example.com/did/v1/ws")
 //!     .with_cache_capacity(500)
 //!     .with_cache_ttl(60)
 //!     .with_network_timeout(10000)
@@ -29,6 +29,13 @@ use wasm_bindgen::prelude::*;
 /// The default byte budget of the document cache: see
 /// [`DIDCacheConfigBuilder::with_cache_max_bytes`].
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The smallest byte budget of the document cache: room for the largest
+/// document the default size guard admits (about 190 KB, a `did:peer:2` of one
+/// ML-DSA-87 key and ten classical keys), so one of any locally resolved
+/// document fits. A smaller budget is raised to this at
+/// [`DIDCacheConfigBuilder::build`].
+pub const MIN_CACHE_MAX_BYTES: u64 = 256 * 1024;
 
 /// Configuration for the DID Cache client.
 ///
@@ -126,7 +133,7 @@ impl Default for DIDCacheConfigBuilder {
 
 impl DIDCacheConfigBuilder {
     /// Enables network mode and sets the service address.
-    /// Example: `ws://127.0.0.1:8080/did/v1/ws`
+    /// Example: `wss://did-cache.example.com/did/v1/ws`
     #[cfg(feature = "network")]
     pub fn with_network_mode(mut self, service_address: &str) -> Self {
         self.service_address = Some(service_address.into());
@@ -135,6 +142,11 @@ impl DIDCacheConfigBuilder {
 
     /// Set the cache capacity (approx), in entries. The cache is also bounded
     /// in bytes: see [`with_cache_max_bytes`](Self::with_cache_max_bytes).
+    ///
+    /// `0` is raised to `1` at [`build`](Self::build): the capacity is also the
+    /// divisor of the byte budget, and a cache of nothing is not a
+    /// configuration this client supports (remove entries, or skip the cache,
+    /// instead).
     /// Default: 100 items
     pub fn with_cache_capacity(mut self, cache_capacity: u32) -> Self {
         self.cache_capacity = cache_capacity;
@@ -158,7 +170,12 @@ impl DIDCacheConfigBuilder {
     /// 1 KB and an ML-DSA-87 `did:key` about 46 KB. A document larger than the
     /// whole budget is returned but not cached.
     ///
-    /// Default: 32 MiB
+    /// This is the operator's memory budget, so there is no maximum: set it to
+    /// what the host can spare. A budget below [`MIN_CACHE_MAX_BYTES`]
+    /// (256 KiB) is raised to it at [`build`](Self::build), so the largest
+    /// admitted document still fits; `0` therefore does not mean "unbounded".
+    ///
+    /// Default: 32 MiB ([`DEFAULT_CACHE_MAX_BYTES`])
     pub fn with_cache_max_bytes(mut self, cache_max_bytes: u64) -> Self {
         self.cache_max_bytes = cache_max_bytes;
         self
@@ -309,8 +326,10 @@ impl DIDCacheConfigBuilder {
         DIDCacheConfig {
             #[cfg(feature = "network")]
             service_address: self.service_address,
-            cache_capacity: self.cache_capacity,
-            cache_max_bytes: self.cache_max_bytes,
+            // Floors, not refusals: `build` cannot fail, and both floors only
+            // make the cache hold what a caller could reasonably have meant.
+            cache_capacity: self.cache_capacity.max(1),
+            cache_max_bytes: self.cache_max_bytes.max(MIN_CACHE_MAX_BYTES),
             cache_ttl: self.cache_ttl,
             #[cfg(feature = "network")]
             network_timeout: Duration::from_millis(self.network_timeout.into()),
@@ -354,6 +373,29 @@ mod tests {
             .with_host_policy(HostPolicy::AllowPrivate)
             .build();
         assert_eq!(config.host_policy, HostPolicy::AllowPrivate);
+    }
+
+    /// A zero capacity is raised to one entry, and a budget below the
+    /// largest admitted document to `MIN_CACHE_MAX_BYTES`; a large budget is
+    /// the operator's and is kept.
+    #[test]
+    fn the_cache_budget_has_floors_and_no_ceiling() {
+        let config = DIDCacheConfigBuilder::default()
+            .with_cache_capacity(0)
+            .with_cache_max_bytes(0)
+            .build();
+        assert_eq!(config.cache_capacity, 1);
+        assert_eq!(config.cache_max_bytes, MIN_CACHE_MAX_BYTES);
+
+        let config = DIDCacheConfigBuilder::default()
+            .with_cache_max_bytes(MIN_CACHE_MAX_BYTES - 1)
+            .build();
+        assert_eq!(config.cache_max_bytes, MIN_CACHE_MAX_BYTES);
+
+        let config = DIDCacheConfigBuilder::default()
+            .with_cache_max_bytes(u64::MAX)
+            .build();
+        assert_eq!(config.cache_max_bytes, u64::MAX);
     }
 
     #[test]
