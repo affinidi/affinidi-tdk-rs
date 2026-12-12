@@ -1,5 +1,24 @@
 # Changelog — `affinidi-tdk-common`
 
+## [0.9.1] - 2026-12-11
+
+`install_cnsa2_tls_provider()`: opt-in ML-KEM-1024 key exchange for TLS
+
+- New `install_cnsa2_tls_provider()`. Called once at program start, it makes
+  every TLS client in the process (this crate's HTTP clients, `reqwest` and
+  the websocket connector) offer the `MLKEM1024` group first, so a server
+  with a CNSA 2.0 policy negotiates ML-KEM-1024 instead of falling back to
+  classical P-384. The default groups stay as fallback.
+- Nothing changes for a program that does not call it.
+- It returns an error when a rustls crypto provider is already installed,
+  which building any client of this crate does: call it first.
+- Roll out in this order: clients with the call first, servers to a CNSA 2.0
+  policy second. A server switched first leaves unchanged clients on a
+  classical group.
+- Against a server that supports only the `X25519MLKEM768` hybrid the
+  handshake takes one extra round trip, because a key share is sent for the
+  first group only.
+
 ## [0.9.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-did-resolver-cache-sdk's `DIDCacheClient` / `DIDCacheConfig`, affinidi-secrets-resolver's `ThreadedSecretsResolver`, affinidi-data-integrity's types and affinidi-did-authentication's types appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
