@@ -1,5 +1,15 @@
 # Affinidi Crypto Changelog
 
+## [0.5.3] - 2026-12-12
+
+Require p521 0.14.1 or later (RUSTSEC-2026-0662)
+
+- **Security: the `p521` requirement is now `0.14.1`.** p521 0.14.0 can leak
+  the private key (RUSTSEC-2026-0662) and has been yanked, but a project
+  whose lockfile already held it kept it after an `affinidi-crypto` upgrade,
+  because `0.14` still allowed it. Upgrading to this release now moves such a
+  project to 0.14.1. No API or behaviour change.
+
 ## [0.5.2] - 2026-12-11
 
 ML-DSA-44/65/87 as RFC 9964 AKP JWKs, and one ML-DSA API across the three parameter sets
