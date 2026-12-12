@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.54.6"
+version = "0.54.7"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -14,13 +14,14 @@ repository.workspace = true
 
 [features]
 default = ["post-quantum"]
-## Opt-in hybrid post-quantum DIDComm (ECDH + ML-KEM-768). Compiled in by
-## default, but used only when both parties' DID documents advertise an
-## ML-KEM-768 key and the `didcomm/v2;env=pq-hybrid` accept profile; every other
+## Opt-in hybrid post-quantum DIDComm (ECDH + ML-KEM-1024 or ML-KEM-768).
+## Compiled in by default, but used only when both parties' DID documents
+## advertise an ML-KEM key and the `didcomm/v2;env=pq-hybrid` accept profile; every other
 ## message is standard DIDComm v2.1. Turn off to drop the ML-KEM / ML-DSA code.
 post-quantum = [
   "affinidi-messaging-didcomm/post-quantum",
   "affinidi-did-common/post-quantum",
+  "affinidi-did-authentication/post-quantum",
   # An ML-DSA signer's key may be published as an RFC 9964 AKP publicKeyJwk.
   "affinidi-did-common/ml-dsa",
   "affinidi-secrets-resolver/ml-kem",
@@ -44,8 +45,8 @@ trust-tasks-build = "0.3.1"
 [dependencies]
 # Affinidi Crates
 affinidi-tdk-common = { version = "0.9.0", path = "../../tdk/affinidi-tdk-common" }
-affinidi-crypto = { version = "0.5.2", path = "../../core/affinidi-crypto", features = ["jose"] }
-affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.2" }
+affinidi-crypto = { version = "0.5.3", path = "../../core/affinidi-crypto", features = ["jose"] }
+affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.3" }
 # Protocol-agnostic messaging vocabulary (ConnState, the future MessageTransport
 # trait). The websocket transport publishes ConnState over a watch channel.
 affinidi-messaging-core = { path = "../affinidi-messaging-core", version = "0.1.13" }
@@ -79,10 +80,10 @@ reqwest = { workspace = true, features = ["default", "rustls", "json"] }
 ## call sites continue to resolve their old paths. A crate of its own so the
 ## SDK depends on nothing from the mediator.
 affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-types", version = "0.2" }
-affinidi-did-authentication = { version = "0.5.0", path = "../../identity/affinidi-did-authentication" }
-affinidi-did-common = { version = "0.6.2", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
-affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding" }
-affinidi-secrets-resolver = { version = "0.7.2", path = "../../core/affinidi-secrets-resolver" }
+affinidi-did-authentication = { version = "0.5.1", path = "../../identity/affinidi-did-authentication" }
+affinidi-did-common = { version = "0.6.4", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
+affinidi-encoding = { version = "0.2.2", path = "../../core/affinidi-encoding" }
+affinidi-secrets-resolver = { version = "0.7.3", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
 affinidi-task-utils = { version = "0.1", path = "../../core/affinidi-task-utils" }
 

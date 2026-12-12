@@ -25,7 +25,7 @@ affinidi-did-common = "0.6"
 | `p384` | Yes | P-384 key support |
 | `k256` | Yes | secp256k1 key support |
 | `key-agreement` | No | Sender/recipient key-agreement negotiation helpers (DIDComm encryption) |
-| `post-quantum` | No | Detection of the hybrid post-quantum DIDComm opt-in (ML-KEM-768) |
+| `post-quantum` | No | Detection of the hybrid post-quantum DIDComm opt-in (ML-KEM-768 or ML-KEM-1024) |
 | `ml-dsa` | No | ML-DSA-44/65/87 (FIPS 204) keys: generation, AKP JWKs, and `did:key` / `did:peer:0` resolution |
 
 ### ML-DSA DIDs

@@ -1,5 +1,14 @@
 # Affinidi Encoding Changelog
 
+## [0.2.2] - 2026-12-12
+
+Multicodec constants for ML-KEM-1024 keys
+
+- **Added: `ML_KEM_1024_PUB` (`0x120d`), `ML_KEM_1024_PRIV` (`0x1315`) and
+  `ML_KEM_1024_PUB_LEN` (1568)**, the registry's `mlkem-1024-pub` and
+  `mlkem-1024-priv` (draft) code points. As for ML-KEM-768, `Codec` gains no
+  variant and the private code is the expanded FIPS 203 decapsulation key.
+
 ## [0.2.1] - 2026-12-07
 
 Multicodec constants for ML-KEM-768 keys

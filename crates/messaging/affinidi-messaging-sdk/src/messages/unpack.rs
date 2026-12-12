@@ -396,8 +396,8 @@ impl SharedState {
             .zip(sender_public.as_ref())
             .map(|(kid, public)| SenderKey::new(kid, public));
 
-        // A hybrid post-quantum envelope names this recipient's ML-KEM-768
-        // key (`pq_kid`); load exactly that secret. A classical envelope has
+        // A hybrid post-quantum envelope names this recipient's ML-KEM key
+        // (`pq_kid`); load exactly that secret. A classical envelope has
         // none and decrypts as before.
         #[cfg(feature = "post-quantum")]
         let decrypted = {
@@ -462,13 +462,15 @@ impl SharedState {
         ))
     }
 
-    /// The ML-KEM-768 private key held for `pq_kid`, for a hybrid
-    /// post-quantum envelope addressed to us.
+    /// The ML-KEM private key (768 or 1024) held for `pq_kid`, for a hybrid
+    /// post-quantum envelope addressed to us. Decryption checks its set
+    /// against the envelope's alg.
     #[cfg(feature = "post-quantum")]
     async fn ml_kem_secret(
         &self,
         pq_kid: &str,
-    ) -> Result<affinidi_crypto::ml_kem::MlKem768PrivateKey, ATMError> {
+    ) -> Result<affinidi_crypto::ml_kem::MlKemPrivateKey, ATMError> {
+        use affinidi_crypto::ml_kem::{MlKemPrivateKey, ParameterSet};
         let refuse = |why: &str| {
             ATMError::DidcommError(
                 "Couldn't unpack incoming message".into(),
@@ -480,12 +482,11 @@ impl SharedState {
             .secrets_resolver()
             .get_secret(pq_kid)
             .await
-            .ok_or_else(|| refuse("no local ML-KEM-768 secret for the recipient's PQ key"))?;
-        if secret.get_key_type() != affinidi_crypto::KeyType::MlKem768 {
-            return Err(refuse("the recipient's PQ key is not an ML-KEM-768 key"));
-        }
-        affinidi_crypto::ml_kem::MlKem768PrivateKey::from_bytes(secret.get_private_bytes())
-            .map_err(|_| refuse("the local ML-KEM-768 secret is unusable"))
+            .ok_or_else(|| refuse("no local ML-KEM secret for the recipient's PQ key"))?;
+        let set = ParameterSet::from_key_type(secret.get_key_type())
+            .ok_or_else(|| refuse("the recipient's PQ key is not an ML-KEM key"))?;
+        MlKemPrivateKey::from_bytes(set, secret.get_private_bytes())
+            .map_err(|_| refuse("the local ML-KEM secret is unusable"))
     }
 
     /// Resolve the key-agreement public key an authcrypt `skid` names.

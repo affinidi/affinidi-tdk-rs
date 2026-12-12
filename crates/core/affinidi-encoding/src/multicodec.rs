@@ -68,6 +68,13 @@ pub const ML_KEM_768_PRIV: u64 = 0x1314;
 /// Length of an ML-KEM-768 public (encapsulation) key, FIPS 203.
 pub const ML_KEM_768_PUB_LEN: usize = 1184;
 
+// ML-KEM-1024, the CNSA 2.0 parameter set. Same treatment as ML-KEM-768:
+// plain constants, and `mlkem-1024-priv` is the 3168-byte expanded key.
+pub const ML_KEM_1024_PUB: u64 = 0x120d;
+pub const ML_KEM_1024_PRIV: u64 = 0x1315;
+/// Length of an ML-KEM-1024 public (encapsulation) key, FIPS 203.
+pub const ML_KEM_1024_PUB_LEN: usize = 1568;
+
 /// Known codec types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
@@ -397,6 +404,9 @@ mod tests {
         assert_eq!(ML_KEM_768_PUB, 0x120c, "mlkem-768-pub");
         assert_eq!(ML_KEM_768_PRIV, 0x1314, "mlkem-768-priv");
         assert_eq!(Codec::from_u64(ML_KEM_768_PUB), Codec::Unknown(0x120c));
+        assert_eq!(ML_KEM_1024_PUB, 0x120d, "mlkem-1024-pub");
+        assert_eq!(ML_KEM_1024_PRIV, 0x1315, "mlkem-1024-priv");
+        assert_eq!(Codec::from_u64(ML_KEM_1024_PUB), Codec::Unknown(0x120d));
 
         // Key lengths are the algorithms' own, and are the cheap check that
         // catches a truncated key without any base64 reasoning.

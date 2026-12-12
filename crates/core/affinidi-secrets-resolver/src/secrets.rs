@@ -11,7 +11,7 @@ use crate::multicodec::{
     ML_DSA_87_PUB,
 };
 #[cfg(feature = "ml-kem")]
-use crate::multicodec::{ML_KEM_768_PRIV, ML_KEM_768_PUB};
+use crate::multicodec::{ML_KEM_768_PRIV, ML_KEM_768_PUB, ML_KEM_1024_PRIV, ML_KEM_1024_PUB};
 use crate::{
     errors::{Result, SecretsResolverError},
     multicodec::{
@@ -531,6 +531,8 @@ impl Secret {
             }
             #[cfg(feature = "ml-kem")]
             ML_KEM_768_PRIV => Secret::from_ml_kem_768_bytes(kid, private_bytes.data()),
+            #[cfg(feature = "ml-kem")]
+            ML_KEM_1024_PRIV => Secret::from_ml_kem_1024_bytes(kid, private_bytes.data()),
             _ => Err(SecretsResolverError::KeyError(
                 "Unsupported key type in from_multibase".into(),
             )),
@@ -587,6 +589,10 @@ impl Secret {
             }
             #[cfg(feature = "ml-kem")]
             KeyType::MlKem768 => MultiEncodedBuf::encode_bytes(ML_KEM_768_PUB, &self.public_bytes),
+            #[cfg(feature = "ml-kem")]
+            KeyType::MlKem1024 => {
+                MultiEncodedBuf::encode_bytes(ML_KEM_1024_PUB, &self.public_bytes)
+            }
             _ => {
                 return Err(SecretsResolverError::KeyError(
                     "Unsupported key type".into(),
@@ -658,6 +664,10 @@ impl Secret {
             #[cfg(feature = "ml-kem")]
             KeyType::MlKem768 => {
                 MultiEncodedBuf::encode_bytes(ML_KEM_768_PRIV, &self.private_bytes)
+            }
+            #[cfg(feature = "ml-kem")]
+            KeyType::MlKem1024 => {
+                MultiEncodedBuf::encode_bytes(ML_KEM_1024_PRIV, &self.private_bytes)
             }
             _ => {
                 return Err(SecretsResolverError::KeyError(

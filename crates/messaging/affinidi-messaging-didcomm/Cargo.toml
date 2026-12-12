@@ -1,7 +1,7 @@
 [package]
 name = "affinidi-messaging-didcomm"
 description = "DIDComm v2.1 messaging implementation for the Affinidi TDK"
-version = "0.17.2"
+version = "0.17.3"
 edition.workspace = true
 authors.workspace = true
 readme = "README.md"
@@ -19,7 +19,7 @@ messaging-core = ["dep:affinidi-messaging-core", "dep:async-trait", "dep:affinid
 # Attachment, AttachmentData) for structure-aware coverage-guided fuzzing. No
 # runtime/behaviour change; pull it in only from a fuzz harness or dev build.
 arbitrary = ["dep:arbitrary"]
-# Opt-in hybrid post-quantum envelope (ECDH + ML-KEM-768) and ML-DSA-65 JWS.
+# Opt-in hybrid post-quantum envelope (ECDH + ML-KEM-768 or ML-KEM-1024) and ML-DSA-65 JWS.
 # An Affinidi extension to DIDComm v2.1: used only when both parties'
 # DID documents advertise it. Classical messages are unchanged either way.
 post-quantum = ["affinidi-crypto/ml-kem", "affinidi-crypto/ml-dsa"]
@@ -28,7 +28,7 @@ post-quantum = ["affinidi-crypto/ml-kem", "affinidi-crypto/ml-dsa"]
 # JOSE crypto primitives (#327) — this crate owns only the DIDComm/JOSE
 # envelope layer; all key agreement, KDF, key-wrap, content-encryption,
 # and signing live in affinidi-crypto's `jose` module.
-affinidi-crypto = { version = "0.5.2", path = "../../core/affinidi-crypto", features = ["jose"] }
+affinidi-crypto = { version = "0.5.3", path = "../../core/affinidi-crypto", features = ["jose"] }
 
 # Curve crates — still used directly by the adapter for SEC1 point
 # encoding (`ToSec1Point`) on resolved public keys. The `ecdsa` feature adds

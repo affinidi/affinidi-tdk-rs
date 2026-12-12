@@ -1,5 +1,18 @@
 # Affinidi DID Authentication
 
+## [0.5.1] - 2026-12-12
+
+Hybrid post-quantum authcrypt for the authentication exchange, behind a new `post-quantum` feature
+
+- **Added: feature `post-quantum` (off by default; affinidi-messaging-sdk's
+  `post-quantum` turns it on).** When the service's DID document lists an
+  ML-KEM key in `keyAgreement` and the `didcomm/v2;env=pq-hybrid` accept
+  profile, the authentication message is packed `ECDH-1PU+MLKEM1024+A256KW`
+  (or the 768 alg for a 768 key). Otherwise it stays standard DIDComm v2.1,
+  as before.
+- Requires affinidi-messaging-didcomm 0.17.3, affinidi-did-common 0.6.4 and
+  affinidi-crypto 0.5.3.
+
 ## [0.5.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-did-resolver-cache-sdk's `DIDCacheClient`, affinidi-secrets-resolver's resolver traits, affinidi-messaging-didcomm's types and affinidi-did-common's `Document` appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.
