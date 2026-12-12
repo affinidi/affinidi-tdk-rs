@@ -1,5 +1,26 @@
 # Changelog — `affinidi-tdk`
 
+## [0.54.0] - 2026-12-12
+
+`verify_data` checks the key against the proof's purpose; new `verify_data_for_purpose`
+
+**Breaking (behaviour): verification is stricter.** No signature changes, but a proof
+`verify_data` accepted before is now refused when its key is not listed under the
+relationship its `proofPurpose` names, so this is a minor bump. Callers whose
+controllers list signing keys only in `verificationMethod` must add them to the
+relationship they sign for.
+
+- **Changed: `TDK::verify_data` also checks that the proof's verification method is listed
+  in the resolved DID Document under the relationship its `proofPurpose` names**
+  (`assertionMethod`, `authentication`, `capabilityInvocation` or `capabilityDelegation`).
+  Otherwise, and for any other `proofPurpose` (`keyAgreement` included), it returns
+  `DataIntegrityError::Conformance`. A relationship entry given as a relative DID URL
+  (`#key-1`) is resolved against the DID first, since not every resolver makes it
+  absolute.
+- **Added: `TDK::verify_data_for_purpose`**, which also requires the proof's `proofPurpose`
+  to be the one the caller expects, for example `assertionMethod` for a credential.
+- No signature changes.
+
 ## [0.53.1] - 2026-12-06
 
 requires affinidi-did-webs 0.16 and did-scid 0.6.2
