@@ -863,6 +863,12 @@ where
 /// picks the first recipient key agreement key on the **same curve**.
 /// This avoids curve mismatches when the recipient advertises multiple
 /// key agreement keys across different curves (e.g. secp256k1 + X25519).
+///
+/// With the `post-quantum` feature, the message uses hybrid post-quantum
+/// authcrypt when the recipient's document opts in (an ML-KEM key in
+/// `keyAgreement` plus the `didcomm/v2;env=pq-hybrid` accept profile), with
+/// its strongest ML-KEM key (1024, then 768); standard DIDComm v2.1
+/// otherwise.
 async fn _pack_encrypted_for_did<S>(
     msg: &Message,
     sender_did: &str,
@@ -931,7 +937,30 @@ where
             )
         })?;
 
-    // 3. Pack with authcrypt.
+    // 3. Pack with authcrypt, hybrid post-quantum when the recipient opts in.
+    #[cfg(feature = "post-quantum")]
+    if let Some((pq_kid, pq_public)) = affinidi_did_common::key_negotiation::recipient_ml_kem_key(
+        &recipient_doc.doc,
+        &recipient_ka_kids,
+    ) {
+        debug!("hybrid post-quantum authcrypt to {pq_kid}");
+        let plaintext = msg
+            .to_json()
+            .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")))?;
+        return affinidi_messaging_didcomm::jwe::encrypt::authcrypt_pq(
+            &plaintext,
+            sender_kid,
+            sender_private,
+            &[affinidi_messaging_didcomm::jwe::encrypt::PqRecipient {
+                kid: pairing.recipient_kid,
+                public: &pairing.recipient_pub,
+                pq_kid,
+                pq_public: &pq_public,
+            }],
+        )
+        .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")));
+    }
+
     pack::pack_encrypted_authcrypt(
         msg,
         sender_kid,
@@ -1771,6 +1800,118 @@ mod tests {
     // curve-mismatch bug — recipient [Ed25519(undecodable), P-256, X25519],
     // X25519 sender → skip the first two and pick X25519 — plus the
     // both-sets-named failure message.
+    /// The authentication exchange is hybrid post-quantum authcrypt to a
+    /// service that publishes an ML-KEM key and the pq-hybrid profile, and
+    /// standard DIDComm v2.1 to one that does not.
+    #[cfg(feature = "post-quantum")]
+    #[tokio::test]
+    async fn the_auth_message_is_hybrid_only_when_the_service_opts_in() {
+        use super::{_pack_encrypted_for_did, DIDCacheClient, Document, Message, json};
+        use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
+        use affinidi_crypto::ml_kem::MlKem1024PrivateKey;
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+        use affinidi_messaging_didcomm::jwe::decrypt::{SenderKey, decrypt_bound_pq};
+        use affinidi_messaging_didcomm::jwe::envelope::{ALG_AUTHCRYPT_PQ_1024, Jwe};
+        use affinidi_secrets_resolver::{SimpleSecretsResolver, secrets::Secret};
+
+        let (alice, pq_service, classical_service) = (
+            "did:web:alice",
+            "did:web:pq.example",
+            "did:web:classical.example",
+        );
+        let alice_secret = Secret::generate_x25519(Some(&format!("{alice}#x")), None).unwrap();
+        let alice_ka =
+            PrivateKeyAgreement::from_raw_bytes(Curve::X25519, alice_secret.get_private_bytes())
+                .unwrap();
+        let service_ka = PrivateKeyAgreement::generate(Curve::X25519);
+        let service_pq = MlKem1024PrivateKey::generate();
+        let doc = |did: &str, ka: &PrivateKeyAgreement, pq: Option<&MlKem1024PrivateKey>| {
+            let mut methods = vec![serde_json::json!({
+                "id": format!("{did}#x"),
+                "type": "JsonWebKey2020",
+                "controller": did,
+                "publicKeyJwk": ka.public_key().to_jwk(),
+            })];
+            let mut key_agreement = vec![format!("{did}#x")];
+            let mut accept = vec!["didcomm/v2"];
+            if let Some(pq) = pq {
+                methods.push(serde_json::json!({
+                    "id": format!("{did}#pq"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": affinidi_encoding::encode_multikey(
+                        affinidi_encoding::ML_KEM_1024_PUB,
+                        &pq.public_key().to_bytes(),
+                    ),
+                }));
+                key_agreement.push(format!("{did}#pq"));
+                accept.insert(0, "didcomm/v2;env=pq-hybrid");
+            }
+            serde_json::from_value::<Document>(serde_json::json!({
+                "id": did,
+                "verificationMethod": methods,
+                "keyAgreement": key_agreement,
+                "service": [{
+                    "id": format!("{did}#didcomm"),
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": { "uri": "https://example.com", "accept": accept },
+                }],
+            }))
+            .unwrap()
+        };
+
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        resolver
+            .add_did_document(alice, doc(alice, &alice_ka, None))
+            .await;
+        resolver
+            .add_did_document(pq_service, doc(pq_service, &service_ka, Some(&service_pq)))
+            .await;
+        resolver
+            .add_did_document(classical_service, doc(classical_service, &service_ka, None))
+            .await;
+        let secrets = SimpleSecretsResolver::new(&[alice_secret]).await;
+
+        let msg = Message::build(
+            "m-1",
+            "https://affinidi.com/atm/1.0/authenticate",
+            json!({}),
+        )
+        .finalize();
+        let alg = |jwe: &str| {
+            let jwe: Jwe = serde_json::from_str(jwe).unwrap();
+            affinidi_messaging_didcomm::jwe::envelope::ProtectedHeader::from_base64url(
+                &jwe.protected,
+            )
+            .unwrap()
+            .alg
+        };
+
+        let hybrid = _pack_encrypted_for_did(&msg, alice, pq_service, &resolver, &secrets)
+            .await
+            .unwrap();
+        assert_eq!(alg(&hybrid), ALG_AUTHCRYPT_PQ_1024);
+        let alice_pub = alice_ka.public_key();
+        let sender_kid = format!("{alice}#x");
+        let out = decrypt_bound_pq(
+            &hybrid,
+            &format!("{pq_service}#x"),
+            &service_ka,
+            &service_pq,
+            Some(SenderKey::new(&sender_kid, &alice_pub)),
+        )
+        .unwrap();
+        assert!(out.is_post_quantum() && out.authenticated);
+
+        let classical =
+            _pack_encrypted_for_did(&msg, alice, classical_service, &resolver, &secrets)
+                .await
+                .unwrap();
+        assert_eq!(alg(&classical), "ECDH-1PU+A256KW");
+    }
+
     #[test]
     fn authcrypt_negotiation_at_call_site() {
         use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};

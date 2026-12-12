@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.54.7] - 2026-12-12
+
+Hybrid post-quantum DIDComm with ML-KEM-1024 when the recipient publishes it
+
+- **`pack_encrypted` prefers ML-KEM-1024 over ML-KEM-768.** When the
+  recipient's DID document opts in to hybrid post-quantum DIDComm, the
+  envelope uses its strongest ML-KEM key: `ECDH-1PU+MLKEM1024+A256KW` /
+  `ECDH-ES+MLKEM1024+A256KW` for a 1024 key, the 768 algs otherwise. No API
+  change. Authcrypt still needs the sender's document to opt in too (with
+  either set); a classical peer still gets standard DIDComm v2.1.
+- `unpack` opens 1024 envelopes with a local ML-KEM-1024 secret and reports
+  `post_quantum: true` for them.
+- Requires affinidi-messaging-didcomm 0.17.3, affinidi-did-common 0.6.4,
+  affinidi-crypto 0.5.3, affinidi-secrets-resolver 0.7.3.
+
 ## [0.54.6] - 2026-12-12
 
 The websocket transport collects a live push the mediator could not make

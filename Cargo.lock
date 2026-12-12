@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-authentication"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.54.6"
+version = "0.54.7"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",

@@ -1,7 +1,7 @@
 //! Opt-in hybrid post-quantum DIDComm through the SDK.
 //!
 //! Each party is a did:webvh served on loopback whose document lists an X25519
-//! key and, when it opts in, an ML-KEM-768 key in `keyAgreement` plus the
+//! key and, when it opts in, an ML-KEM-768 and/or ML-KEM-1024 key in `keyAgreement` plus the
 //! `didcomm/v2;env=pq-hybrid` accept profile on its DIDCommMessaging service.
 //! `pack_encrypted` uses the hybrid envelope only when the documents opt in
 //! (both for authcrypt, the recipient for anoncrypt) and standard DIDComm v2.1
@@ -14,7 +14,8 @@ use affinidi_did_resolver_cache_sdk::{
     DIDCacheClient, config::DIDCacheConfigBuilder, network_resolvers::HostPolicy,
 };
 use affinidi_messaging_didcomm::jwe::envelope::{
-    ALG_ANONCRYPT_PQ, ALG_AUTHCRYPT_PQ, Jwe, ProtectedHeader,
+    ALG_ANONCRYPT_PQ, ALG_ANONCRYPT_PQ_1024, ALG_AUTHCRYPT_PQ, ALG_AUTHCRYPT_PQ_1024, Jwe,
+    ProtectedHeader,
 };
 use affinidi_messaging_didcomm::jws::sign;
 use affinidi_messaging_didcomm::message::Message;
@@ -53,6 +54,10 @@ async fn serve(listener: TcpListener, body: String) {
 enum OptIn {
     /// ML-KEM-768 key and the pq-hybrid accept profile.
     Full,
+    /// ML-KEM-1024 key and the pq-hybrid accept profile.
+    Full1024,
+    /// ML-KEM-768 and ML-KEM-1024 keys and the pq-hybrid accept profile.
+    FullBoth,
     /// ML-KEM-768 key but no accept profile: not opted in.
     KeyOnly,
     /// Neither: a classical DIDComm v2.1 party.
@@ -81,7 +86,15 @@ async fn party(opt_in: OptIn) -> Party {
     let update_pk = update_key.get_public_keymultibase().unwrap();
     update_key.id = format!("did:key:{update_pk}#{update_pk}");
     let mut x25519 = Secret::generate_x25519(None, None).unwrap();
-    let mut mlkem = Secret::generate_ml_kem_768(None, None);
+    let mut mlkem = match opt_in {
+        OptIn::Full | OptIn::KeyOnly => vec![(Secret::generate_ml_kem_768(None, None), "key-pq")],
+        OptIn::Full1024 => vec![(Secret::generate_ml_kem_1024(None, None), "key-pq1024")],
+        OptIn::FullBoth => vec![
+            (Secret::generate_ml_kem_768(None, None), "key-pq"),
+            (Secret::generate_ml_kem_1024(None, None), "key-pq1024"),
+        ],
+        OptIn::None => vec![],
+    };
     let signing = Secret::generate_ml_dsa_65(None, None);
     let signing_44 = Secret::generate_ml_dsa_44(None, None);
     let signing_87 = Secret::generate_ml_dsa_87(None, None);
@@ -124,17 +137,19 @@ async fn party(opt_in: OptIn) -> Party {
         }),
     ];
     let mut key_agreement = vec![json!(format!("{template}#key-1"))];
-    if !matches!(opt_in, OptIn::None) {
+    for (key, fragment) in &mlkem {
         methods.push(json!({
-            "id": format!("{template}#key-pq"),
+            "id": format!("{template}#{fragment}"),
             "type": "Multikey",
-            "publicKeyMultibase": mlkem.get_public_keymultibase().unwrap(),
+            "publicKeyMultibase": key.get_public_keymultibase().unwrap(),
             "controller": template
         }));
-        key_agreement.push(json!(format!("{template}#key-pq")));
+        key_agreement.push(json!(format!("{template}#{fragment}")));
     }
     let accept = match opt_in {
-        OptIn::Full => json!(["didcomm/v2;env=pq-hybrid", "didcomm/v2"]),
+        OptIn::Full | OptIn::Full1024 | OptIn::FullBoth => {
+            json!(["didcomm/v2;env=pq-hybrid", "didcomm/v2"])
+        }
         _ => json!(["didcomm/v2"]),
     };
     let doc = json!({
@@ -177,7 +192,9 @@ async fn party(opt_in: OptIn) -> Party {
         .unwrap()
         .to_string();
     x25519.id = format!("{did}#key-1");
-    mlkem.id = format!("{did}#key-pq");
+    for (key, fragment) in &mut mlkem {
+        key.id = format!("{did}#{fragment}");
+    }
 
     let resolver = DIDCacheClient::new(
         DIDCacheConfigBuilder::default()
@@ -193,7 +210,9 @@ async fn party(opt_in: OptIn) -> Party {
         .unwrap();
     let tdk = Arc::new(TDKSharedState::new(tdk_config).await.unwrap());
     tdk.secrets_resolver().insert(x25519).await;
-    tdk.secrets_resolver().insert(mlkem).await;
+    for (key, _) in mlkem {
+        tdk.secrets_resolver().insert(key).await;
+    }
     // Accept anonymous and signed-only envelopes too, so anoncrypt and
     // ML-DSA-65 signatures can be exercised.
     let mut policy = UnpackPolicy::default();
@@ -266,6 +285,44 @@ async fn authcrypt_stays_classical_unless_the_sender_also_opts_in() {
     assert_eq!(alg, "ECDH-1PU+A256KW");
     assert!(authenticated);
     assert!(!pq);
+}
+
+#[tokio::test]
+async fn ml_kem_1024_is_used_when_the_recipient_publishes_it() {
+    let (alice, bob) = (party(OptIn::Full).await, party(OptIn::Full1024).await);
+    assert_eq!(
+        send(&alice, &bob, true).await,
+        (ALG_AUTHCRYPT_PQ_1024.to_string(), true, true)
+    );
+    assert_eq!(
+        send(&alice, &bob, false).await,
+        (ALG_ANONCRYPT_PQ_1024.to_string(), false, true)
+    );
+    // Back to a 768-only recipient, from a 1024-only sender.
+    assert_eq!(
+        send(&bob, &alice, true).await,
+        (ALG_AUTHCRYPT_PQ.to_string(), true, true)
+    );
+}
+
+#[tokio::test]
+async fn ml_kem_1024_is_preferred_over_768() {
+    let (alice, bob) = (party(OptIn::Full).await, party(OptIn::FullBoth).await);
+    assert_eq!(send(&alice, &bob, true).await.0, ALG_AUTHCRYPT_PQ_1024);
+    assert_eq!(send(&alice, &bob, false).await.0, ALG_ANONCRYPT_PQ_1024);
+}
+
+#[tokio::test]
+async fn a_classical_peer_stays_classical_against_a_1024_party() {
+    let (alice, bob) = (party(OptIn::Full1024).await, party(OptIn::None).await);
+    assert_eq!(
+        send(&alice, &bob, true).await,
+        ("ECDH-1PU+A256KW".to_string(), true, false)
+    );
+    assert_eq!(
+        send(&bob, &alice, true).await,
+        ("ECDH-1PU+A256KW".to_string(), true, false)
+    );
 }
 
 #[tokio::test]
