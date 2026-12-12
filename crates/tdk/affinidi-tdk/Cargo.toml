@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-tdk"
-version = "0.53.1"
+version = "0.53.2"
 description.workspace = true
 edition.workspace = true
 authors.workspace = true

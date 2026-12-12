@@ -167,6 +167,16 @@ impl TDK {
     /// Verify a Data Integrity proof, resolving the public key from the
     /// `proof.verification_method` DID URL.
     ///
+    /// The verification method must be listed in the resolved DID Document
+    /// under the verification relationship the proof's `proofPurpose` names:
+    /// `assertionMethod`, `authentication`, `capabilityInvocation` or
+    /// `capabilityDelegation`. A key the controller listed only under another
+    /// relationship is refused, and so is any other `proofPurpose`,
+    /// `keyAgreement` included. A caller that expects one purpose, such as
+    /// `assertionMethod` for a credential, should use
+    /// [`TDK::verify_data_for_purpose`], which also refuses a proof made for
+    /// a different purpose.
+    ///
     /// If you already hold the public key bytes, prefer
     /// [`DataIntegrityProof::verify_with_public_key`] to skip the resolver
     /// hop. The `context` argument, when set, is checked against the proof's
@@ -185,6 +195,7 @@ impl TDK {
         S: Serialize,
     {
         use affinidi_did_common::document::DocumentExt;
+        use affinidi_did_common::scid::same_reference;
         use affinidi_tdk_common::errors::TDKError;
 
         let (did, _) = proof.verification_method.split_once('#').ok_or_else(|| {
@@ -203,6 +214,33 @@ impl TDK {
                     proof.verification_method
                 )))
             })?;
+
+        // The controller authorises a key for a purpose by listing it under
+        // that verification relationship. A key listed only for
+        // authentication cannot make an assertion, and keyAgreement, or a
+        // purpose that names no relationship here, authorises no proof.
+        let relationship = match proof.proof_purpose.as_str() {
+            "assertionMethod" => &resolved.doc.assertion_method,
+            "authentication" => &resolved.doc.authentication,
+            "capabilityInvocation" => &resolved.doc.capability_invocation,
+            "capabilityDelegation" => &resolved.doc.capability_delegation,
+            other => {
+                return Err(TDKError::DataIntegrity(DataIntegrityError::Conformance(
+                    format!("proofPurpose {other} names no relationship a proof can be made under"),
+                )));
+            }
+        };
+        if !relationship
+            .iter()
+            .any(|entry| same_reference(entry.get_id(), &proof.verification_method))
+        {
+            return Err(TDKError::DataIntegrity(DataIntegrityError::Conformance(
+                format!(
+                    "{} is not listed under {} in the resolved DID Document",
+                    proof.verification_method, proof.proof_purpose
+                ),
+            )));
+        }
 
         let public_bytes =
             vm.get_public_key_bytes()
@@ -224,6 +262,38 @@ impl TDK {
             verified: true,
             verified_document: None,
         })
+    }
+
+    /// Verify a Data Integrity proof that must have been made for
+    /// `expected_purpose`, such as `"assertionMethod"` for a credential or
+    /// `"authentication"` for a presentation.
+    ///
+    /// A proof whose `proofPurpose` is anything else is refused before any
+    /// DID is resolved. Otherwise this is [`TDK::verify_data`], so the key
+    /// must also be listed under that relationship in the resolved DID
+    /// Document.
+    #[cfg(feature = "data-integrity")]
+    pub async fn verify_data_for_purpose<S>(
+        &self,
+        signed_doc: &S,
+        context: Option<Vec<String>>,
+        proof: &DataIntegrityProof,
+        expected_purpose: &str,
+    ) -> Result<VerificationProof>
+    where
+        S: Serialize,
+    {
+        use affinidi_tdk_common::errors::TDKError;
+
+        if proof.proof_purpose != expected_purpose {
+            return Err(TDKError::DataIntegrity(DataIntegrityError::Conformance(
+                format!(
+                    "proofPurpose is {}, expected {expected_purpose}",
+                    proof.proof_purpose
+                ),
+            )));
+        }
+        self.verify_data(signed_doc, context, proof).await
     }
 }
 
@@ -309,6 +379,148 @@ mod tests {
                 matches!(result, Err(TDKError::DIDResolver(_))),
                 "expected DIDResolver error, got {result:?}"
             );
+        }
+
+        /// A key may only make a proof for a purpose its controller listed it
+        /// under. These sign real proofs with `key-1` of `did:example:alice`,
+        /// whose DID Document lists that key under the given relationships.
+        mod proof_purpose {
+            use affinidi_data_integrity::{DataIntegrityError, SignOptions};
+            use affinidi_did_common::Document;
+            use affinidi_secrets_resolver::secrets::Secret;
+            use affinidi_tdk_common::errors::TDKError;
+            use serde_json::{Value, json};
+
+            use super::tdk;
+            use crate::{DataIntegrityProof, TDK};
+
+            const ALICE: &str = "did:example:alice";
+            const KEY: &str = "did:example:alice#key-1";
+
+            /// A TDK whose resolver holds Alice's DID Document, with `key-1`
+            /// listed under exactly `relationships`, and the secret of `key-1`.
+            async fn alice(relationships: &[&str]) -> (TDK, Secret) {
+                let tdk = tdk().await;
+                let secret = Secret::generate_ed25519(Some(KEY), Some(&[7u8; 32]));
+                let mut doc = json!({
+                    "@context": ["https://www.w3.org/ns/did/v1"],
+                    "id": ALICE,
+                    "verificationMethod": [{
+                        "id": KEY,
+                        "type": "Multikey",
+                        "controller": ALICE,
+                        "publicKeyMultibase": secret.get_public_keymultibase().expect("multibase key"),
+                    }],
+                });
+                for relationship in relationships {
+                    doc[*relationship] = json!([KEY]);
+                }
+                let doc: Document = serde_json::from_value(doc).expect("DID Document");
+                let mut resolver = tdk.did_resolver().clone();
+                resolver.add_did_document(ALICE, doc).await;
+                (tdk, secret)
+            }
+
+            async fn signed(secret: &Secret, purpose: &str) -> (Value, DataIntegrityProof) {
+                let doc = json!({ "claim": "Alice holds a membership credential" });
+                let proof = DataIntegrityProof::sign(
+                    &doc,
+                    secret,
+                    SignOptions::new().with_proof_purpose(purpose),
+                )
+                .await
+                .expect("signs");
+                (doc, proof)
+            }
+
+            fn assert_refused<T: std::fmt::Debug>(result: crate::Result<T>, wanted: &str) {
+                match result {
+                    Err(TDKError::DataIntegrity(DataIntegrityError::Conformance(reason))) => {
+                        assert!(reason.contains(wanted), "unexpected reason: {reason}");
+                    }
+                    other => panic!("expected a Conformance refusal, got {other:?}"),
+                }
+            }
+
+            #[tokio::test]
+            async fn a_key_listed_for_the_purpose_verifies() {
+                let (tdk, secret) = alice(&["assertionMethod"]).await;
+                let (doc, proof) = signed(&secret, "assertionMethod").await;
+                let verified = tdk.verify_data(&doc, None, &proof).await.expect("verifies");
+                assert!(verified.verified);
+            }
+
+            #[tokio::test]
+            async fn a_key_listed_only_for_authentication_cannot_make_an_assertion() {
+                let (tdk, secret) = alice(&["authentication"]).await;
+                let (doc, proof) = signed(&secret, "assertionMethod").await;
+                assert_refused(
+                    tdk.verify_data(&doc, None, &proof).await,
+                    "is not listed under assertionMethod",
+                );
+            }
+
+            #[tokio::test]
+            async fn key_agreement_and_unknown_purposes_authorise_no_proof() {
+                let all = [
+                    "authentication",
+                    "assertionMethod",
+                    "keyAgreement",
+                    "capabilityInvocation",
+                    "capabilityDelegation",
+                ];
+                let (tdk, secret) = alice(&all).await;
+                for purpose in ["keyAgreement", "contentSigning"] {
+                    let (doc, proof) = signed(&secret, purpose).await;
+                    assert_refused(
+                        tdk.verify_data(&doc, None, &proof).await,
+                        "names no relationship",
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn each_signing_relationship_authorises_its_own_purpose() {
+                for purpose in [
+                    "authentication",
+                    "assertionMethod",
+                    "capabilityInvocation",
+                    "capabilityDelegation",
+                ] {
+                    let (tdk, secret) = alice(&[purpose]).await;
+                    let (doc, proof) = signed(&secret, purpose).await;
+                    tdk.verify_data(&doc, None, &proof)
+                        .await
+                        .unwrap_or_else(|e| panic!("{purpose}: {e:?}"));
+                }
+            }
+
+            #[tokio::test]
+            async fn verify_data_for_purpose_refuses_a_proof_made_for_another_purpose() {
+                let (tdk, secret) = alice(&["authentication", "assertionMethod"]).await;
+                let (doc, proof) = signed(&secret, "authentication").await;
+                assert_refused(
+                    tdk.verify_data_for_purpose(&doc, None, &proof, "assertionMethod")
+                        .await,
+                    "expected assertionMethod",
+                );
+                let verified = tdk
+                    .verify_data_for_purpose(&doc, None, &proof, "authentication")
+                    .await
+                    .expect("verifies for its own purpose");
+                assert!(verified.verified);
+            }
+
+            #[tokio::test]
+            async fn verify_data_for_purpose_still_needs_the_key_listed() {
+                let (tdk, secret) = alice(&["authentication"]).await;
+                let (doc, proof) = signed(&secret, "assertionMethod").await;
+                assert_refused(
+                    tdk.verify_data_for_purpose(&doc, None, &proof, "assertionMethod")
+                        .await,
+                    "is not listed under assertionMethod",
+                );
+            }
         }
     }
 }
