@@ -1,5 +1,11 @@
 //! # DID Peer Method
 //!
+//! **Deprecated: this crate is no longer maintained.** 0.7.6 is its last
+//! release. did:peer resolution and creation now live in
+//! [`affinidi-did-common`](https://crates.io/crates/affinidi-did-common)
+//! (`DID::resolve`, `DID::generate_peer`), and resolution with caching in
+//! [`affinidi-did-resolver-cache-sdk`](https://crates.io/crates/affinidi-did-resolver-cache-sdk).
+//!
 //! The `did-peer` method is a DID method that is designed to be used for peer-to-peer communication.
 //! It is based on did:key which can be used for Verification (V) and Encryption (E) purposes.
 //! It also supports services (S) which can be used to define endpoints for communication.
@@ -369,6 +375,14 @@ impl DIDPeer {
         if !method_specific_id.starts_with('2') {
             return Err(DIDPeerError::MethodNotSupported);
         }
+        // did:peer:2 must be followed by '.' and its elements. Checked before
+        // slicing: a DID from an untrusted sender such as `did:peer:2` or
+        // `did:peer:2é` must be an error, not a panic (affinidi-tdk-rs#1228).
+        let Some(elements) = method_specific_id.strip_prefix("2.") else {
+            return Err(DIDPeerError::KeyParsingError(format!(
+                "did:peer:2 must have the form did:peer:2.<elements>, got {did}"
+            )));
+        };
 
         let mut context = BTreeMap::new();
         context.insert("@base".to_string(), serde_json::json!(method_specific_id));
@@ -384,7 +398,7 @@ impl DIDPeer {
 
         // Split the DID for peer on '.'s, we skip the first one
         // did:peer:2.(process from here)
-        let parts: Vec<&str> = method_specific_id[2..].split('.').collect();
+        let parts: Vec<&str> = elements.split('.').collect();
         let mut key_count: u32 = 0;
         let mut service_idx: u32 = 0;
 

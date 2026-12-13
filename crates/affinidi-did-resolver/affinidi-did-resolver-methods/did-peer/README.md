@@ -1,5 +1,14 @@
 # did-peer Rust implementation
 
+> **Deprecated: this crate is no longer maintained.** 0.7.6 is its last release
+> and only fixes a panic on malformed `did:peer:2` input
+> ([affinidi-tdk-rs#1228](https://github.com/affinidi/affinidi-tdk-rs/issues/1228)).
+> did:peer resolution and creation now live in
+> [`affinidi-did-common`](https://crates.io/crates/affinidi-did-common)
+> (`DID::resolve`, `DID::generate_peer`), and resolution with caching in
+> [`affinidi-did-resolver-cache-sdk`](https://crates.io/crates/affinidi-did-resolver-cache-sdk).
+> Please migrate.
+
 [![Crates.io](https://img.shields.io/crates/v/did-peer.svg)](https://crates.io/crates/did-peer)
 [![Documentation](https://docs.rs/did-peer/badge.svg)](https://docs.rs/did-peer)
 [![Rust](https://img.shields.io/badge/rust-1.88.0%2B-blue.svg?maxAge=3600)](https://github.com/affinidi/affinidi-tdk-rs/tree/main/crates/affinidi-did-resolver/affinidi-did-resolver-methods/did-peer)
