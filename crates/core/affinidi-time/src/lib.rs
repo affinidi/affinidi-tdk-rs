@@ -240,6 +240,20 @@ impl Rfc3339Timestamp {
         Ok(Self { text, instant })
     }
 
+    /// A timestamp for `time` in whole seconds, written as
+    /// [`format_rfc3339_secs`] writes it: the form for stamping a new
+    /// document, where a full-precision time would be a fingerprint.
+    pub fn from_system_time_secs(time: SystemTime) -> Result<Self, TimeError> {
+        let text = format_rfc3339_secs(time)?;
+        let instant = parse_rfc3339(&text)?;
+        Ok(Self { text, instant })
+    }
+
+    /// The current time in whole seconds; see [`Self::from_system_time_secs`].
+    pub fn now_secs() -> Result<Self, TimeError> {
+        Self::from_system_time_secs(SystemTime::now())
+    }
+
     /// The timestamp as it was given.
     pub fn as_str(&self) -> &str {
         &self.text
@@ -668,6 +682,15 @@ mod tests {
         let ts = Rfc3339Timestamp::from_system_time(at(1_797_138_000, 500_000_000)).unwrap();
         assert_eq!(ts.as_str(), "2026-12-13T05:00:00.500Z");
         assert_eq!(SystemTime::from(ts), at(1_797_138_000, 500_000_000));
+    }
+
+    #[test]
+    fn a_timestamp_in_whole_seconds_drops_the_fraction() {
+        let ts = Rfc3339Timestamp::from_system_time_secs(at(1_797_138_000, 999_999_999)).unwrap();
+        assert_eq!(ts.as_str(), "2026-12-13T05:00:00Z");
+        assert_eq!(ts.system_time(), epoch(1_797_138_000));
+        let now = Rfc3339Timestamp::now_secs().unwrap();
+        assert!(now.as_str().ends_with('Z') && !now.as_str().contains('.'));
     }
 
     #[test]
