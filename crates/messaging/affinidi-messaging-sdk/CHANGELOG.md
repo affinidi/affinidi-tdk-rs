@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.54.7] - 2026-12-12
+
+The websocket transport re-authenticates after a 401 at the upgrade (#1193)
+
+- **Fixed:** a mediator that lost its sessions (its store cleared on restart, say)
+  refuses the cached access token with `401` at the websocket upgrade. The transport
+  kept retrying that token until it was due for refresh, leaving the client
+  unreachable for up to an access-token lifetime (about 15 minutes at the default
+  900 s). It now drops the profile/mediator pair's cached tokens on a `401` at the
+  upgrade, so the next attempt, after the usual backoff, authenticates afresh.
+  Other refusals (`429`, `403`, `503`) keep the cached token, as before.
+- No API changes. Send, ack and reconnect-state semantics (R1.1, R1.7, R6.2) are
+  unchanged.
+
 ## [0.54.6] - 2026-12-12
 
 The websocket transport collects a live push the mediator could not make
