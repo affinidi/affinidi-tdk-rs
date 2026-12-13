@@ -131,34 +131,11 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb32ddc8522ce8026eab35969400479b84f9f2c6bbf6e44533720de379f570f5"
-dependencies = [
- "affinidi-crypto",
- "affinidi-encoding",
- "affinidi-rdf-encoding",
- "affinidi-secrets-resolver",
- "async-trait",
- "chrono",
- "ed25519-dalek",
- "multibase",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "sha2 0.11.3",
- "thiserror 2.0.21",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "affinidi-data-integrity"
 version = "0.11.0"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
- "affinidi-data-integrity 0.11.0",
+ "affinidi-data-integrity",
  "affinidi-encoding",
  "affinidi-rdf-encoding",
  "affinidi-secrets-resolver",
@@ -183,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-authentication"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -261,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.4"
+version = "0.11.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -277,7 +254,6 @@ dependencies = [
  "agent-names",
  "ahash",
  "base64 0.23.1",
- "chrono",
  "clap",
  "did-ebsi",
  "did-example",
@@ -308,18 +284,18 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-server"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-rate-limit",
  "affinidi-secrets-resolver",
  "affinidi-task-utils",
+ "affinidi-time",
  "agent-names",
  "ahash",
  "axum",
  "axum-server",
- "chrono",
  "clap",
  "didwebvh-rs",
  "futures-util",
@@ -618,7 +594,6 @@ dependencies = [
  "affinidi-tsp",
  "ahash",
  "base64 0.23.1",
- "chrono",
  "clap",
  "console",
  "dialoguer",
@@ -660,11 +635,11 @@ dependencies = [
  "affinidi-secrets-resolver",
  "affinidi-task-utils",
  "affinidi-tdk-common",
+ "affinidi-time",
  "affinidi-tsp",
  "ahash",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "clap",
  "console",
  "dialoguer",
@@ -878,9 +853,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-task-utils"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
- "chrono",
+ "affinidi-time",
  "dashmap",
  "serde",
  "tokio",
@@ -893,7 +868,7 @@ name = "affinidi-tdk"
 version = "0.55.0"
 dependencies = [
  "affinidi-crypto",
- "affinidi-data-integrity 0.11.0",
+ "affinidi-data-integrity",
  "affinidi-did-authentication",
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -929,7 +904,7 @@ dependencies = [
 name = "affinidi-tdk-common"
 version = "0.10.0"
 dependencies = [
- "affinidi-data-integrity 0.11.0",
+ "affinidi-data-integrity",
  "affinidi-did-authentication",
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -1009,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -2618,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -2634,17 +2609,18 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.8.6"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96c3abe371fb42dd5dcb0c124e45c8320d3f1c69e0ce0a4a61564261326a3a6"
+checksum = "cac726e974dbef532a1f53a356498f678b6a8ddb0a1d6d9613ce26ab8fd99910"
 dependencies = [
- "affinidi-data-integrity 0.10.2",
+ "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-secrets-resolver",
+ "affinidi-time",
  "ahash",
  "async-trait",
  "base58",
- "chrono",
+ "futures-util",
  "getrandom 0.4.3",
  "percent-encoding",
  "reqwest",
@@ -5696,6 +5672,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",
@@ -5717,12 +5694,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http 0.6.11",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -7147,9 +7126,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-build"
-version = "0.3.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b164ec06bc08b6e4d79b8fd5f4edef8f3a14b29ab5cdbc0d0d9e83989bbde6e"
+checksum = "9baa1429904c9ecf0a1120c0f409a67e7edeea509534c2f799c3cada0c1990e3"
 dependencies = [
  "anyhow",
  "heck",
@@ -7167,17 +7146,17 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-proof"
-version = "0.46.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bed8bbdeb64211631253d444a5318fdccc36718117ce6280808a3f93fc23c9d"
+checksum = "7f8a30b545bc450dcb0834e1b43b2f5995cc05ccad6d6f605edbe342c985a8a3"
 dependencies = [
  "affinidi-crypto",
- "affinidi-data-integrity 0.10.2",
+ "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-encoding",
+ "affinidi-time",
  "async-trait",
- "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -7187,12 +7166,12 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.45.0"
+version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "840a770566104de1e7d265917413c3d017775eabd63a296cb6b1b7862c24bf32"
+checksum = "d91d2c878a2f5c101a8067a740db781643250a5861d813300d0d6e9ed235ec97"
 dependencies = [
+ "affinidi-time",
  "async-trait",
- "chrono",
  "regress 0.12.0",
  "serde",
  "serde_json",
@@ -7578,6 +7557,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
