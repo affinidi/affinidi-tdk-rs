@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.54.8] - 2026-12-13
+
+A sender DID the resolver cannot reach no longer gets a live message deleted
+
+- `unpack` now reports a resolver **outage** for an authcrypt sender (`skid`)
+  or a JWS signer (a failed fetch, the cache server's transport, or a
+  timeout) as `ATMError::DIDError`. It was a `DidcommError`, which the
+  websocket live stream classes as permanent, so with `delete_unprocessable`
+  on (the default) the message was deleted from the mediator at once, even
+  when the resolver was only briefly unavailable.
+- `DIDError` is a transient unpack failure
+  (`ATMError::is_transient_unpack_failure`), so the live stream now keeps the
+  message for redelivery. One that keeps failing is still deleted, after
+  3 failures and at least an hour, as for any transient failure. The pickup
+  drain already left both errors queued; it is unchanged.
+- Unchanged, and still deleted at once: a sender or signer DID that can never
+  resolve (an unsupported method, a malformed DID, a host the resolver's
+  policy refuses, an invalid document or log), a sender document that does
+  not list the `skid` key, a key this build cannot use, and an exhausted
+  resolution budget. These are properties of the message; keeping them would
+  let any sender park frames in a recipient's queue.
+- Code that matched `DidcommError` for a sender or signer whose resolution
+  failed in an outage now sees `DIDError`.
+- `affinidi-did-resolver-cache-sdk` is now a regular dependency (it was
+  enabled only by the `tsp` feature). It was already in every build through
+  `affinidi-tdk-common`.
+
 ## [0.54.7] - 2026-12-12
 
 The websocket transport re-authenticates after a 401 at the upgrade (#1193)

@@ -101,14 +101,32 @@ fn charge_resolution(budget: &mut usize) -> Result<(), ATMError> {
 /// unsupported-curve co-signer poison-loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyResolutionError {
-    /// The signer's DID did not resolve (network, registry, cache). **May**
-    /// succeed later — safe to retry.
+    /// The signer's DID did not resolve because the resolver could not reach
+    /// what it needed (network, cache server, timeout). **May** succeed later
+    /// — safe to retry. See [`resolution_may_recover`].
     Unresolvable,
     /// The DID resolved, but no verification key usable by this build could be
     /// derived from it — no matching verification method, undecodable key
     /// material, or a curve this build cannot verify (e.g. P-384/P-521). Fails
     /// identically on every retry.
     Unusable,
+}
+
+/// Could resolving this DID succeed later? Only when the resolver failed to
+/// reach what it needed: a failed fetch, the cache server's transport, or a
+/// timeout. Anything else (an unsupported method, a malformed DID, a host the
+/// policy refuses, an invalid document or log) fails the same way on every
+/// retry, so a frame that depends on it must not be kept for redelivery: a
+/// sender could otherwise park undecryptable frames in a recipient's queue by
+/// naming a DID that can never resolve.
+fn resolution_may_recover(err: &affinidi_did_resolver_cache_sdk::errors::DIDCacheError) -> bool {
+    use affinidi_did_resolver_cache_sdk::errors::DIDCacheError;
+    matches!(
+        err,
+        DIDCacheError::NetworkFetch(_)
+            | DIDCacheError::TransportError(_)
+            | DIDCacheError::NetworkTimeout
+    )
 }
 
 /// A resolved signer key: a classical one for `verify_parsed_signature`, or
@@ -387,8 +405,11 @@ impl SharedState {
         let skid = authcrypt_sender_kid(jwe_str).map_err(|e| {
             ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
         })?;
+        // A sender DID that does not resolve is a `DIDError`, which is
+        // transient: the frame is kept for redelivery, not deleted as
+        // undecryptable. Only a missing or unusable key is "no sender key".
         let sender_public = match &skid {
-            Some(skid) => self.resolve_sender_key_agreement(skid, budget).await,
+            Some(skid) => self.resolve_sender_key_agreement(skid, budget).await?,
             None => None,
         };
         let sender = skid
@@ -493,14 +514,25 @@ impl SharedState {
     /// `skid` must be a DID URL naming a key listed in the sender DID
     /// document's `keyAgreement`; there is no fallback to another key, so the
     /// key returned is always the one `skid` identifies.
+    ///
+    /// `Ok(None)` means "no sender key": a malformed `skid`, an exhausted
+    /// resolution budget, a DID that can never resolve (see
+    /// [`resolution_may_recover`]), or a document that lists no usable key
+    /// for it. These are properties of the frame, so the authcrypt decrypt
+    /// then fails as undecryptable. A resolver outage is different: the same
+    /// frame may unpack once the resolver recovers, so it is returned as a
+    /// [`ATMError::DIDError`], which every inbound path treats as transient
+    /// ([`ATMError::is_transient_unpack_failure`]).
     async fn resolve_sender_key_agreement(
         &self,
         skid: &str,
         budget: &mut usize,
-    ) -> Option<affinidi_crypto::jose::key_agreement::PublicKeyAgreement> {
-        let (sender_did, fragment) = skid.split_once('#')?;
+    ) -> Result<Option<affinidi_crypto::jose::key_agreement::PublicKeyAgreement>, ATMError> {
+        let Some((sender_did, fragment)) = skid.split_once('#') else {
+            return Ok(None);
+        };
         if sender_did.is_empty() || fragment.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         // Charge the per-message resolution budget before the (networked for
@@ -508,16 +540,24 @@ impl SharedState {
         // key": the authcrypt decrypt below then fails cleanly, without issuing
         // the outbound fetch.
         if *budget == 0 {
-            return None;
+            return Ok(None);
         }
         *budget -= 1;
 
-        let sender_doc = self
-            .tdk_common
-            .did_resolver()
-            .resolve(sender_did)
-            .await
-            .ok()?;
+        let sender_doc = self.tdk_common.did_resolver().resolve(sender_did).await;
+        let sender_doc = match sender_doc {
+            Ok(doc) => doc,
+            // The resolver could not reach what it needed: the same frame
+            // may unpack once it recovers.
+            Err(e) if resolution_may_recover(&e) => {
+                return Err(ATMError::DIDError(format!(
+                    "couldn't resolve the authcrypt sender DID {sender_did:?}: {e}"
+                )));
+            }
+            // A fact about the DID (unsupported method, malformed, refused by
+            // host policy, an invalid document): no sender key, now or later.
+            Err(_) => return Ok(None),
+        };
 
         use affinidi_did_common::{
             document::DocumentExt, scid::same_reference,
@@ -525,39 +565,40 @@ impl SharedState {
         };
 
         let relative = format!("#{fragment}");
-        let vm = sender_doc
-            .doc
-            .key_agreement
-            .iter()
-            .find_map(|ka| match ka {
-                VerificationRelationship::VerificationMethod(vm)
-                    if same_reference(vm.id.as_str(), skid) || vm.id.as_str() == relative =>
-                {
-                    Some(vm.as_ref())
-                }
-                VerificationRelationship::Reference(id)
-                    if same_reference(id.as_str(), skid) || id.as_str() == relative =>
-                {
-                    sender_doc
-                        .doc
-                        .get_verification_method(skid)
-                        .or_else(|| sender_doc.doc.get_verification_method(&relative))
-                }
-                _ => None,
-            })?;
+        let vm = sender_doc.doc.key_agreement.iter().find_map(|ka| match ka {
+            VerificationRelationship::VerificationMethod(vm)
+                if same_reference(vm.id.as_str(), skid) || vm.id.as_str() == relative =>
+            {
+                Some(vm.as_ref())
+            }
+            VerificationRelationship::Reference(id)
+                if same_reference(id.as_str(), skid) || id.as_str() == relative =>
+            {
+                sender_doc
+                    .doc
+                    .get_verification_method(skid)
+                    .or_else(|| sender_doc.doc.get_verification_method(&relative))
+            }
+            _ => None,
+        });
+        let Some(vm) = vm else {
+            return Ok(None);
+        };
 
         // Single source of truth for verification-material parsing lives
         // in `affinidi-did-common` (`decode_public_key`); map its
         // `(multicodec, bytes)` onto a key-agreement key here.
         use affinidi_crypto::jose::key_agreement::{Curve, PublicKeyAgreement};
-        let (codec, key_bytes) = vm.decode_public_key().ok()?;
+        let Ok((codec, key_bytes)) = vm.decode_public_key() else {
+            return Ok(None);
+        };
         let curve = match codec {
             affinidi_encoding::X25519_PUB => Curve::X25519,
             affinidi_encoding::P256_PUB => Curve::P256,
             affinidi_encoding::SECP256K1_PUB => Curve::K256,
-            _ => return None,
+            _ => return Ok(None),
         };
-        PublicKeyAgreement::from_raw_bytes(curve, &key_bytes).ok()
+        Ok(PublicKeyAgreement::from_raw_bytes(curve, &key_bytes).ok())
     }
 
     /// Verify signatures on a JWS layer, resolving each signer's key (Ed25519 /
@@ -751,11 +792,13 @@ impl SharedState {
                         continue;
                     }
                     return match why {
-                        // The DID may resolve later — keep this retryable.
-                        KeyResolutionError::Unresolvable => Err(ATMError::DidcommError(
-                            "Couldn't verify JWS".into(),
-                            format!("could not resolve the signer DID for '{kid}'"),
-                        )),
+                        // The DID may resolve later, so keep this retryable
+                        // on every inbound path: a `DIDError` is transient
+                        // ([`ATMError::is_transient_unpack_failure`]), where a
+                        // `DidcommError` is deleted at once on the live stream.
+                        KeyResolutionError::Unresolvable => Err(ATMError::DIDError(format!(
+                            "couldn't verify JWS: could not resolve the signer DID for '{kid}'"
+                        ))),
                         // Resolved, but no key this build can verify with. This
                         // fails identically forever, so classify it as
                         // deterministic or the pickup drain will re-queue it
@@ -837,7 +880,13 @@ impl SharedState {
             .did_resolver()
             .resolve(did)
             .await
-            .map_err(|_| KeyResolutionError::Unresolvable)?;
+            .map_err(|e| {
+                if resolution_may_recover(&e) {
+                    KeyResolutionError::Unresolvable
+                } else {
+                    KeyResolutionError::Unusable
+                }
+            })?;
 
         // Fragment-qualified kid → that exact key; bare DID → first
         // authentication key.
@@ -1680,6 +1729,214 @@ mod tests {
         secret.id = format!("{did_string}#key-2");
 
         (did_string, v_priv, signer_kid, secret)
+    }
+
+    /// An authcrypt frame for `recipient_secret`'s key, made with a fresh
+    /// X25519 sender key and naming `sender_kid` as its `skid`.
+    fn authcrypt_naming_sender(recipient_secret: &Secret, sender_kid: &str) -> String {
+        use affinidi_crypto::jose::key_agreement::{
+            Curve, PrivateKeyAgreement, PublicKeyAgreement,
+        };
+        use affinidi_messaging_didcomm::jwe::encrypt;
+
+        let sender_x = Secret::generate_x25519(Some("sender"), None).unwrap();
+        let sender_priv =
+            PrivateKeyAgreement::from_raw_bytes(Curve::X25519, sender_x.get_private_bytes())
+                .unwrap();
+        let (_, rpub) = affinidi_encoding::decode_multikey_with_codec(
+            &recipient_secret.get_public_keymultibase().unwrap(),
+        )
+        .unwrap();
+        let recipient_pub = PublicKeyAgreement::from_raw_bytes(Curve::X25519, &rpub).unwrap();
+        let plaintext = json!({
+            "id": "unresolvable-sender",
+            "type": "example/v1",
+            "body": {},
+        })
+        .to_string();
+        encrypt::authcrypt(
+            plaintext.as_bytes(),
+            sender_kid,
+            &sender_priv,
+            &[(recipient_secret.id.as_str(), &recipient_pub)],
+        )
+        .unwrap()
+    }
+
+    /// A resolver whose every fetch fails, standing in for an outage of the
+    /// host or cache server a DID resolves through.
+    struct OutageResolver;
+
+    impl affinidi_did_resolver_cache_sdk::AsyncResolver for OutageResolver {
+        fn name(&self) -> &str {
+            "OutageResolver"
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _did: &'a affinidi_did_common::DID,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = affinidi_did_resolver_cache_sdk::Resolution>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Some(Err(
+                    affinidi_did_resolver_cache_sdk::ResolverError::NetworkFetch(
+                        affinidi_did_resolver_cache_sdk::errors::NetworkFetchError::new(
+                            "connection refused",
+                        ),
+                    ),
+                ))
+            })
+        }
+    }
+
+    /// An ATM whose resolver is in an outage for `did:outage:*`, holding
+    /// `secrets`, built with `config`.
+    async fn create_atm_in_outage(config: ATMConfig, secrets: Vec<Secret>) -> ATM {
+        use affinidi_did_resolver_cache_sdk::{
+            DIDCacheClient, MethodName, config::DIDCacheConfigBuilder,
+        };
+        use affinidi_tdk_common::config::TDKConfig;
+
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        resolver.set_resolver(
+            MethodName::Other("outage".to_string()),
+            Box::new(OutageResolver),
+        );
+        let tdk_cfg = TDKConfig::builder()
+            .with_load_environment(false)
+            .with_use_atm(false)
+            .with_did_resolver(resolver)
+            .build()
+            .unwrap();
+        let tdk = Arc::new(TDKSharedState::new(tdk_cfg).await.unwrap());
+        for secret in &secrets {
+            tdk.secrets_resolver().insert(secret.clone()).await;
+        }
+        ATM::new(config, tdk).await.unwrap()
+    }
+
+    /// A sender DID the resolver cannot reach right now. The frame is refused
+    /// with a transient `DIDError`, so the live stream keeps it for
+    /// redelivery instead of deleting it as undecryptable.
+    #[tokio::test]
+    async fn authcrypt_sender_did_in_a_resolver_outage_is_transient() {
+        use crate::transports::websockets::receive_leg::{
+            UnpackFailure, classify_unpack_failure, unpack_failure_disposition,
+        };
+
+        let (_, recipient_secret) = generate_peer_did_with_x25519();
+        let recipient_atm = create_atm_in_outage(
+            ATMConfig::builder().build().unwrap(),
+            vec![recipient_secret.clone()],
+        )
+        .await;
+        let jwe = authcrypt_naming_sender(&recipient_secret, "did:outage:sender#key-1");
+
+        let err = recipient_atm
+            .unpack(&jwe)
+            .await
+            .expect_err("the sender key cannot be resolved");
+        assert!(matches!(err, ATMError::DIDError(_)), "{err:?}");
+        let class = classify_unpack_failure(&err);
+        assert_eq!(class, UnpackFailure::Transient);
+        assert!(
+            !unpack_failure_disposition(class, 1, std::time::Duration::ZERO, true, true),
+            "a first transient failure is kept for redelivery"
+        );
+    }
+
+    /// A sender DID that can never resolve (a method no resolver supports) is
+    /// a property of the frame, not an outage. It stays undecryptable and is
+    /// deleted at once, or any sender could park frames in a recipient's
+    /// queue by naming such a DID.
+    #[tokio::test]
+    async fn authcrypt_sender_did_that_can_never_resolve_stays_permanent() {
+        use crate::transports::websockets::receive_leg::{UnpackFailure, classify_unpack_failure};
+
+        let (_, recipient_secret) = generate_peer_did_with_x25519();
+        let recipient_atm = create_atm_with_secrets(vec![recipient_secret.clone()]).await;
+        let jwe = authcrypt_naming_sender(&recipient_secret, "did:unresolvable:sender#key-1");
+
+        let err = recipient_atm
+            .unpack(&jwe)
+            .await
+            .expect_err("the sender key cannot be resolved");
+        assert!(matches!(err, ATMError::DidcommError(..)), "{err:?}");
+        assert_eq!(classify_unpack_failure(&err), UnpackFailure::Permanent);
+    }
+
+    /// The other side of the line: a sender DID that resolves but lists no
+    /// such key is a property of the frame. It stays undecryptable
+    /// (`DidcommError`), which the live stream deletes at once.
+    #[tokio::test]
+    async fn authcrypt_sender_key_the_document_does_not_list_stays_permanent() {
+        use crate::transports::websockets::receive_leg::{UnpackFailure, classify_unpack_failure};
+
+        let (sender_did, _) = generate_peer_did_with_x25519();
+        let (_, recipient_secret) = generate_peer_did_with_x25519();
+        let recipient_atm = create_atm_with_secrets(vec![recipient_secret.clone()]).await;
+        let jwe = authcrypt_naming_sender(&recipient_secret, &format!("{sender_did}#key-9"));
+
+        let err = recipient_atm
+            .unpack(&jwe)
+            .await
+            .expect_err("the sender's document lists no key-9");
+        assert!(matches!(err, ATMError::DidcommError(..)), "{err:?}");
+        assert_eq!(classify_unpack_failure(&err), UnpackFailure::Permanent);
+    }
+
+    /// A signed message whose signer DID the resolver cannot reach right now
+    /// is a transient `DIDError`; one whose signer DID can never resolve is
+    /// permanent.
+    #[tokio::test]
+    async fn signed_message_signer_did_outage_is_transient_and_unsupported_is_not() {
+        use crate::transports::websockets::receive_leg::{UnpackFailure, classify_unpack_failure};
+        use affinidi_messaging_didcomm::message::pack;
+
+        let (_, v_priv, _, _) = generate_peer_did_signing_and_x25519();
+        let signed_by = |did: &str| {
+            let msg = DcMessage::build("signer".to_string(), "example/v1".to_string(), json!({}))
+                .from(did.to_string())
+                .finalize();
+            pack::pack_signed(&msg, &format!("{did}#key-1"), &v_priv).unwrap()
+        };
+        let policy = || {
+            ATMConfig::builder()
+                .with_unpack_policy(UnpackPolicy {
+                    expected: vec![
+                        MessageWrappingType::Plaintext,
+                        MessageWrappingType::SignedPlaintext,
+                    ],
+                    validate_addressing_consistency: false,
+                    max_signatures: DEFAULT_MAX_SIGNATURES,
+                    max_recipients: DEFAULT_MAX_RECIPIENTS,
+                })
+                .build()
+                .unwrap()
+        };
+
+        let atm = create_atm_in_outage(policy(), vec![]).await;
+        let err = atm
+            .unpack(&signed_by("did:outage:signer"))
+            .await
+            .expect_err("the signer key cannot be resolved");
+        assert!(matches!(err, ATMError::DIDError(_)), "{err:?}");
+        assert_eq!(classify_unpack_failure(&err), UnpackFailure::Transient);
+
+        let atm = create_atm().await;
+        let err = atm
+            .unpack(&signed_by("did:unresolvable:signer"))
+            .await
+            .expect_err("the signer DID can never resolve");
+        assert!(!matches!(err, ATMError::DIDError(_)), "{err:?}");
+        assert_eq!(classify_unpack_failure(&err), UnpackFailure::Permanent);
     }
 
     /// #323: a top-level signed (JWS) message must be cryptographically
