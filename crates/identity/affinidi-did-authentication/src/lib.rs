@@ -865,10 +865,10 @@ where
 /// key agreement keys across different curves (e.g. secp256k1 + X25519).
 ///
 /// With the `post-quantum` feature, the message uses hybrid post-quantum
-/// authcrypt when the recipient's document opts in (an ML-KEM key in
+/// authcrypt when both DID documents opt in (an ML-KEM key in
 /// `keyAgreement` plus the `didcomm/v2;env=pq-hybrid` accept profile), with
-/// its strongest ML-KEM key (1024, then 768); standard DIDComm v2.1
-/// otherwise.
+/// the recipient's strongest ML-KEM key (1024, then 768); standard DIDComm
+/// v2.1 otherwise, as in the messaging SDK.
 async fn _pack_encrypted_for_did<S>(
     msg: &Message,
     sender_did: &str,
@@ -937,12 +937,17 @@ where
             )
         })?;
 
-    // 3. Pack with authcrypt, hybrid post-quantum when the recipient opts in.
+    // 3. Pack with authcrypt, hybrid post-quantum only when both documents
+    //    opt in: a sender that never opted in stays classical.
     #[cfg(feature = "post-quantum")]
     if let Some((pq_kid, pq_public)) = affinidi_did_common::key_negotiation::recipient_ml_kem_key(
         &recipient_doc.doc,
         &recipient_ka_kids,
-    ) {
+    )
+    .filter(|_| {
+        affinidi_did_common::key_negotiation::recipient_ml_kem_key(&sender_doc.doc, &sender_ka_kids)
+            .is_some()
+    }) {
         debug!("hybrid post-quantum authcrypt to {pq_kid}");
         let plaintext = msg
             .to_json()
@@ -1801,11 +1806,12 @@ mod tests {
     // X25519 sender → skip the first two and pick X25519 — plus the
     // both-sets-named failure message.
     /// The authentication exchange is hybrid post-quantum authcrypt to a
-    /// service that publishes an ML-KEM key and the pq-hybrid profile, and
-    /// standard DIDComm v2.1 to one that does not.
+    /// service that publishes an ML-KEM key and the pq-hybrid profile, from
+    /// a sender whose own document opts in too; standard DIDComm v2.1
+    /// otherwise.
     #[cfg(feature = "post-quantum")]
     #[tokio::test]
-    async fn the_auth_message_is_hybrid_only_when_the_service_opts_in() {
+    async fn the_auth_message_is_hybrid_only_when_both_documents_opt_in() {
         use super::{_pack_encrypted_for_did, DIDCacheClient, Document, Message, json};
         use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
         use affinidi_crypto::ml_kem::MlKem1024PrivateKey;
@@ -1814,12 +1820,19 @@ mod tests {
         use affinidi_messaging_didcomm::jwe::envelope::{ALG_AUTHCRYPT_PQ_1024, Jwe};
         use affinidi_secrets_resolver::{SimpleSecretsResolver, secrets::Secret};
 
-        let (alice, pq_service, classical_service) = (
+        let (alice, alice_pq, pq_service, classical_service) = (
             "did:web:alice",
+            "did:web:alice-pq",
             "did:web:pq.example",
             "did:web:classical.example",
         );
         let alice_secret = Secret::generate_x25519(Some(&format!("{alice}#x")), None).unwrap();
+        let alice_pq_secret =
+            Secret::generate_x25519(Some(&format!("{alice_pq}#x")), None).unwrap();
+        let alice_pq_ka =
+            PrivateKeyAgreement::from_raw_bytes(Curve::X25519, alice_pq_secret.get_private_bytes())
+                .unwrap();
+        let alice_mlkem = MlKem1024PrivateKey::generate();
         let alice_ka =
             PrivateKeyAgreement::from_raw_bytes(Curve::X25519, alice_secret.get_private_bytes())
                 .unwrap();
@@ -1867,12 +1880,15 @@ mod tests {
             .add_did_document(alice, doc(alice, &alice_ka, None))
             .await;
         resolver
+            .add_did_document(alice_pq, doc(alice_pq, &alice_pq_ka, Some(&alice_mlkem)))
+            .await;
+        resolver
             .add_did_document(pq_service, doc(pq_service, &service_ka, Some(&service_pq)))
             .await;
         resolver
             .add_did_document(classical_service, doc(classical_service, &service_ka, None))
             .await;
-        let secrets = SimpleSecretsResolver::new(&[alice_secret]).await;
+        let secrets = SimpleSecretsResolver::new(&[alice_secret, alice_pq_secret]).await;
 
         let msg = Message::build(
             "m-1",
@@ -1889,12 +1905,18 @@ mod tests {
             .alg
         };
 
-        let hybrid = _pack_encrypted_for_did(&msg, alice, pq_service, &resolver, &secrets)
+        // A sender that never opted in stays classical, even to a PQ service.
+        let unopted = _pack_encrypted_for_did(&msg, alice, pq_service, &resolver, &secrets)
+            .await
+            .unwrap();
+        assert_eq!(alg(&unopted), "ECDH-1PU+A256KW");
+
+        let hybrid = _pack_encrypted_for_did(&msg, alice_pq, pq_service, &resolver, &secrets)
             .await
             .unwrap();
         assert_eq!(alg(&hybrid), ALG_AUTHCRYPT_PQ_1024);
-        let alice_pub = alice_ka.public_key();
-        let sender_kid = format!("{alice}#x");
+        let alice_pub = alice_pq_ka.public_key();
+        let sender_kid = format!("{alice_pq}#x");
         let out = decrypt_bound_pq(
             &hybrid,
             &format!("{pq_service}#x"),
@@ -1906,7 +1928,7 @@ mod tests {
         assert!(out.is_post_quantum() && out.authenticated);
 
         let classical =
-            _pack_encrypted_for_did(&msg, alice, classical_service, &resolver, &secrets)
+            _pack_encrypted_for_did(&msg, alice_pq, classical_service, &resolver, &secrets)
                 .await
                 .unwrap();
         assert_eq!(alg(&classical), "ECDH-1PU+A256KW");
