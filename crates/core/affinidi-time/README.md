@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/affinidi-time.svg)](https://crates.io/crates/affinidi-time)
 [![Documentation](https://docs.rs/affinidi-time/badge.svg)](https://docs.rs/affinidi-time)
 [![Rust](https://img.shields.io/badge/rust-1.95.0%2B-blue.svg?maxAge=3600)](https://github.com/affinidi/affinidi-tdk-rs/tree/main/crates/core/affinidi-time/)
-[![License](https://img.shields.io/badge/license-Apache-2.0-green.svg)](https://github.com/affinidi/affinidi-tdk-rs/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](https://github.com/affinidi/affinidi-tdk-rs/blob/main/LICENSE)
 
 RFC 3339 timestamps at crate boundaries, using only std types.
 

@@ -1,5 +1,11 @@
 # Affinidi Time Changelog
 
+## [0.1.1] - 2026-12-13
+
+- **Fixed:** the README's license badge returned "404 badge not found" on
+  crates.io: a literal `-` in a shields.io badge is written `--`
+  (`Apache--2.0`). Documentation only; no code change.
+
 ## [0.1.0] - 2026-12-13
 
 First release: RFC 3339 timestamps at crate boundaries using only std types (#1176)
