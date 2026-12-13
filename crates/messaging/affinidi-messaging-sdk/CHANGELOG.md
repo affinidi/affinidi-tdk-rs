@@ -1,11 +1,12 @@
 # Changelog
 
-## [0.54.7] - 2026-12-13
+## [0.54.8] - 2026-12-13
 
-A sender DID that does not resolve no longer gets a live message deleted
+A sender DID the resolver cannot reach no longer gets a live message deleted
 
-- `unpack` now reports a resolver failure for an authcrypt sender (`skid`) or
-  a JWS signer as `ATMError::DIDError`. It was a `DidcommError`, which the
+- `unpack` now reports a resolver **outage** for an authcrypt sender (`skid`)
+  or a JWS signer (a failed fetch, the cache server's transport, or a
+  timeout) as `ATMError::DIDError`. It was a `DidcommError`, which the
   websocket live stream classes as permanent, so with `delete_unprocessable`
   on (the default) the message was deleted from the mediator at once, even
   when the resolver was only briefly unavailable.
@@ -14,11 +15,31 @@ A sender DID that does not resolve no longer gets a live message deleted
   message for redelivery. One that keeps failing is still deleted, after
   3 failures and at least an hour, as for any transient failure. The pickup
   drain already left both errors queued; it is unchanged.
-- Unchanged: a sender document that does not list the `skid` key, a key this
-  build cannot use, and an exhausted resolution budget are still properties
-  of the message, so it stays undecryptable and is deleted at once.
-- Code that matched `DidcommError` for an unresolvable sender or signer now
-  sees `DIDError`.
+- Unchanged, and still deleted at once: a sender or signer DID that can never
+  resolve (an unsupported method, a malformed DID, a host the resolver's
+  policy refuses, an invalid document or log), a sender document that does
+  not list the `skid` key, a key this build cannot use, and an exhausted
+  resolution budget. These are properties of the message; keeping them would
+  let any sender park frames in a recipient's queue.
+- Code that matched `DidcommError` for a sender or signer whose resolution
+  failed in an outage now sees `DIDError`.
+- `affinidi-did-resolver-cache-sdk` is now a regular dependency (it was
+  enabled only by the `tsp` feature). It was already in every build through
+  `affinidi-tdk-common`.
+
+## [0.54.7] - 2026-12-12
+
+The websocket transport re-authenticates after a 401 at the upgrade (#1193)
+
+- **Fixed:** a mediator that lost its sessions (its store cleared on restart, say)
+  refuses the cached access token with `401` at the websocket upgrade. The transport
+  kept retrying that token until it was due for refresh, leaving the client
+  unreachable for up to an access-token lifetime (about 15 minutes at the default
+  900 s). It now drops the profile/mediator pair's cached tokens on a `401` at the
+  upgrade, so the next attempt, after the usual backoff, authenticates afresh.
+  Other refusals (`429`, `403`, `503`) keep the cached token, as before.
+- No API changes. Send, ack and reconnect-state semantics (R1.1, R1.7, R6.2) are
+  unchanged.
 
 ## [0.54.6] - 2026-12-12
 
