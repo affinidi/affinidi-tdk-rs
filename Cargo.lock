@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.16.1"
+version = "0.17.0"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -380,9 +380,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88951f0d35e2228d25c0bd0238b5a749e2a656a3720d8940f7b9aa2c2afaa4b0"
+checksum = "bca350a3ffeb3f3acac52f55c544ab3764726bf8782c6ed700095e0ec0a8b9dd"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-core",
@@ -394,13 +394,13 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri-core"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9604a0632c6db888ac9cbc664f67fcce4b533bfcda6ca69580ab84f318e5f0b4"
+checksum = "e8bea4f5997b94cd8928d5d865206a5f56f3e5ee24861cdd5558cdd82214718f"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-crypto",
- "chrono",
+ "affinidi-time",
  "ciborium",
  "indexmap 2.14.2",
  "rmp-serde",
@@ -411,9 +411,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri-crypto"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e5709323671506618c8e801bce16adb3da7ac3fe757fd700aabbde22502e86d"
+checksum = "ac0f93d566fd5458efe9e8ea65423855776bd5cb435974590effdf8c0bb942e6"
 dependencies = [
  "affinidi-cesr",
  "argon2",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",

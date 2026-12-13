@@ -252,8 +252,8 @@ async fn resolve_webvh_native(
 /// format passes them to the did:webvh resolution, and the `ke` format builds
 /// a did:webs resolver with them (`HostPolicy::AllowPrivate` maps to
 /// `affinidi_did_webs::HostPolicy::AllowPrivate`). The other options are
-/// did:webvh's own. To reuse one did:webs resolver and its connection pool
-/// across calls, use [`resolve_with_webs_resolver`].
+/// did:webvh's own. To reuse one did:webs HTTP client and connection pool
+/// across calls, hold a [`ScidResolver`].
 pub async fn resolve_with_options(
     did: &str,
     peer_src: Option<ScidMethod>,
@@ -262,21 +262,9 @@ pub async fn resolve_with_options(
     resolve_inner(did, peer_src, options, None).await
 }
 
-/// As [`resolve_with_options`], resolving the `ke` format with `webs`, a
-/// did:webs resolver the caller holds, so its HTTP client and connection
-/// pool are reused across calls. `webs` carries its own host policy and
-/// timeouts; `options` then applies to the `vh` format only.
-#[cfg(feature = "did-webs")]
-pub async fn resolve_with_webs_resolver(
-    did: &str,
-    peer_src: Option<ScidMethod>,
-    options: didwebvh_rs::resolve::ResolveOptions,
-    webs: &affinidi_did_webs::WebsResolver,
-) -> Result<Document, DIDSCIDError> {
-    resolve_inner(did, peer_src, options, Some(webs)).await
-}
-
-/// A did:webs resolver the caller supplied, when the `did-webs` feature is on.
+/// A did:webs resolver a [`ScidResolver`] holds, when the `did-webs` feature
+/// is on. Never part of the public API, so a did-webs release does not change
+/// this crate's.
 #[cfg(feature = "did-webs")]
 type WebsHandle<'a> = Option<&'a affinidi_did_webs::WebsResolver>;
 #[cfg(not(feature = "did-webs"))]
@@ -695,7 +683,10 @@ mod resolver_impl {
     /// status and `Retry-After` when the host answered) is
     /// [`ResolverError::NetworkFetch`], everything else
     /// [`ResolverError::ResolutionFailed`].
-    #[derive(Debug, Clone, Default)]
+    ///
+    /// It builds one did:webs resolver from its options and keeps it, so the
+    /// `ke` format reuses one HTTP client and connection pool across calls.
+    #[derive(Debug, Clone)]
     pub struct ScidResolver {
         options: ResolveOptions,
         #[cfg(feature = "did-webs")]
@@ -706,27 +697,19 @@ mod resolver_impl {
         /// A resolver under `ResolveOptions::default()`, whose host policy
         /// refuses non-public hosts.
         pub fn new() -> Self {
-            Self::default()
+            Self::with_options(ResolveOptions::default())
         }
 
         /// A resolver under `options`, which both formats honour as
         /// [`resolve_with_options`](crate::resolve_with_options) describes.
         pub fn with_options(options: ResolveOptions) -> Self {
             Self {
-                options,
+                // A client that fails to build here is built again, and its
+                // error reported, on the first `ke` resolution.
                 #[cfg(feature = "did-webs")]
-                webs: None,
+                webs: crate::webs_resolver(&options).ok(),
+                options,
             }
-        }
-
-        /// Resolve the `ke` format with `webs`, reusing its HTTP client and
-        /// connection pool, as
-        /// [`resolve_with_webs_resolver`](crate::resolve_with_webs_resolver)
-        /// does.
-        #[cfg(feature = "did-webs")]
-        pub fn with_webs_resolver(mut self, webs: affinidi_did_webs::WebsResolver) -> Self {
-            self.webs = Some(webs);
-            self
         }
 
         async fn resolve_did(
@@ -746,6 +729,12 @@ mod resolver_impl {
         match err.network_error() {
             Some(network) => ResolverError::from(network),
             None => ResolverError::ResolutionFailed(err.to_string()),
+        }
+    }
+
+    impl Default for ScidResolver {
+        fn default() -> Self {
+            Self::new()
         }
     }
 

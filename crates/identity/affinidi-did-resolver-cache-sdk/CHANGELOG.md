@@ -1,5 +1,9 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.1] - 2026-12-13
+
+Moves to did-scid 0.8 and affinidi-did-webs 0.17 (affinidi-keri 0.11), which drop `chrono` from the did:webs path (#1176). Neither crate's types appear in this crate's public API (its own `ScidResolver` and `WebsResolver` wrap them privately), so this is not a breaking change. No behaviour change.
+
 ## [0.11.0] - 2026-12-13
 
 **Breaking (R3.6): moves to didwebvh-rs 0.10, affinidi-task-utils 0.2 and did-scid 0.7** (#1176, removing `chrono` from the Affinidi public APIs). This crate re-exports affinidi-task-utils' `ComponentHealth`, whose `since` is now `std::time::SystemTime`, so it moves a minor.

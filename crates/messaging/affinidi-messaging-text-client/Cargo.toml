@@ -14,7 +14,7 @@ repository.workspace = true
 
 [dependencies]
 # Affinidi Crates
-affinidi-tdk = { path = "../../tdk/affinidi-tdk", version = "0.55.0" }
+affinidi-tdk = { path = "../../tdk/affinidi-tdk", version = "0.56.0" }
 affinidi-messaging-sdk = { path = "../affinidi-messaging-sdk", version = "0.55.0" }
 affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.0" }
 affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
@@ -25,7 +25,9 @@ anyhow = '1.0'
 base64.workspace = true
 # Local-time display in the terminal UI, which std cannot do (no time zone
 # database). This crate is not published.
-chrono = "0.4"
+# `serde` for the saved state's local timestamps. It used to arrive through
+# affinidi-keri-core 0.9, which enabled it for its own use.
+chrono = { version = "0.4", features = ["serde"] }
 circular-queue = { version = "0.2", features = ["serde_support"] }
 # Crossterm must match the version used in ratatui
 crossterm = { version = "0.29", features = ["event-stream"] }

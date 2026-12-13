@@ -1,5 +1,13 @@
 # did:scid
 
+## [0.8.0] - 2026-12-13
+
+**Breaking: no did-webs type in the public API.** `resolve_with_webs_resolver` and `ScidResolver::with_webs_resolver` are removed. Both took an `affinidi_did_webs::WebsResolver`, which made every breaking did-webs release (such as 0.17, on keri 0.11) a breaking release of this crate and of everything that re-exports it.
+
+- `ScidResolver` now builds one did:webs resolver from its options and keeps it, so the `ke` format still reuses one HTTP client and connection pool across calls. Hold a `ScidResolver` where you passed a `WebsResolver` before. Its timeout and host policy come from the `ResolveOptions` (`ScidResolver::with_options`), as `resolve_with_options` already documented.
+- `ScidResolver::default()` is the same as `ScidResolver::new()`.
+- Moves to affinidi-did-webs 0.17 (affinidi-keri 0.11, without `chrono`, #1176).
+
 ## [0.7.0] - 2026-12-13
 
 **Breaking (R3.6): moves to didwebvh-rs 0.10** (#1176), whose `DIDWebVHError` and `ResolveOptions` appear in this crate's public API (`DIDSCIDError`, `resolve_scid`). No change to this crate's own code. didwebvh-rs 0.10 keeps `versionTime` as received and has no `chrono` type in its API.
