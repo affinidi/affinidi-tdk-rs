@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.44.0] - 2026-12-13
+
+**Breaking (behaviour): moves to affinidi-messaging-sdk 0.56, whose `pack_encrypted` now signs when `sign_by` is set.** Responses sent with `send_response` and the other transport helpers pass the profile DID as `sign_by`, so they are now signed (`authcrypt(sign(plaintext))`) with the profile's signing key, and fail if the profile holds no secret for an `authentication` or `assertionMethod` key. No change to this crate's code.
+
 ## [0.43.0] - 2026-12-13
 
 **Breaking (R3.6): moves to affinidi-messaging-sdk 0.55, affinidi-tdk-common 0.10 and affinidi-tsp 0.7**, whose types (`ATM`, `ATMProfile`, `TDKError`, the TSP types) appear in this crate's public API, so it moves a minor although its own code is unchanged. No change to listener, delivery or ack behaviour (R1.7 and R6.2 are untouched). Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176): affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together.

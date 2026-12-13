@@ -1,5 +1,9 @@
 # Changelog — `affinidi-tdk`
 
+## [0.58.0] - 2026-12-16
+
+**Breaking (behaviour): moves to affinidi-messaging-sdk 0.56**, re-exported here, whose `pack_encrypted` now signs the message before encrypting it when `sign_by` is set. See its changelog.
+
 ## [0.57.0] - 2026-12-15
 
 **Breaking (R3.6):** this crate re-exports did-scid (`did_scid`), which moves to 0.9 because its error type carries didwebvh-rs 0.11's `DIDWebVHError`. didwebvh-rs 0.11 refuses an unknown `parameters.method` and verifies every proof of a proof set. No source change here.

@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.56.0] - 2026-12-16
+
+`pack_encrypted` signs the message before encrypting it when `sign_by` is set.
+
+- **Breaking (behaviour):** `ATM::pack_encrypted(message, to, from, sign_by)`
+  no longer ignores `sign_by`. With `Some(did)` it signs the message as a
+  DIDComm v2 signed message (JWS) with the first `authentication`, then
+  `assertionMethod`, key of that DID this agent holds a secret for; with
+  `Some(did_url)` it signs with exactly that key. The JWS is then encrypted:
+  authcrypt (`authcrypt(sign(plaintext))`), anoncrypt
+  (`anoncrypt(sign(plaintext))`), or the hybrid post-quantum envelope when
+  both documents opt in, as before. Callers that already pass
+  `Some(from)` as `sign_by` now send signed messages.
+- The JWS `alg` follows the key: `EdDSA` (Ed25519), `ES256` (P-256),
+  `ES256K` (secp256k1), and with the `post-quantum` feature `ML-DSA-44`,
+  `ML-DSA-65` or `ML-DSA-87`.
+- `pack_encrypted` errors, and never sends the message unsigned instead, when
+  `sign_by` names no key with a usable signing secret, or names a DID other
+  than the message `from` (and `from`, when set). A recipient refuses such a
+  message on unpack anyway.
+- `PackEncryptedMetadata::sign_by_kid` is the kid of the signing key.
+- Unchanged: `sign_by: None` packs exactly as before, and unpack already
+  verified a signed inner message and bound its signer to the authcrypt
+  sender and the message `from`.
+- A mediator that unpacks a message signed with ML-DSA needs ML-DSA support.
+
 ## [0.55.4] - 2026-12-15
 
 Test-only: the did:scid sender tests use didwebvh-rs 0.11 (a dev-dependency). No change to the library.

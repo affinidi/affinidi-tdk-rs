@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.55.4"
+version = "0.56.0"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true

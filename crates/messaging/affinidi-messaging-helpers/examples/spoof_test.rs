@@ -243,7 +243,8 @@ async fn main() -> Result<(), ATMError> {
             &msg,
             &atm_bob.inner.did,
             Some(&atm_mallory.inner.did),
-            Some(&atm_mallory.inner.did),
+            // Unsigned: signing would refuse the spoofed `from` before the receiver's check runs.
+            None,
         )
         .await?;
 
