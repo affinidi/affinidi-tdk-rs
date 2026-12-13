@@ -2,7 +2,14 @@
 
 ## [0.55.0] - 2026-12-13
 
-**Breaking (R3.6): moves to affinidi-tdk-common 0.10** (affinidi-data-integrity 0.11), whose types (`TDKSharedState`, `TDKProfile`, `TDKError`) appear in this crate's public API, so it moves a minor although its own code is unchanged. No change to send, receive, ack or reconnect behaviour. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176); this crate's own `chrono` use is removed in a following release, with trust-tasks and didwebvh-rs.
+No `chrono` type in the public API (#1176), and the new generation of its dependencies. No change to send, receive, ack or reconnect behaviour (R1.1, R1.7 and R6.2 are untouched).
+
+- **Breaking (R3.6):** moves to affinidi-tdk-common 0.10, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7 and affinidi-task-utils 0.2, whose types appear in this crate's public API.
+- **Breaking:** generated Trust Task types come from the new trust-tasks-build (generated-code ABI V2) on trust-tasks-rs / trust-tasks-proof without `chrono`: `date-time` members (`issued_at`, `expires_at`, `selected_at`, `occurred_at`, `responded_at`, ...) are `affinidi_time::Rfc3339Timestamp`, which keeps the text as received and exposes the instant with `system_time()`.
+- **Breaking:** `MuxMember::expires_at` is `Option<std::time::SystemTime>`; `TrustTasksOps::mux_update` and `TspMuxSender::update` take `expires_at: Option<SystemTime>`; `QueuePurge::stored_before` is `Option<SystemTime>` and the builder takes `impl Into<SystemTime>`, so a dry run's `selected_at` passes straight in.
+- Unchanged on the wire: `expiresAt` is still whole-second RFC 3339 with `Z`; `storedBefore` still carries the precision of the instant (`2026-11-14T03:04:05.250Z`); `issuedAt` is still stamped in whole seconds.
+- The clock is read through `affinidi_time::now()` (works on `wasm32-unknown-unknown`). `chrono` is no longer a dependency.
+- Part of the coordinated release: affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together.
 
 ## [0.54.8] - 2026-12-13
 

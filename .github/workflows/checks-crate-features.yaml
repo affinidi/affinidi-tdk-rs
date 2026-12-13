@@ -89,12 +89,4 @@ jobs:
       - name: cargo test -p ${{ matrix.crate }} --features ${{ matrix.features }}
         env:
           RUSTFLAGS: "--cfg tracing_unstable"
-          CRATE: ${{ matrix.crate }}
-          FEATURES: ${{ matrix.features }}
-        # `name@version` of the workspace member: a bare name is ambiguous
-        # while a crates.io copy of the same crate is also in the graph (see
-        # scripts/workspace-duplicates-allow.txt).
-        run: |
-          spec=$(cargo metadata --locked --format-version 1 --no-deps \
-            | jq -r --arg name "$CRATE" '.packages[] | select(.name == $name) | "\(.name)@\(.version)"')
-          cargo test --locked -p "$spec" --features "$FEATURES"
+        run: cargo test --locked -p ${{ matrix.crate }} --features "${{ matrix.features }}"

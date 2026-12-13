@@ -53,9 +53,8 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::Serialize;
 use tracing::{error, info, warn};
@@ -96,8 +95,10 @@ pub struct ComponentHealth {
     pub restarts: u64,
     /// Display of the most recent failure, if any.
     pub last_error: Option<String>,
-    /// When the component last changed state.
-    pub since: DateTime<Utc>,
+    /// When the component last changed state. Serialized as RFC 3339 UTC
+    /// text (e.g. `2026-01-01T00:00:00.123456789Z`), as before.
+    #[serde(serialize_with = "affinidi_time::serde_rfc3339::serialize")]
+    pub since: SystemTime,
 }
 
 /// Shared, concurrently-readable map of component name → health. Clone this
@@ -266,7 +267,7 @@ fn set_state(
             if last_error.is_some() {
                 h.last_error = last_error.clone();
             }
-            h.since = Utc::now();
+            h.since = affinidi_time::now();
         })
         .or_insert_with(|| ComponentHealth {
             name: name.to_string(),
@@ -274,7 +275,7 @@ fn set_state(
             state,
             restarts,
             last_error,
-            since: Utc::now(),
+            since: affinidi_time::now(),
         });
 }
 
@@ -282,7 +283,7 @@ fn stop(registry: &HealthRegistry, name: &str, restarts: u64) {
     if let Some(mut h) = registry.get_mut(name) {
         h.state = ComponentState::Stopped;
         h.restarts = restarts;
-        h.since = Utc::now();
+        h.since = affinidi_time::now();
     }
 }
 

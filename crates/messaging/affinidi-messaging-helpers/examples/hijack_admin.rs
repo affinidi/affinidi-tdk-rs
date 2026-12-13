@@ -307,7 +307,7 @@ fn promote_to_admin(
     let mut task = TrustTask::for_payload(Uuid::new_v4().to_string(), payload);
     task.issuer = issuer.map(str::to_string);
     task.recipient = Some(mediator.to_string());
-    task.issued_at = Some(chrono::Utc::now());
+    task.issued_at = Some(trust_tasks_rs::issued_at_now());
     let body = serde_json::to_value(&task)
         .map_err(|e| ATMError::MsgSendError(format!("couldn't serialise Trust Task: {e}")))?;
 

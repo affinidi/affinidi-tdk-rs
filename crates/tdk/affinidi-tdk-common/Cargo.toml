@@ -13,13 +13,13 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-affinidi-did-resolver-cache-sdk = { version = "0.10.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 # Pinned to the exact sibling version this crate now needs:
 # `DIDAuthError::Timeout` / `TaskUnavailable` and `Clone` land in 0.3.17, so an
 # older floor would resolve a published version that fails to compile. Naming the local version is also what lets the publish
 # dry-run guard report `wait` (sibling not on crates.io yet) rather than a
 # registry-drift failure — see scripts/check-publish-dry-run.sh.
-affinidi-did-authentication = { version = "0.5.0", path = "../../identity/affinidi-did-authentication" }
+affinidi-did-authentication = { version = "0.6.0", path = "../../identity/affinidi-did-authentication" }
 affinidi-did-common = { version = "0.6.0", path = "../../identity/affinidi-did-common" }
 # A public dependency: re-exported as `net_guard`, and
 # `create_guarded_http_client` takes and returns its types. Exact sibling

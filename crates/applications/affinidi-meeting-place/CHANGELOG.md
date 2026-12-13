@@ -2,7 +2,7 @@
 
 ## [0.8.0] - 2026-12-13
 
-**Breaking (R3.6): moves to affinidi-tdk-common 0.10**, whose `TDKSharedState` / `TDKProfile` / `TDKError` appear in this crate's public API. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176).
+**Breaking (R3.6): moves to affinidi-tdk-common 0.10, affinidi-did-authentication 0.6 and affinidi-did-resolver-cache-sdk 0.11**, whose types appear in this crate's public API. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176).
 
 - An offer's `valid_until` is sent as RFC 3339 UTC (`…Z`) instead of in the machine's local offset (`…+11:00`); the instant is the same.
 - `chrono` is no longer a dependency.

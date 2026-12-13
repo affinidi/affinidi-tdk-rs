@@ -1,5 +1,9 @@
 # Affinidi DID Resolver Cache Server
 
+## [0.15.0] - 2026-12-13
+
+**Breaking:** `SharedData::service_start_timestamp` is `std::time::SystemTime` (was `chrono::DateTime<Utc>`) (#1176). Moves to affinidi-did-resolver-cache-sdk 0.11, affinidi-task-utils 0.2 and didwebvh-rs 0.10. The health message still shows the start time as `YYYY-MM-DD hh:mm:ss` UTC. `chrono` is no longer a dependency.
+
 ## [0.14.1] - 2026-12-04
 
 requires didwebvh-rs 0.8.6

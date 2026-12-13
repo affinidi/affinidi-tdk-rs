@@ -38,7 +38,7 @@ tsp = [
 
 [build-dependencies]
 # Generates `crate::tasks` from trust-tasks.lock and the bundles in trust-tasks/.
-trust-tasks-build = "0.3.1"
+trust-tasks-build = "0.3.2"
 
 [dependencies]
 # Affinidi Crates
@@ -54,19 +54,19 @@ affinidi-messaging-delivery = { path = "../affinidi-messaging-delivery", version
 ## Trust Tasks runtime. The task types themselves are generated at build time
 ## from the versions pinned in trust-tasks.lock (see build.rs and `crate::tasks`),
 ## so no prebuilt specification module is compiled.
-trust-tasks-rs = { version = ">=0.44.3, <0.46", default-features = false }
+trust-tasks-rs = { version = "0.45.4", default-features = false }
 # Signs every outgoing Trust Task (eddsa-jcs-2022 Data Integrity proof) — the
 # sign-side counterpart of the verifier consumers run.
-trust-tasks-proof = { version = ">=0.44.5, <0.47", default-features = false, features = ["affinidi"] }
-chrono = { workspace = true, features = ["clock"] }
+trust-tasks-proof = { version = "0.46.1", default-features = false, features = ["affinidi"] }
+affinidi-time = { version = "0.1", path = "../../core/affinidi-time" }
 ## Optional: Trust Spanning Protocol (activated by the `tsp` feature)
-affinidi-tsp = { path = "../affinidi-tsp", version = "0.6.0", optional = true }
+affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.0", optional = true }
 ## Async trait support for the pluggable TSP `RelationshipStore` (tsp feature only).
 async-trait.workspace = true
 ## Pure-TSP auth handler needs the resolver-cache types named by the
 ## `CustomAuthHandler` trait it implements (tsp feature only).
 # Always on: unpack classifies a resolver failure by its error type.
-affinidi-did-resolver-cache-sdk = { version = "0.10.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 ## The HTTP client type `affinidi-tdk-common` hands out. Named directly so a
 ## non-success response can be read into `HttpStatusError` with its headers.
 ## Named only to recognise hyper's `IncompleteMessage` / closed-connection
@@ -79,12 +79,12 @@ reqwest = { workspace = true, features = ["default", "rustls", "json"] }
 ## call sites continue to resolve their old paths. A crate of its own so the
 ## SDK depends on nothing from the mediator.
 affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-types", version = "0.2" }
-affinidi-did-authentication = { version = "0.5.0", path = "../../identity/affinidi-did-authentication" }
+affinidi-did-authentication = { version = "0.6.0", path = "../../identity/affinidi-did-authentication" }
 affinidi-did-common = { version = "0.6.2", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
 affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding" }
 affinidi-secrets-resolver = { version = "0.7.2", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
-affinidi-task-utils = { version = "0.1", path = "../../core/affinidi-task-utils" }
+affinidi-task-utils = { version = "0.2", path = "../../core/affinidi-task-utils" }
 
 # External Crates
 ahash = { workspace = true, features = ["serde"] }
@@ -113,8 +113,8 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 # A did:scid sender, from a signed did:webvh log served on loopback.
-didwebvh-rs = "0.8.6"
-affinidi-did-resolver-cache-sdk = { version = "0.10.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+didwebvh-rs = "0.10"
+affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 clap = { workspace = true, features = ["derive"] }
 console = "0.16"
 dialoguer = "0.12"

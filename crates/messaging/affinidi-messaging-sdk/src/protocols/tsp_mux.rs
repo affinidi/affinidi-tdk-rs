@@ -875,7 +875,7 @@ impl TspMuxSender {
         R: serde::de::DeserializeOwned,
     {
         let mut task = super::trust_tasks::mux_task::<P>(&self.shared.profile, payload)?;
-        task.issued_at = Some(chrono::Utc::now());
+        task.issued_at = Some(trust_tasks_rs::issued_at_now());
         let thread_id = task.id.clone();
         let body = serde_json::to_value(&task)
             .map_err(|e| ATMError::MsgSendError(format!("couldn't serialise Trust Task: {e}")))?;
@@ -1048,13 +1048,13 @@ impl TspMuxSender {
         &self,
         grant_id: &str,
         scope: Option<&[super::mux::MuxCapability]>,
-        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        expires_at: Option<std::time::SystemTime>,
     ) -> Result<crate::tasks::messaging::mux::update::v0_1::Response, ATMError> {
         use crate::tasks::messaging::mux::update::v0_1::{Payload, Response};
         Ok(self
             .request::<Payload, Response>(super::trust_tasks::mux_update_payload(
                 grant_id, scope, expires_at,
-            ))
+            )?)
             .await?
             .payload)
     }

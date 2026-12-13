@@ -37,7 +37,7 @@ affinidi-messaging-didcomm = { version = "0.17.0", path = "../affinidi-messaging
 affinidi-secrets-resolver = { version = "0.7.0", path = "../../core/affinidi-secrets-resolver" }
 ## Reads the cleartext sender VID off a TSP envelope, to keep each peer's
 ## inbound frames in order (`tsp` feature only).
-affinidi-tsp = { version = "0.6.0", path = "../affinidi-tsp", optional = true }
+affinidi-tsp = { version = "0.7.0", path = "../affinidi-tsp", optional = true }
 
 async-trait.workspace = true
 serde = { workspace = true, features = ["derive"] }

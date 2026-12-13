@@ -18,12 +18,3 @@
 # https://github.com/affinidi/affinidi-messaging-mediator, and `vta-sdk` left
 # this workspace's graph with them, so the cycle no longer exists here. The
 # history of each crossing is in this file's git log.
-
-# affinidi-data-integrity: 0.11 replaced chrono with std time types (#1176).
-# `didwebvh-rs` (0.8.x, through the DID resolver cache SDK) and
-# `trust-tasks-proof` (through the messaging SDK) require `<0.11`, so they
-# bring 0.10.2 from crates.io. Neither passes a data-integrity type across to
-# a workspace crate, so the two copies never meet. Clears when both accept
-# 0.11 and the cache SDK and messaging SDK move to those releases (chrono
-# removal part B); delete this entry then.
-affinidi-data-integrity

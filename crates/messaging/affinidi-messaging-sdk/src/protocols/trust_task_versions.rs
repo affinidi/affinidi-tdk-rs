@@ -30,7 +30,6 @@
 //! | `messaging/message/status` | — | `statuses[].at` → `reachedAt` |
 
 use crate::errors::ATMError;
-use chrono::{DateTime, SecondsFormat};
 use serde_json::{Map, Value};
 
 /// The first mediator release that serves the 0.2 tasks.
@@ -234,9 +233,9 @@ fn activity_instants_to_rfc3339(account: &mut Map<String, Value>) -> Result<(), 
                 let secs = n
                     .as_i64()
                     .ok_or_else(|| format!("{key} is not a whole number of seconds"))?;
-                DateTime::from_timestamp(secs, 0)
+                affinidi_time::from_unix_seconds(secs)
+                    .and_then(|at| affinidi_time::format_rfc3339_secs(at).ok())
                     .ok_or_else(|| format!("{key} is out of range"))?
-                    .to_rfc3339_opts(SecondsFormat::Secs, true)
             }
             Some(other) => return Err(format!("{key} is {other}, not Unix seconds")),
         };
@@ -347,10 +346,7 @@ mod tests {
         Current::Ping.to_v0_2_reply(&mut doc).unwrap();
         assert_eq!(doc["type"], format!("{BASE}/0.2#response"));
         let typed: TrustTask<ping::v0_2::Response> = serde_json::from_value(doc).unwrap();
-        assert_eq!(
-            typed.payload.responded_at.to_rfc3339(),
-            "2026-10-27T10:00:00+00:00"
-        );
+        assert_eq!(typed.payload.responded_at.as_str(), "2026-10-27T10:00:00Z");
     }
 
     #[test]

@@ -70,11 +70,11 @@ trust = ["dep:affinidi-trust-lists"]
 tsp = ["dep:affinidi-tsp", "affinidi-messaging-sdk?/tsp"]
 
 [dependencies]
-affinidi-did-resolver-cache-sdk = { version = "0.10.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 affinidi-did-common = { version = "0.6.0", path = "../../identity/affinidi-did-common" }
 affinidi-messaging-sdk = { version = "0.55.0", path = "../../messaging/affinidi-messaging-sdk", optional = true }
 affinidi-messaging-didcomm = { path = "../../messaging/affinidi-messaging-didcomm", version = "0.17.0" }
-affinidi-did-authentication = { version = "0.5.0", path = "../../identity/affinidi-did-authentication" }
+affinidi-did-authentication = { version = "0.6.0", path = "../../identity/affinidi-did-authentication" }
 # Foundations are re-exported by the facade. Kept at major.minor (caret), NOT
 # exact-pinned: these crates ship frequent patch releases (see ADR 0003 / the
 # June-2026 semver wave), so an exact pin would break the facade build on every
@@ -102,11 +102,11 @@ affinidi-openid4vp = { version = "0.2", path = "../../protocols/affinidi-openid4
 affinidi-did-web = { version = "0.3.0", path = "../../identity/did-methods/did-web", optional = true }
 did-ebsi = { version = "0.3.0", path = "../../identity/did-methods/did-ebsi", optional = true }
 affinidi-did-webs = { version = "0.16.0", path = "../../identity/did-methods/did-webs", optional = true }
-did-scid = { version = "0.6.2", path = "../../identity/did-methods/did-scid", optional = true }
+did-scid = { version = "0.7.0", path = "../../identity/did-methods/did-scid", optional = true }
 
 # Trust + TSP
 affinidi-trust-lists = { version = "0.3.0", path = "../../trust/affinidi-trust-lists", optional = true }
-affinidi-tsp = { version = "0.6.0", path = "../../messaging/affinidi-tsp", optional = true }
+affinidi-tsp = { version = "0.7.0", path = "../../messaging/affinidi-tsp", optional = true }
 
 # External Crates
 clap = { workspace = true, features = ["derive"] }

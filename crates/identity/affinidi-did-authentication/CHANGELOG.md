@@ -1,8 +1,10 @@
 # Affinidi DID Authentication
 
-## [0.5.1] - 2026-12-13
+## [0.6.0] - 2026-12-13
 
-`chrono` is no longer a dependency (#1176). Internal only: token expiry timestamps are parsed with `affinidi-time`.
+**Breaking (R3.6): moves to affinidi-did-resolver-cache-sdk 0.11** (#1176), whose `DIDCacheClient` appears in this crate's public API (`authenticate` and the other DID-auth calls take `&DIDCacheClient`).
+
+- `chrono` is no longer a dependency. Internal only: token expiry timestamps are parsed with `affinidi-time`.
 
 ## [0.5.0] - 2026-12-02
 

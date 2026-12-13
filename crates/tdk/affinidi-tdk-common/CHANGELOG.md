@@ -2,7 +2,7 @@
 
 ## [0.10.0] - 2026-12-13
 
-**Breaking (R3.6): moves to affinidi-data-integrity 0.11**, whose `DataIntegrityError` appears in this crate's public API (`TDKError::DataIntegrity`), so it moves a minor although its own code is unchanged. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176): affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8 and affinidi-tdk 0.55 move together.
+**Breaking (R3.6): moves to affinidi-data-integrity 0.11, affinidi-did-resolver-cache-sdk 0.11 and affinidi-did-authentication 0.6**, whose `DataIntegrityError`, `DIDCacheClient` / `DIDCacheConfig` and DID-auth types appear in this crate's public API, so it moves a minor although its own code is unchanged. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176): affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together.
 
 ## [0.9.0] - 2026-12-02
 

@@ -1425,7 +1425,7 @@ mod network_answer_tests {
                 portable: Some(false),
                 ..Default::default()
             };
-            let genesis_time = (chrono::Utc::now() - chrono::Duration::seconds(100)).fixed_offset();
+            let genesis_time = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
             let mut state = DIDWebVHState::default();
             state
                 .create_log_entry(Some(genesis_time), &doc, &params, &key)
