@@ -68,8 +68,8 @@
 
 use affinidi_cesr::Matter;
 use affinidi_keri_core::SadValue;
-use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use crate::designation::issued_designations;
 use crate::errors::DidWebsError;
@@ -384,7 +384,7 @@ pub fn designated_key_roles(kels: &Kels, aid: &str) -> Result<DesignatedKeyRoles
         .collect();
 
     // Every revocation ever stated, the earliest time for a key.
-    let mut revoked: Vec<(RevokedKey, DateTime<FixedOffset>)> = Vec::new();
+    let mut revoked: Vec<(RevokedKey, SystemTime)> = Vec::new();
     for (designation, _) in &issued {
         match read_revoked(&designation.attributes) {
             Ok(entries) => {
@@ -428,7 +428,7 @@ pub fn designated_key_roles(kels: &Kels, aid: &str) -> Result<DesignatedKeyRoles
 }
 
 /// The revocations a designation states.
-fn read_revoked(attributes: &SadValue) -> Result<Vec<(RevokedKey, DateTime<FixedOffset>)>, String> {
+fn read_revoked(attributes: &SadValue) -> Result<Vec<(RevokedKey, SystemTime)>, String> {
     let Some(entries) = attributes.get("revoked") else {
         return Ok(Vec::new());
     };
@@ -447,7 +447,7 @@ fn read_revoked(attributes: &SadValue) -> Result<Vec<(RevokedKey, DateTime<Fixed
                 .get("compromisedAt")
                 .and_then(SadValue::as_str)
                 .ok_or_else(|| format!("revoked key {key} has no compromise time"))?;
-            let parsed = DateTime::parse_from_rfc3339(at)
+            let parsed = affinidi_time::parse_rfc3339(at)
                 .map_err(|e| format!("revoked key {key}: compromise time {at:?}: {e}"))?;
             Ok((RevokedKey::new(key, at), parsed))
         })

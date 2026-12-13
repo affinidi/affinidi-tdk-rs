@@ -123,11 +123,11 @@ async fn signed_log(port: u16, versions: usize) -> (String, Vec<String>) {
         ..Default::default()
     };
 
-    let start = chrono::Utc::now() - chrono::Duration::seconds(100);
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
     let mut state = DIDWebVHState::default();
     let mut logs = vec![];
     for version in 0..versions {
-        let time = (start + chrono::Duration::seconds(version as i64 * 10)).fixed_offset();
+        let time = start + std::time::Duration::from_secs(version as u64 * 10);
         state
             .create_log_entry(Some(time), &doc, &params, &key)
             .await
@@ -305,7 +305,7 @@ async fn moved_log(old: &LogListener, new: &LogListener) -> String {
         portable: Some(true),
         ..Default::default()
     };
-    let start = (chrono::Utc::now() - chrono::Duration::seconds(100)).fixed_offset();
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
     let mut state = DIDWebVHState::default();
     state
         .create_log_entry(Some(start), &doc, &params, &key)
@@ -494,7 +494,7 @@ async fn forked_log(genuine: &LogListener, fork: &LogListener) -> String {
         portable: Some(true),
         ..Default::default()
     };
-    let start = (chrono::Utc::now() - chrono::Duration::seconds(100)).fixed_offset();
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
     let mut state = DIDWebVHState::default();
     state
         .create_log_entry(Some(start), &doc, &params, &key)

@@ -67,7 +67,7 @@ async fn serve_with(
     resolver: DIDCacheClient,
 ) -> (SocketAddr, SharedData) {
     let state = SharedData {
-        service_start_timestamp: chrono::Utc::now(),
+        service_start_timestamp: std::time::SystemTime::now(),
         stats: Arc::new(Mutex::new(Statistics::default())),
         resolver,
         resolve_timeout: Duration::from_secs(5),

@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.4"
+version = "0.11.0"
 description = "Affinidi DID Resolver SDK"
 edition.workspace = true
 authors.workspace = true
@@ -65,11 +65,11 @@ affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding", 
 # 0.1.5 converts a `NetworkError` into it, with its `Retry-After`.
 affinidi-did-resolver-traits = { version = "0.3.0", path = "../affinidi-did-resolver-traits" }
 # Shared background-task supervision (network mode only)
-affinidi-task-utils = { version = "0.1", path = "../../core/affinidi-task-utils", optional = true }
+affinidi-task-utils = { version = "0.2", path = "../../core/affinidi-task-utils", optional = true }
 did-example = { version = "0.7.0", path = "../did-methods/did-example", optional = true }
 # `default-features = false` leaves out did-scid's `did-webs` backend
 # (`did:scid:ke`); 0.4.9: `DIDSCIDError::network_error`.
-did-scid = { version = "0.6.2", path = "../did-methods/did-scid", optional = true, default-features = false, features = [
+did-scid = { version = "0.7.0", path = "../did-methods/did-scid", optional = true, default-features = false, features = [
   "did-webvh",
 ] }
 # 0.1.10: `EbsiResolver` is an `AsyncResolver` (`resolver-traits`).
@@ -80,7 +80,7 @@ affinidi-did-webs = { version = "0.16.0", path = "../did-methods/did-webs", opti
 # External Crates
 ahash.workspace = true
 base64 = { workspace = true, optional = true }
-didwebvh-rs = { version = "0.8.6", optional = true }
+didwebvh-rs = { version = "0.10", optional = true }
 # Community-name support (`example.com/@`) needs agent-names >= 0.1.3. The
 # requirement stays at `0.1` rather than pinning that floor: both crates
 # release from the same commit, so a `0.1.3` floor cannot resolve against the
@@ -114,7 +114,6 @@ web-socket = { version = "0.7", optional = true }
 [dev-dependencies]
 affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto" }
 affinidi-secrets-resolver = { version = "0.7.0", path = "../../core/affinidi-secrets-resolver" }
-chrono = { workspace = true, features = ["default"] }
 futures-util = { workspace = true, features = ["default"] }
 tokio = { workspace = true, features = ["full"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

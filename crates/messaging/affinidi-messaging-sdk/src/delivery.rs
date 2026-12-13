@@ -157,7 +157,7 @@ impl AtmReceiptPacker {
         let document = receipt_document(profile_did, &request.to, &request.confirms)?;
         match request.protocol {
             Protocol::DIDComm => {
-                let now = chrono::Utc::now().timestamp().max(0) as u64;
+                let now = affinidi_time::unix_seconds(affinidi_time::now()).max(0) as u64;
                 let message = Message::build(new_id(), ENVELOPE_TYPE.to_string(), document)
                     .to(request.to.clone())
                     .from(profile_did.to_string())
@@ -211,7 +211,7 @@ fn receipt_document(issuer: &str, recipient: &str, confirms: &str) -> Result<Val
     let mut task = TrustTask::for_payload(new_id(), payload);
     task.issuer = Some(issuer.to_string());
     task.recipient = Some(recipient.to_string());
-    task.issued_at = Some(chrono::Utc::now());
+    task.issued_at = Some(trust_tasks_rs::issued_at_now());
     serde_json::to_value(&task)
         .map_err(|e| ATMError::MsgSendError(format!("couldn't serialise the receipt: {e}")))
 }

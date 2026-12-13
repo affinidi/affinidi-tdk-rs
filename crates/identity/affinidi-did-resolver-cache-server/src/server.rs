@@ -172,7 +172,7 @@ pub async fn start_with_config(config_path: &str) -> Result<(), DIDCacheError> {
 
     // Create the shared application State
     let shared_state = SharedData {
-        service_start_timestamp: chrono::Utc::now(),
+        service_start_timestamp: affinidi_time::now(),
         stats: Arc::new(Mutex::new(Statistics::default())),
         resolver,
         resolve_timeout: config.resolve_timeout,

@@ -344,7 +344,10 @@ pub async fn health_checker_handler(State(state): State<SharedData>) -> impl Int
     let message: String = format!(
         "Affinidi Trust Network - DID Cache, Version: {}, Started: UTC {}",
         env!("CARGO_PKG_VERSION"),
-        state.service_start_timestamp.format("%Y-%m-%d %H:%M:%S"),
+        // `YYYY-MM-DD hh:mm:ss`, as this message has always shown it.
+        affinidi_time::format_rfc3339_secs(state.service_start_timestamp)
+            .map(|text| text.trim_end_matches('Z').replacen('T', " ", 1))
+            .unwrap_or_default(),
     );
 
     let response_json = serde_json::json!({

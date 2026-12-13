@@ -1,5 +1,9 @@
 # Changelog — `affinidi-tdk-common`
 
+## [0.10.0] - 2026-12-13
+
+**Breaking (R3.6): moves to affinidi-data-integrity 0.11, affinidi-did-resolver-cache-sdk 0.11 and affinidi-did-authentication 0.6**, whose `DataIntegrityError`, `DIDCacheClient` / `DIDCacheConfig` and DID-auth types appear in this crate's public API, so it moves a minor although its own code is unchanged. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176): affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together.
+
 ## [0.9.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-did-resolver-cache-sdk's `DIDCacheClient` / `DIDCacheConfig`, affinidi-secrets-resolver's `ThreadedSecretsResolver`, affinidi-data-integrity's types and affinidi-did-authentication's types appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.

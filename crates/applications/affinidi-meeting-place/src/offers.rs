@@ -11,7 +11,6 @@ use crate::{
 use affinidi_messaging_didcomm::message::Message;
 use affinidi_tdk_common::{TDKSharedState, profiles::TDKProfile};
 use base64::prelude::*;
-use chrono::{Local, TimeDelta};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{str::FromStr, time::Duration};
@@ -264,18 +263,15 @@ fn encode_valid_until(dur: Duration) -> Result<String> {
     if dur.as_secs() == 0 {
         return Ok(String::new());
     }
-    let secs: i64 = dur.as_secs().try_into().map_err(|_| {
-        MeetingPlaceError::Configuration(format!(
-            "valid_until duration of {} seconds exceeds i64::MAX",
-            dur.as_secs()
-        ))
-    })?;
-    let delta = TimeDelta::try_seconds(secs).ok_or_else(|| {
-        MeetingPlaceError::Configuration(format!(
-            "valid_until duration of {secs} seconds overflows TimeDelta"
-        ))
-    })?;
-    Ok((Local::now() + delta).to_rfc3339())
+    affinidi_time::now()
+        .checked_add(dur)
+        .and_then(|until| affinidi_time::format_rfc3339(until).ok())
+        .ok_or_else(|| {
+            MeetingPlaceError::Configuration(format!(
+                "valid_until duration of {} seconds is out of range",
+                dur.as_secs()
+            ))
+        })
 }
 
 /// Pick the first HTTP(S) and the first WebSocket URI from the mediator's
@@ -569,7 +565,7 @@ mod tests {
     fn encode_valid_until_nonzero_is_rfc3339() {
         let s = encode_valid_until(Duration::from_secs(60)).unwrap();
         assert!(!s.is_empty());
-        assert!(chrono::DateTime::parse_from_rfc3339(&s).is_ok());
+        assert!(affinidi_time::parse_rfc3339(&s).is_ok());
     }
 
     #[test]

@@ -1,5 +1,16 @@
 # Affinidi Data Integrity Changelog
 
+## [0.11.0] - 2026-12-13
+
+No `chrono` type in the public API (Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543) from the Affinidi public APIs (#1176): instants are `std::time::SystemTime`, spans `std::time::Duration`, and RFC 3339 text goes through `affinidi-time`).
+
+- **Breaking:** `SignOptions::created` / `expires` and `with_created` / `with_expires` take `std::time::SystemTime` (was `chrono::DateTime<Utc>`).
+- **Breaking:** `VerifyOptions::clock_skew` / `expiry_clock_skew` and `with_clock_skew` / `with_expiry_clock_skew` are `std::time::Duration` (was `chrono::TimeDelta`); `VerifyOptions::verification_time` and `with_verification_time` are `SystemTime`. A `Duration` cannot be negative, so the "negative skew is treated as zero" rule is gone with the type.
+- **Breaking:** `DEFAULT_CLOCK_SKEW` is a `Duration` (still 60 seconds); `verify_conformance_with_skew` takes a `Duration`.
+- **Wire format unchanged.** `created` and `expires` are still written as RFC 3339 in whole seconds with `Z` (`2026-01-01T00:00:00Z`); the W3C and fixture vectors verify byte for byte. `created` / `expires` read from a proof are still checked with the same strict `xsd:dateTimeStamp` parser, now computing the instant without a date library.
+- The current time comes from `affinidi_time::now()`, which also works on `wasm32-unknown-unknown`.
+- `chrono` is no longer a dependency.
+
 ## [0.10.2] - 2026-12-11
 
 `mldsa44-jcs-2024` and `mldsa44-rdfc-2024` sign `proofValue` as base64url (`u`), per W3C Quantum-Resistant Cryptosuites v1.0; `z` proofs already issued still verify

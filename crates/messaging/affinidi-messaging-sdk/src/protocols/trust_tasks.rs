@@ -1160,7 +1160,7 @@ impl TrustTasksOps<'_> {
         let mut task = TrustTask::for_payload(new_id(), p);
         task.issuer = Some(profile_did.to_string());
         task.recipient = Some(mediator_did.to_string());
-        task.issued_at = Some(chrono::Utc::now());
+        task.issued_at = Some(trust_tasks_rs::issued_at_now());
 
         let body = serde_json::to_value(&task)
             .map_err(|e| ATMError::MsgSendError(format!("couldn't serialise Trust Task: {e}")))?;
@@ -1368,7 +1368,7 @@ impl TrustTasksOps<'_> {
     {
         let (profile_did, _) = profile.dids()?;
 
-        task.issued_at = Some(chrono::Utc::now());
+        task.issued_at = Some(trust_tasks_rs::issued_at_now());
         let thread_id = task.id.clone();
         let body = serde_json::to_value(&task)
             .map_err(|e| ATMError::MsgSendError(format!("couldn't serialise Trust Task: {e}")))?;
@@ -1782,7 +1782,7 @@ pub struct QueuePurge {
     /// Only messages queued at least this many seconds.
     pub older_than_seconds: Option<u64>,
     /// Only messages stored at or before this instant.
-    pub stored_before: Option<chrono::DateTime<chrono::Utc>>,
+    pub stored_before: Option<std::time::SystemTime>,
     /// Count what would be purged and remove nothing.
     pub dry_run: bool,
 }
@@ -1819,9 +1819,10 @@ impl QueuePurge {
     }
 
     /// Only messages stored at or before `instant` — a dry run's
-    /// `selected_at` when confirming it.
-    pub fn stored_before(mut self, instant: chrono::DateTime<chrono::Utc>) -> Self {
-        self.stored_before = Some(instant);
+    /// `selected_at` when confirming it (an `Rfc3339Timestamp` converts
+    /// directly).
+    pub fn stored_before(mut self, instant: impl Into<std::time::SystemTime>) -> Self {
+        self.stored_before = Some(instant.into());
         self
     }
 
@@ -1838,13 +1839,20 @@ impl QueuePurge {
         };
         let did = self.did_hash.as_deref().map(vid).transpose()?;
         let peer = self.peer.as_deref().map(vid).transpose()?;
+        // Written with the precision the instant has (as `selected_at` came),
+        // so confirming a dry run names the same instant.
+        let stored_before = self
+            .stored_before
+            .map(affinidi_time::Rfc3339Timestamp::from_system_time)
+            .transpose()
+            .map_err(|e| ATMError::MsgSendError(format!("invalid stored_before: {e}")))?;
         payload(
             queue::purge::v0_1::Payload::builder()
                 .did(did)
                 .queue(self.queue)
                 .peer(peer)
                 .older_than_seconds(self.older_than_seconds)
-                .stored_before(self.stored_before)
+                .stored_before(stored_before)
                 .dry_run(Some(self.dry_run)),
         )
     }
@@ -2219,10 +2227,8 @@ mod mux_connections_tests {
         ))
         .expect("bare list");
 
-        let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
-        let update = mux_update_payload("g1", Some(&[MuxCapability::Receive]), Some(at));
+        let at = affinidi_time::parse_rfc3339("2026-12-01T00:00:00Z").unwrap();
+        let update = mux_update_payload("g1", Some(&[MuxCapability::Receive]), Some(at)).unwrap();
         assert_eq!(
             update,
             json!({ "grantId": "g1", "scope": ["receive"], "expiresAt": "2026-12-01T00:00:00Z" })
@@ -2433,16 +2439,18 @@ pub(crate) fn mux_list_payload(
 pub(crate) fn mux_update_payload(
     grant_id: &str,
     scope: Option<&[MuxCapability]>,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Value {
+    expires_at: Option<std::time::SystemTime>,
+) -> Result<Value, ATMError> {
     let mut payload = json!({ "grantId": grant_id });
     if let Some(s) = scope {
         payload["scope"] = json!(s);
     }
     if let Some(e) = expires_at {
-        payload["expiresAt"] = json!(e.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        let text = affinidi_time::format_rfc3339_secs(e)
+            .map_err(|e| ATMError::MsgSendError(format!("invalid expires_at: {e}")))?;
+        payload["expiresAt"] = json!(text);
     }
-    payload
+    Ok(payload)
 }
 
 /// The `messaging/mux/revoke` payload; shared by both wires.
@@ -2641,7 +2649,7 @@ impl TrustTasksOps<'_> {
         R: DeserializeOwned,
     {
         let (profile_did, _) = profile.dids()?;
-        task.issued_at = Some(chrono::Utc::now());
+        task.issued_at = Some(trust_tasks_rs::issued_at_now());
         let body = serde_json::to_value(&task)
             .map_err(|e| ATMError::MsgSendError(format!("couldn't serialise Trust Task: {e}")))?;
         let body = self.sign(profile_did, body).await?;
@@ -2777,11 +2785,11 @@ impl TrustTasksOps<'_> {
         profile: &Arc<ATMProfile>,
         grant_id: &str,
         scope: Option<&[MuxCapability]>,
-        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        expires_at: Option<std::time::SystemTime>,
     ) -> Result<mux_tasks::update::v0_1::Response, ATMError> {
         let task = mux_task::<mux_tasks::update::v0_1::Payload>(
             profile,
-            mux_update_payload(grant_id, scope, expires_at),
+            mux_update_payload(grant_id, scope, expires_at)?,
         )?;
         let r: TrustTask<mux_tasks::update::v0_1::Response> = self.exchange(profile, task).await?;
         Ok(r.payload)
@@ -3161,8 +3169,8 @@ mod tests {
         let message = monitor_message(MONITOR_EVENT_V0_1, monitor_event("at"));
         let batch = decode_monitor_event(&message).expect("a 0.1 batch, converted");
         assert_eq!(
-            batch.payload.events[0].occurred_at.to_rfc3339(),
-            "2026-10-28T09:00:00.123+00:00"
+            batch.payload.events[0].occurred_at.as_str(),
+            "2026-10-28T09:00:00.123Z"
         );
     }
 
@@ -3276,8 +3284,8 @@ mod tests {
         let v0_1 = monitor_message(MONITOR_EVENT_V0_1, monitor_event("at"));
         let batch = decode_monitor_event_v0_3(&v0_1).expect("a 0.1 batch, as 0.3");
         assert_eq!(
-            batch.payload.events[0].occurred_at.to_rfc3339(),
-            "2026-10-28T09:00:00.123+00:00"
+            batch.payload.events[0].occurred_at.as_str(),
+            "2026-10-28T09:00:00.123Z"
         );
     }
 
@@ -3364,9 +3372,7 @@ mod tests {
         let plain = serde_json::to_value(plain.payload().unwrap()).unwrap();
         assert_eq!(plain, json!({ "queue": "receive", "dryRun": false }));
 
-        let selected_at = chrono::DateTime::parse_from_rfc3339("2026-11-14T03:04:05.250Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let selected_at = affinidi_time::parse_rfc3339("2026-11-14T03:04:05.250Z").unwrap();
         let confirming = QueuePurge::new(queue::purge::v0_1::Queue::Send)
             .did_hash("account")
             .peer("did:example:peer")
@@ -3381,7 +3387,10 @@ mod tests {
         );
         let parsed: queue::purge::v0_1::Payload =
             serde_json::from_value(confirming).expect("spec payload");
-        assert_eq!(parsed.stored_before, Some(selected_at));
+        assert_eq!(
+            parsed.stored_before.map(|t| t.system_time()),
+            Some(selected_at)
+        );
 
         let refused = QueuePurge::new(queue::purge::v0_1::Queue::Receive).peer("");
         assert!(refused.payload().is_err());
@@ -3398,12 +3407,9 @@ mod tests {
         }))
         .expect("response with selectedAt");
         let selected_at = response.selected_at.expect("selectedAt");
-        assert_eq!(
-            selected_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "2026-11-14T03:04:05.250Z"
-        );
+        assert_eq!(selected_at.as_str(), "2026-11-14T03:04:05.250Z");
         let confirming = QueuePurge::new(queue::purge::v0_1::Queue::Receive)
-            .stored_before(selected_at)
+            .stored_before(selected_at.clone())
             .payload()
             .unwrap();
         assert_eq!(confirming.stored_before, Some(selected_at));
@@ -3426,7 +3432,7 @@ mod tests {
         let mut task = TrustTask::for_payload(new_id(), p);
         task.issuer = Some(did.clone());
         task.recipient = Some("did:web:mediator.example".into());
-        task.issued_at = Some(chrono::Utc::now());
+        task.issued_at = Some(trust_tasks_rs::issued_at_now());
 
         let signed = sign_trust_task(
             &serde_json::to_value(&task).unwrap(),
@@ -3499,7 +3505,7 @@ mod tests {
         let mut task = TrustTask::for_payload(new_id(), p);
         task.issuer = Some(did.clone());
         task.recipient = Some("did:web:mediator.example".into());
-        task.issued_at = Some(chrono::Utc::now());
+        task.issued_at = Some(trust_tasks_rs::issued_at_now());
 
         let document = serde_json::to_value(&task).unwrap();
         assert_eq!(

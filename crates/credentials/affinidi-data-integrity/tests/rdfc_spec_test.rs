@@ -2,7 +2,6 @@ use affinidi_data_integrity::{
     DataIntegrityError, DataIntegrityProof, SignOptions, VerifyOptions, crypto_suites::CryptoSuite,
 };
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::DateTime;
 use serde_json::json;
 use tracing_subscriber::filter;
 
@@ -47,7 +46,7 @@ async fn eddsa_rdfc_2022_reference() {
     let secret = Secret::from_multibase(pri_key, Some(&format!("did:key:{pub_key}#{pub_key}")))
         .expect("Couldn't create Secret");
 
-    let created = "2023-02-24T23:36:38Z".parse::<DateTime<_>>().unwrap();
+    let created = affinidi_time::parse_rfc3339("2023-02-24T23:36:38Z").unwrap();
     let proof = DataIntegrityProof::sign(
         &input_doc,
         &secret,
@@ -114,7 +113,7 @@ async fn jcs_proof_cannot_verify_as_rdfc() {
     let secret = Secret::from_multibase(pri_key, Some(&format!("did:key:{pub_key}#{pub_key}")))
         .expect("Couldn't create Secret");
 
-    let created = "2023-02-24T23:36:38Z".parse::<DateTime<_>>().unwrap();
+    let created = affinidi_time::parse_rfc3339("2023-02-24T23:36:38Z").unwrap();
     // Sign with JCS (default for Ed25519)
     let mut jcs_proof = DataIntegrityProof::sign(
         &input_doc,
@@ -176,7 +175,7 @@ async fn rdfc_proof_cannot_verify_as_jcs() {
     let secret = Secret::from_multibase(pri_key, Some(&format!("did:key:{pub_key}#{pub_key}")))
         .expect("Couldn't create Secret");
 
-    let created = "2023-02-24T23:36:38Z".parse::<DateTime<_>>().unwrap();
+    let created = affinidi_time::parse_rfc3339("2023-02-24T23:36:38Z").unwrap();
     // Sign with RDFC
     let mut rdfc_proof = DataIntegrityProof::sign(
         &input_doc,
@@ -230,7 +229,7 @@ async fn sign_rdfc(
         SignOptions::new()
             .with_cryptosuite(CryptoSuite::EddsaRdfc2022)
             .with_context(context_of(doc))
-            .with_created("2023-02-24T23:36:38Z".parse::<DateTime<_>>().unwrap()),
+            .with_created(affinidi_time::parse_rfc3339("2023-02-24T23:36:38Z").unwrap()),
     )
     .await
 }

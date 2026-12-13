@@ -31,8 +31,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use affinidi_keri_core::parser::{Attachment, ParsedMessage};
 use affinidi_keri_crypto::Verfer;
-use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::errors::DidWebsError;
 use crate::kel::Kels;
@@ -74,7 +74,7 @@ impl ServiceEndpoint {
 /// The sequence number of the establishment event whose keys signed it, then
 /// its `dt`. A non-transferable signer's key never changes, so its replies all
 /// share sequence number 0 and are ordered by `dt` alone.
-type Seniority = (u64, DateTime<FixedOffset>);
+type Seniority = (u64, SystemTime);
 
 /// One `/end/role/*` authorisation, kept with its seniority so a later reply
 /// can supersede it.
@@ -300,7 +300,7 @@ impl<'a> LocationReplies<'a> {
 ///   key *as* its prefix, so a receipt couple can be checked directly.
 fn reply_seniority(kels: &Kels, msg: &ParsedMessage, signer: &str) -> Option<Seniority> {
     let dt = msg.serder.sad().get("dt").and_then(|v| v.as_str())?;
-    let dt = DateTime::parse_from_rfc3339(dt).ok()?;
+    let dt = affinidi_time::parse_rfc3339(dt).ok()?;
 
     // Transferable: indexed signatures against verified key state. The group
     // names the establishment event whose keys signed; using the *current*

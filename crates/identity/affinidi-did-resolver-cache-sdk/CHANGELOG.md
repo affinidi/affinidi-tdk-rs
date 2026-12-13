@@ -1,5 +1,13 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.0] - 2026-12-13
+
+**Breaking (R3.6): moves to didwebvh-rs 0.10, affinidi-task-utils 0.2 and did-scid 0.7** (#1176, removing `chrono` from the Affinidi public APIs). This crate re-exports affinidi-task-utils' `ComponentHealth`, whose `since` is now `std::time::SystemTime`, so it moves a minor.
+
+- did:webvh resolution runs on didwebvh-rs 0.10: `versionTime` is kept as received, so an entry hash is checked over the bytes the log holds, and a log whose entries share a `versionTime` second stops at the first non-increasing entry as the specification requires.
+- `chrono` is no longer a dev-dependency.
+- Part of the coordinated release: affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together.
+
 ## [0.10.4] - 2026-12-12
 
 security: the size guard leaves one ML-DSA key per DID uncounted, not twelve, and the cache is bounded in bytes

@@ -4,9 +4,13 @@ use axum::{
     extract::{FromRef, FromRequestParts},
     http::request::Parts,
 };
-use chrono::{DateTime, Utc};
 use statistics::Statistics;
-use std::{convert::Infallible, fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    fmt::Debug,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::sync::{Mutex, MutexGuard, Semaphore};
 
 pub mod config;
@@ -31,7 +35,8 @@ pub type WebvhLogCache = moka::future::Cache<String, WebvhLogs>;
 
 #[derive(Clone)]
 pub struct SharedData {
-    pub service_start_timestamp: DateTime<Utc>,
+    /// When the service started.
+    pub service_start_timestamp: SystemTime,
     pub stats: Arc<Mutex<Statistics>>,
     pub resolver: DIDCacheClient,
     /// Upper bound on a single upstream resolution before the request path

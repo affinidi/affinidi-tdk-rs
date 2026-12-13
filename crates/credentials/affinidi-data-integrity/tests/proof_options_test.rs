@@ -10,9 +10,9 @@ use affinidi_data_integrity::{
     prepare_sign_input, verify_conformance,
 };
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use multibase::Base;
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 const VERIFICATION_METHOD: &str = "did:example:issuer#key-1";
 
@@ -27,12 +27,12 @@ fn document() -> Value {
     })
 }
 
-fn created() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap()
+fn created() -> SystemTime {
+    affinidi_time::parse_rfc3339("2026-03-01T12:00:00Z").unwrap()
 }
 
-fn expires() -> DateTime<Utc> {
-    created() + TimeDelta::hours(1)
+fn expires() -> SystemTime {
+    created() + Duration::from_secs(3600)
 }
 
 /// One signer and suite per cryptosuite family this crate signs with.
@@ -79,7 +79,7 @@ fn reparse(proof: &DataIntegrityProof) -> DataIntegrityProof {
     serde_json::from_value(serde_json::to_value(proof).unwrap()).expect("proof parses")
 }
 
-fn at(time: DateTime<Utc>) -> VerifyOptions {
+fn at(time: SystemTime) -> VerifyOptions {
     VerifyOptions::new().with_verification_time(time)
 }
 
@@ -130,7 +130,7 @@ async fn a_proof_with_expires_verifies_before_it_and_is_refused_after() {
         proof
             .verify_with_public_key(&document(), public_key, at(created()))
             .unwrap_or_else(|error| panic!("{suite}: at creation: {error}"));
-        let one_second = TimeDelta::seconds(1);
+        let one_second = Duration::from_secs(1);
         proof
             .verify_with_public_key(&document(), public_key, at(expires() - one_second))
             .unwrap_or_else(|error| panic!("{suite}: just before expiry: {error}"));
@@ -141,7 +141,7 @@ async fn a_proof_with_expires_verifies_before_it_and_is_refused_after() {
             assert!(
                 matches!(result, Err(DataIntegrityError::ProofExpired { ref expires })
                     if expires == "2026-03-01T13:00:00Z"),
-                "{suite}: at {time} must be ProofExpired, got {result:?}"
+                "{suite}: at {time:?} must be ProofExpired, got {result:?}"
             );
         }
 
@@ -149,21 +149,21 @@ async fn a_proof_with_expires_verifies_before_it_and_is_refused_after() {
         let result = proof.verify_with_public_key(
             &document(),
             public_key,
-            at(expires()).with_clock_skew(TimeDelta::hours(1)),
+            at(expires()).with_clock_skew(Duration::from_hours(1)),
         );
         assert!(
             matches!(result, Err(DataIntegrityError::ProofExpired { .. })),
             "{suite}: got {result:?}"
         );
 
-        let tolerant = || at(expires()).with_expiry_clock_skew(TimeDelta::seconds(60));
+        let tolerant = || at(expires()).with_expiry_clock_skew(Duration::from_secs(60));
         proof
             .verify_with_public_key(&document(), public_key, tolerant())
             .unwrap_or_else(|error| panic!("{suite}: within the expiry skew: {error}"));
         let result = proof.verify_with_public_key(
             &document(),
             public_key,
-            tolerant().with_verification_time(expires() + TimeDelta::seconds(60)),
+            tolerant().with_verification_time(expires() + Duration::from_secs(60)),
         );
         assert!(
             matches!(result, Err(DataIntegrityError::ProofExpired { .. })),
@@ -176,8 +176,8 @@ async fn a_proof_with_expires_verifies_before_it_and_is_refused_after() {
 async fn an_expired_proof_is_refused_at_the_current_time() {
     let secret = Secret::generate_ed25519(Some(VERIFICATION_METHOD), Some(&[7u8; 32]));
     let options = SignOptions::new()
-        .with_created(Utc::now() - TimeDelta::hours(2))
-        .with_expires(Utc::now() - TimeDelta::hours(1));
+        .with_created(SystemTime::now() - Duration::from_hours(2))
+        .with_expires(SystemTime::now() - Duration::from_hours(1));
     let proof = DataIntegrityProof::sign(&document(), &secret, options)
         .await
         .unwrap();
@@ -315,7 +315,7 @@ async fn an_expires_with_an_offset_is_compared_in_utc() {
         .verify_with_public_key(
             &document(),
             public_key,
-            at(expires() - TimeDelta::seconds(1)),
+            at(expires() - Duration::from_secs(1)),
         )
         .expect("one second before 13:00 UTC verifies");
     let result = proof.verify_with_public_key(&document(), public_key, at(expires()));
@@ -448,7 +448,7 @@ async fn expires_before_created_is_refused() {
         &secret,
         SignOptions::new()
             .with_created(created())
-            .with_expires(created() - TimeDelta::seconds(1)),
+            .with_expires(created() - Duration::from_secs(1)),
     )
     .await;
     assert!(

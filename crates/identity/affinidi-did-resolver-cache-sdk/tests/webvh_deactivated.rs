@@ -93,7 +93,7 @@ async fn signed_log(port: u16, deactivate: bool) -> (String, String) {
     };
 
     // Backdated so the deactivation entry's versionTime is strictly later.
-    let genesis_time = (chrono::Utc::now() - chrono::Duration::seconds(100)).fixed_offset();
+    let genesis_time = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
     let mut state = DIDWebVHState::default();
     state
         .create_log_entry(Some(genesis_time), &doc, &params, &key)

@@ -14,7 +14,6 @@ use affinidi_data_integrity::{
     DataIntegrityProof, SignOptions, VerifyOptions, crypto_suites::CryptoSuite,
 };
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -64,7 +63,7 @@ async fn build_secret(fixture: &Fixture) -> Option<Secret> {
 }
 
 async fn sign_fixture(fixture: &Fixture, secret: &Secret) -> DataIntegrityProof {
-    let created = fixture.created.parse::<DateTime<Utc>>().expect("created");
+    let created = affinidi_time::parse_rfc3339(&fixture.created).expect("created");
     let mut opts = SignOptions::new()
         .with_cryptosuite(CryptoSuite::try_from(fixture.suite.as_str()).unwrap())
         .with_created(created);

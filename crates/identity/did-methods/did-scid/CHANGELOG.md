@@ -1,5 +1,9 @@
 # did:scid
 
+## [0.7.0] - 2026-12-13
+
+**Breaking (R3.6): moves to didwebvh-rs 0.10** (#1176), whose `DIDWebVHError` and `ResolveOptions` appear in this crate's public API (`DIDSCIDError`, `resolve_scid`). No change to this crate's own code. didwebvh-rs 0.10 keeps `versionTime` as received and has no `chrono` type in its API.
+
 ## [0.6.2] - 2026-12-06
 
 requires affinidi-keri 0.9 and affinidi-did-webs 0.16

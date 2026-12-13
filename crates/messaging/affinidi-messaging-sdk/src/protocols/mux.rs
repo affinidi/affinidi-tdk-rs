@@ -238,7 +238,7 @@ pub struct MuxMember {
     /// The grant carrying the member; `None` for a session attach.
     pub grant_id: Option<String>,
     /// When the membership lapses unless renewed.
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expires_at: Option<std::time::SystemTime>,
     /// Why the member last changed (`connect`, `grant`, `attach`,
     /// `reactivated`, or `superseded`).
     pub reason: MemberChangeReason,
@@ -325,7 +325,7 @@ impl MuxMembers {
                             .unwrap_or_default(),
                         delivery_active: c.delivery_active.unwrap_or(false),
                         grant_id: c.grant_id.as_ref().map(|g| g.to_string()),
-                        expires_at: c.expires_at,
+                        expires_at: c.expires_at.as_ref().map(|t| t.system_time()),
                         reason: c.reason,
                     };
                     self.members.insert(member.did.clone(), member);

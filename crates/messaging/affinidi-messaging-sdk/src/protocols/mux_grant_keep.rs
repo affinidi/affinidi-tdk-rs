@@ -708,7 +708,8 @@ impl<W: GrantWire> Keeper<W> {
                 } else {
                     m.set(MuxGrantStatus::Expiring {
                         grant_id: id,
-                        expires_at: e.expires_at.timestamp().max(0) as u64,
+                        expires_at: affinidi_time::unix_seconds(e.expires_at.system_time()).max(0)
+                            as u64,
                     });
                 }
                 concerned.push(m.cfg.member_did.clone());
@@ -917,7 +918,7 @@ fn apply_listed(m: &mut Member, view: Option<list_task::GrantView>, now: u64) {
     let tracked = Tracked {
         grant_id: v.statement.grant_id.as_str().to_string(),
         iat: v.statement.iat,
-        exp: v.expires_at.timestamp().max(0) as u64,
+        exp: affinidi_time::unix_seconds(v.expires_at.system_time()).max(0) as u64,
         scope: v.scope.0.iter().filter_map(cap_from_wire).collect(),
         epoch: v.statement.epoch,
         lapse: None,
@@ -1176,9 +1177,9 @@ mod tests {
                 .values()
                 .map(|(st, state)| {
                     let exp = st["exp"].as_i64().unwrap();
-                    let at = chrono::DateTime::from_timestamp(exp, 0).unwrap();
+                    let at = affinidi_time::from_unix_seconds(exp).unwrap();
                     json!({ "statement": st, "state": state, "scope": st["scope"],
-                            "expiresAt": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true) })
+                            "expiresAt": affinidi_time::format_rfc3339_secs(at).unwrap() })
                 })
                 .collect();
             Ok(serde_json::from_value(

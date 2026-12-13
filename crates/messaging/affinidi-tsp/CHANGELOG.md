@@ -1,5 +1,9 @@
 # Affinidi TSP Changelog
 
+## [0.7.0] - 2026-12-13
+
+**Breaking (R3.6): moves to affinidi-did-resolver-cache-sdk 0.11** (#1176), whose `DIDCacheClient` appears in this crate's public API (`DidVidResolver::new`). No change to this crate's own code or wire format.
+
 ## [0.6.1] - 2026-12-11
 
 `DidVidResolver` reads a VID's ML-DSA-65 signing key from its DID document (`pq`)

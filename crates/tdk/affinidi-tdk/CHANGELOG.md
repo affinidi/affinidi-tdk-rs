@@ -1,5 +1,9 @@
 # Changelog — `affinidi-tdk`
 
+## [0.55.0] - 2026-12-13
+
+**Breaking (R3.6): moves to the new generation of its dependencies.** This crate re-exports affinidi-data-integrity (`data_integrity`), affinidi-vc (`vc`), affinidi-trust-lists (`trust_lists`), affinidi-tdk-common (`common`), the messaging SDK and the DID resolver cache SDK, whose public APIs replaced `chrono` types with `std::time` ones or moved a generation (#1176): affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together. See those crates' changelogs for the type changes.
+
 ## [0.54.0] - 2026-12-12
 
 `verify_data` checks the key against the proof's purpose; new `verify_data_for_purpose`

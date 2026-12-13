@@ -152,7 +152,7 @@ impl DataIntegrityProof {
         // byte-exact interop.
         let mut options = options;
         if options.created.is_none() {
-            options.created = Some(chrono::Utc::now());
+            options.created = Some(affinidi_time::now());
         }
 
         let mut proofs = Vec::with_capacity(signers.len());
@@ -512,7 +512,7 @@ mod tests {
             .await
             .unwrap();
         let mut later = SignOptions::new();
-        later.created = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
+        later.created = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(60));
         let pa_again = DataIntegrityProof::sign(&doc, &a, later).await.unwrap();
         assert_ne!(pa.proof_value, pa_again.proof_value);
 

@@ -67,11 +67,11 @@ the IETF.
 [`Signer::cryptosuite`]: crate::signer::Signer::cryptosuite
 */
 
-use chrono::{DateTime, Utc};
 use crypto_suites::CryptoSuite;
 use serde::{Deserialize, Serialize};
 use serde_json_canonicalizer::to_string;
 use signer::Signer;
+use std::time::{Duration, SystemTime};
 use suite_ops::HashAlgorithm;
 use tracing::debug;
 
@@ -326,10 +326,10 @@ impl DataIntegrityProof {
                 }
             })?;
 
-        let created_str = options
-            .created
-            .map(format_created)
-            .unwrap_or_else(|| format_created(Utc::now()));
+        let created_str = format_proof_time(
+            "created",
+            options.created.unwrap_or_else(affinidi_time::now),
+        )?;
 
         let proof_purpose = options
             .proof_purpose
@@ -344,7 +344,10 @@ impl DataIntegrityProof {
             proof_value: None,
             nonce: options.nonce,
             id: options.id,
-            expires: options.expires.map(format_created),
+            expires: options
+                .expires
+                .map(|expires| format_proof_time("expires", expires))
+                .transpose()?,
             domain: options.domain,
             challenge: options.challenge,
             previous_proof: options.previous_proof,
@@ -707,7 +710,7 @@ where
         proof_config.created.as_deref(),
         proof_config.expires.as_deref(),
         &ProofClock {
-            now: options.verification_time.unwrap_or_else(Utc::now),
+            now: options.verification_time.unwrap_or_else(affinidi_time::now),
             created_skew: options.clock_skew,
             expiry_skew: options.expiry_clock_skew,
         },
@@ -928,25 +931,28 @@ where
 // Internal date helpers
 // -----------------------------------------------------------------------
 
-fn format_created(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+/// A proof timestamp as written: RFC 3339, whole seconds, `Z` suffix (the
+/// form this crate has always emitted, e.g. `2026-01-01T00:00:00Z`).
+fn format_proof_time(member: &str, time: SystemTime) -> Result<String, DataIntegrityError> {
+    affinidi_time::format_rfc3339_secs(time)
+        .map_err(|e| DataIntegrityError::MalformedProof(format!("{member} cannot be written: {e}")))
 }
 
 /// The instant and tolerances a proof's `created` and `expires` are checked
-/// against. Negative skews are treated as zero.
+/// against.
 pub(crate) struct ProofClock {
-    pub(crate) now: DateTime<Utc>,
+    pub(crate) now: SystemTime,
     /// How far into the future `created` may be.
-    pub(crate) created_skew: chrono::TimeDelta,
+    pub(crate) created_skew: Duration,
     /// How far past `expires` the proof is still accepted.
-    pub(crate) expiry_skew: chrono::TimeDelta,
+    pub(crate) expiry_skew: Duration,
 }
 
 /// Parses a proof timestamp strictly as an `xsd:dateTimeStamp`.
 pub(crate) fn parse_proof_time(
     member: &str,
     value: &str,
-) -> Result<DateTime<Utc>, DataIntegrityError> {
+) -> Result<SystemTime, DataIntegrityError> {
     date_time::parse_date_time_stamp(value).map_err(|reason| {
         DataIntegrityError::MalformedProof(format!(
             "{member} is not a valid dateTimeStamp ({reason}): {value}"
@@ -955,8 +961,8 @@ pub(crate) fn parse_proof_time(
 }
 
 fn check_expires_not_before_created(
-    created: DateTime<Utc>,
-    expires: DateTime<Utc>,
+    created: SystemTime,
+    expires: SystemTime,
 ) -> Result<(), DataIntegrityError> {
     if expires < created {
         return Err(DataIntegrityError::MalformedProof(
@@ -982,7 +988,6 @@ pub(crate) fn check_proof_times(
     expires: Option<&str>,
     clock: &ProofClock,
 ) -> Result<(), DataIntegrityError> {
-    let zero = chrono::TimeDelta::zero();
     let created_at = created
         .map(|created| parse_proof_time("created", created))
         .transpose()?;
@@ -992,18 +997,18 @@ pub(crate) fn check_proof_times(
 
     // `created` is stamped by the signer's clock and checked against ours,
     // so a strict comparison makes acceptance a race between clock skew and
-    // delivery latency. `checked_add_signed` so an absurd caller-supplied
-    // skew saturates instead of panicking on overflow.
+    // delivery latency. `checked_add` so an absurd caller-supplied skew
+    // means "no limit" instead of panicking on overflow.
     if let Some(created_at) = created_at {
-        let skew = clock.created_skew.max(zero);
-        let horizon = clock
+        let skew = clock.created_skew;
+        let beyond_horizon = clock
             .now
-            .checked_add_signed(skew)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
-        if created_at > horizon {
+            .checked_add(skew)
+            .is_some_and(|horizon| created_at > horizon);
+        if beyond_horizon {
             return Err(DataIntegrityError::Conformance(format!(
                 "Created date is in the future (beyond the {}s clock-skew allowance)",
-                skew.num_seconds()
+                skew.as_secs()
             )));
         }
     }
@@ -1012,10 +1017,10 @@ pub(crate) fn check_proof_times(
         if let Some(created_at) = created_at {
             check_expires_not_before_created(created_at, expires_at)?;
         }
-        let deadline = expires_at
-            .checked_add_signed(clock.expiry_skew.max(zero))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
-        if clock.now >= deadline {
+        let expired = expires_at
+            .checked_add(clock.expiry_skew)
+            .is_some_and(|deadline| clock.now >= deadline);
+        if expired {
             return Err(DataIntegrityError::ProofExpired {
                 expires: expires.unwrap_or_default().to_string(),
             });
@@ -1073,8 +1078,8 @@ fn is_absolute_iri(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use affinidi_secrets_resolver::secrets::Secret;
-    use chrono::Utc;
     use serde_json::json;
+    use std::time::SystemTime;
 
     use crate::{
         DataIntegrityError, DataIntegrityProof, SignOptions, VerifyOptions, hashing_jcs,
@@ -1253,7 +1258,7 @@ mod tests {
         let proof = DataIntegrityProof::sign(
             &doc,
             &secret,
-            SignOptions::new().with_created(Utc::now() + chrono::TimeDelta::seconds(5)),
+            SignOptions::new().with_created(SystemTime::now() + std::time::Duration::from_secs(5)),
         )
         .await
         .expect("sign");
@@ -1273,7 +1278,8 @@ mod tests {
         let proof = DataIntegrityProof::sign(
             &doc,
             &secret,
-            SignOptions::new().with_created(Utc::now() + chrono::TimeDelta::hours(1)),
+            SignOptions::new()
+                .with_created(SystemTime::now() + std::time::Duration::from_secs(3600)),
         )
         .await
         .expect("sign");
@@ -1298,7 +1304,7 @@ mod tests {
         let proof = DataIntegrityProof::sign(
             &doc,
             &secret,
-            SignOptions::new().with_created(Utc::now() + chrono::TimeDelta::seconds(5)),
+            SignOptions::new().with_created(SystemTime::now() + std::time::Duration::from_secs(5)),
         )
         .await
         .expect("sign");
@@ -1307,7 +1313,7 @@ mod tests {
             .verify_with_public_key(
                 &doc,
                 secret.get_public_bytes(),
-                VerifyOptions::new().with_clock_skew(chrono::TimeDelta::zero()),
+                VerifyOptions::new().with_clock_skew(std::time::Duration::ZERO),
             )
             .expect_err("zero tolerance must reject a future created");
         assert!(matches!(err, DataIntegrityError::Conformance(_)));
@@ -1350,7 +1356,7 @@ mod tests {
     async fn deterministic_signing_same_input_same_output() {
         let secret = Secret::generate_ed25519(Some("did:key:k#k"), Some(&[2u8; 32]));
         let doc = json!({"deterministic": "yes"});
-        let created = chrono::Utc::now();
+        let created = std::time::SystemTime::now();
         let opts = || SignOptions::new().with_created(created);
         let a = DataIntegrityProof::sign(&doc, &secret, opts())
             .await
@@ -1369,7 +1375,7 @@ mod tests {
     async fn deterministic_signing_ml_dsa() {
         let secret = Secret::generate_ml_dsa_44(Some("did:key:k#k"), Some(&[5u8; 32]));
         let doc = json!({"deterministic": "pqc"});
-        let created = chrono::Utc::now();
+        let created = std::time::SystemTime::now();
         let opts = || SignOptions::new().with_created(created);
         let a = DataIntegrityProof::sign(&doc, &secret, opts())
             .await

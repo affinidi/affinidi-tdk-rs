@@ -5,7 +5,8 @@
  * independent of the serialization format (XML or JSON).
  */
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 
 use crate::service_status::ServiceStatus;
@@ -26,7 +27,7 @@ impl TrustServiceStatusList {
     /// Whether the list is current at `now`: issued no later than `now` and
     /// with a `NextUpdate` that has not passed. A list without `NextUpdate`
     /// is a closed list (ETSI TS 119 612 clause 5.3.15) and is never current.
-    pub fn is_current_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_current_at(&self, now: SystemTime) -> bool {
         let info = &self.scheme_information;
         info.list_issue_date_time <= now && info.next_update.is_some_and(|next| now <= next)
     }
@@ -69,11 +70,14 @@ pub struct SchemeInformation {
     pub scheme_operator_name: String,
     /// Territory/country code (e.g., "EU", "DE", "AT").
     pub scheme_territory: String,
-    /// When this version was issued (`ListIssueDateTime`).
-    pub list_issue_date_time: DateTime<Utc>,
+    /// When this version was issued (`ListIssueDateTime`). Serialized as an
+    /// RFC 3339 UTC timestamp.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub list_issue_date_time: SystemTime,
     /// When the next update is due (`NextUpdate`); the list is stale after
     /// it. `None` for a closed list, whose `NextUpdate` is empty.
-    pub next_update: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub next_update: Option<SystemTime>,
     /// Pointers to other trust lists (used by LoTL to point to national TLs).
     pub pointers_to_other_tsl: Vec<OtherTslPointer>,
 }
@@ -122,8 +126,10 @@ pub struct ServiceInformation {
     pub digital_identities: Vec<ServiceDigitalIdentity>,
     /// Current status of the service.
     pub service_status: ServiceStatus,
-    /// When the current status took effect.
-    pub status_starting_time: DateTime<Utc>,
+    /// When the current status took effect. Serialized as an RFC 3339 UTC
+    /// timestamp.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub status_starting_time: SystemTime,
     /// Historical status transitions.
     pub history: Vec<ServiceHistoryEntry>,
 }
@@ -185,7 +191,7 @@ impl ServiceInformation {
     /// The service's status at `now`: the current status once its
     /// `status_starting_time` has passed, otherwise the latest history entry
     /// that had started by `now`. `None` when no recorded status covers `now`.
-    pub fn status_at(&self, now: DateTime<Utc>) -> Option<&ServiceStatus> {
+    pub fn status_at(&self, now: SystemTime) -> Option<&ServiceStatus> {
         if self.status_starting_time <= now {
             return Some(&self.service_status);
         }
@@ -204,8 +210,15 @@ pub struct ServiceHistoryEntry {
     pub service_type: ServiceType,
     /// The status at this point.
     pub service_status: ServiceStatus,
-    /// When this status took effect.
-    pub status_starting_time: DateTime<Utc>,
+    /// When this status took effect. Serialized as an RFC 3339 UTC
+    /// timestamp.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub status_starting_time: SystemTime,
+}
+
+/// `time` as RFC 3339 UTC text for messages, e.g. `2026-01-01T00:00:00Z`.
+pub(crate) fn time_text(time: SystemTime) -> String {
+    affinidi_time::format_rfc3339(time).unwrap_or_else(|_| format!("{time:?}"))
 }
 
 #[cfg(test)]
@@ -250,11 +263,7 @@ mod tests {
 
     #[test]
     fn status_at_uses_history_before_the_current_status_started() {
-        let at = |text: &str| {
-            DateTime::parse_from_rfc3339(text)
-                .unwrap()
-                .with_timezone(&Utc)
-        };
+        let at = |text: &str| affinidi_time::parse_rfc3339(text).unwrap();
         let service = ServiceInformation {
             service_type: ServiceType::CaQc,
             service_name: "CA".into(),

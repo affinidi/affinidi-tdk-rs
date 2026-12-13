@@ -43,7 +43,7 @@ async fn app_with_permits(enable_agent_names: bool, permits: usize) -> axum::Rou
     };
 
     let state = SharedData {
-        service_start_timestamp: chrono::Utc::now(),
+        service_start_timestamp: std::time::SystemTime::now(),
         stats: Arc::new(Mutex::new(Statistics::default())),
         resolver,
         resolve_timeout: Duration::from_secs(5),
@@ -171,7 +171,7 @@ async fn sheds_lookups_once_the_fetch_ceiling_is_reached() {
         .await
         .unwrap();
     let state = SharedData {
-        service_start_timestamp: chrono::Utc::now(),
+        service_start_timestamp: std::time::SystemTime::now(),
         stats: Arc::new(Mutex::new(Statistics::default())),
         resolver,
         resolve_timeout: Duration::from_secs(5),
@@ -306,7 +306,7 @@ async fn local_app(permits: usize, negative_ttl: Duration) -> axum::Router {
         ..Default::default()
     };
     let state = SharedData {
-        service_start_timestamp: chrono::Utc::now(),
+        service_start_timestamp: std::time::SystemTime::now(),
         stats: Arc::new(Mutex::new(Statistics::default())),
         resolver,
         resolve_timeout: Duration::from_secs(5),

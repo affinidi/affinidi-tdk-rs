@@ -17,7 +17,7 @@
 //!     .with_proof_purpose("authentication");
 //! ```
 
-use chrono::{DateTime, Utc};
+use std::time::{Duration, SystemTime};
 
 use crate::StringOrList;
 use crate::crypto_suites::CryptoSuite;
@@ -40,8 +40,9 @@ pub struct SignOptions {
     /// context is emitted (for JCS).
     pub context: Option<Vec<String>>,
 
-    /// Proof creation timestamp. If `None`, `Utc::now()` is used.
-    pub created: Option<DateTime<Utc>>,
+    /// Proof creation time. If `None`, the current time is used. Written to
+    /// the proof in whole seconds with a `Z` suffix.
+    pub created: Option<SystemTime>,
 
     /// Overrides the signer's declared cryptosuite. If `None`, the
     /// library uses `signer.cryptosuite()`.
@@ -51,7 +52,7 @@ pub struct SignOptions {
     pub proof_purpose: Option<String>,
 
     /// Proof `expires`. If `None`, the proof does not expire.
-    pub expires: Option<DateTime<Utc>>,
+    pub expires: Option<SystemTime>,
 
     /// Proof `domain`. If `None`, no domain is set.
     pub domain: Option<StringOrList>,
@@ -85,11 +86,11 @@ impl SignOptions {
         self
     }
 
-    /// Sets the `created` timestamp. Takes a typed `DateTime<Utc>`; the
-    /// library serialises it to ISO-8601 (seconds precision, `Z`-suffix)
-    /// at the serde boundary.
+    /// Sets the `created` time. It is written to the proof as an RFC 3339
+    /// timestamp in whole seconds with a `Z` suffix; any sub-second part is
+    /// dropped.
     #[must_use = "chained builder call returns self; assign or chain further"]
-    pub fn with_created(mut self, created: DateTime<Utc>) -> Self {
+    pub fn with_created(mut self, created: SystemTime) -> Self {
         self.created = Some(created);
         self
     }
@@ -115,7 +116,7 @@ impl SignOptions {
     /// [`crate::DataIntegrityError::MalformedProof`] if it is earlier than
     /// `created`.
     #[must_use = "chained builder call returns self; assign or chain further"]
-    pub fn with_expires(mut self, expires: DateTime<Utc>) -> Self {
+    pub fn with_expires(mut self, expires: SystemTime) -> Self {
         self.expires = Some(expires);
         self
     }
@@ -180,7 +181,7 @@ impl SignOptions {
 /// It is not a freshness window: this library does not reject old proofs
 /// that carry no `expires`, so replay protection must come from the
 /// surrounding protocol (or from `expires`, `challenge` and `domain`).
-pub const DEFAULT_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+pub const DEFAULT_CLOCK_SKEW: Duration = Duration::from_secs(60);
 
 /// Options for verifying a Data Integrity proof.
 ///
@@ -214,22 +215,21 @@ pub struct VerifyOptions {
     /// How far into the verifier's future a proof's `created` may sit
     /// before it is rejected as non-conformant. Defaults to
     /// [`DEFAULT_CLOCK_SKEW`]; set to zero for strict rejection of any
-    /// future timestamp. Negative values are treated as zero. Does not
-    /// apply to `expires`; see [`Self::expiry_clock_skew`].
-    pub clock_skew: chrono::TimeDelta,
+    /// future timestamp. Does not apply to `expires`; see
+    /// [`Self::expiry_clock_skew`].
+    pub clock_skew: Duration,
 
     /// How long after a proof's `expires` it is still accepted. Defaults to
     /// zero: the proof is expired from the `expires` instant on (the bound
     /// is inclusive, `now >= expires`). Raise it only to tolerate a
-    /// verifier clock known to run ahead. Negative values are treated as
-    /// zero.
-    pub expiry_clock_skew: chrono::TimeDelta,
+    /// verifier clock known to run ahead.
+    pub expiry_clock_skew: Duration,
 
     /// The time `created` and `expires` are compared against. `None` (the
     /// default) means the current time. Set it to verify as of a fixed
     /// instant, for tests or for checking a proof at the time it was
     /// received.
-    pub verification_time: Option<DateTime<Utc>>,
+    pub verification_time: Option<SystemTime>,
 
     /// When `Some`, the proof's `domain` must be, or must include, this
     /// value. A proof with no `domain` is then refused.
@@ -249,7 +249,7 @@ impl Default for VerifyOptions {
             expected_context: None,
             allowed_suites: Vec::new(),
             clock_skew: DEFAULT_CLOCK_SKEW,
-            expiry_clock_skew: chrono::TimeDelta::zero(),
+            expiry_clock_skew: Duration::ZERO,
             verification_time: None,
             expected_domain: None,
             expected_challenge: None,
@@ -281,10 +281,10 @@ impl VerifyOptions {
     }
 
     /// Overrides the tolerance for a `created` timestamp in the
-    /// verifier's future. Pass [`chrono::TimeDelta::zero`] to reject any
-    /// future timestamp outright.
+    /// verifier's future. Pass [`Duration::ZERO`] to reject any future
+    /// timestamp outright.
     #[must_use = "chained builder call returns self; assign or chain further"]
-    pub fn with_clock_skew(mut self, skew: chrono::TimeDelta) -> Self {
+    pub fn with_clock_skew(mut self, skew: Duration) -> Self {
         self.clock_skew = skew;
         self
     }
@@ -292,14 +292,14 @@ impl VerifyOptions {
     /// Sets how long after `expires` a proof is still accepted. The
     /// default is zero.
     #[must_use = "chained builder call returns self; assign or chain further"]
-    pub fn with_expiry_clock_skew(mut self, skew: chrono::TimeDelta) -> Self {
+    pub fn with_expiry_clock_skew(mut self, skew: Duration) -> Self {
         self.expiry_clock_skew = skew;
         self
     }
 
     /// Verifies as of `time` instead of the current time.
     #[must_use = "chained builder call returns self; assign or chain further"]
-    pub fn with_verification_time(mut self, time: DateTime<Utc>) -> Self {
+    pub fn with_verification_time(mut self, time: SystemTime) -> Self {
         self.verification_time = Some(time);
         self
     }
