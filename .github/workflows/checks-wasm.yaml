@@ -30,6 +30,7 @@ on:
       - "crates/core/affinidi-secrets-resolver/**"
       - "crates/core/affinidi-net-guard/**"
       - "crates/core/affinidi-encoding/**"
+      - "crates/core/affinidi-time/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -59,6 +60,7 @@ jobs:
           - affinidi-crypto
           - affinidi-secrets-resolver
           - affinidi-net-guard
+          - affinidi-time
     env:
       RUSTFLAGS: "-D warnings"
     steps:

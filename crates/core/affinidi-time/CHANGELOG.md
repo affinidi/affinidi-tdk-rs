@@ -11,6 +11,8 @@ First release: RFC 3339 timestamps at crate boundaries using only std types (#11
   given and exposes the instant as `SystemTime`, for timestamps inside signed
   or hashed documents (`from_system_time_secs` / `now_secs` stamp a new one in
   whole seconds); and `Rfc3339Date` for an RFC 3339 `full-date`.
+- **Added:** `now()`, the current time as a `SystemTime` that also works on
+  `wasm32-unknown-unknown` (where `SystemTime::now()` panics), via `Date.now()`.
 - **Added:** `serde_rfc3339` and `serde_rfc3339_option` for `SystemTime`
   fields, and `unix_seconds` / `from_unix_seconds`.
 - The `time` crate does the parsing and formatting and appears nowhere in the

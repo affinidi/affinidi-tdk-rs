@@ -7,6 +7,8 @@
 //! library converts to and from, and keeps the date library it parses and
 //! formats with private.
 //!
+//! - [`now`] is the current time as a [`SystemTime`], also on
+//!   `wasm32-unknown-unknown`, where `SystemTime::now()` panics.
 //! - [`parse_rfc3339`] and [`format_rfc3339`] convert between RFC 3339 text
 //!   and [`SystemTime`].
 //! - [`Rfc3339Timestamp`] is a serde type for a timestamp that is carried in a
@@ -69,6 +71,25 @@ pub enum TimeError {
     /// 0000..=9999.
     #[error("time out of the range RFC 3339 can represent: {0}")]
     OutOfRange(String),
+}
+
+/// The current time.
+///
+/// Use this instead of [`SystemTime::now`]: on `wasm32-unknown-unknown`,
+/// where `SystemTime::now` panics, it reads the JavaScript clock
+/// (`Date.now()`, millisecond precision). Everywhere else it is
+/// `SystemTime::now()`.
+pub fn now() -> SystemTime {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        // Date.now() is a non-negative, finite count of milliseconds.
+        let millis = js_sys::Date::now();
+        UNIX_EPOCH + Duration::from_millis(millis.max(0.0) as u64)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        SystemTime::now()
+    }
 }
 
 /// Parse an RFC 3339 `date-time`, such as `2026-12-13T10:30:00Z` or
@@ -251,7 +272,7 @@ impl Rfc3339Timestamp {
 
     /// The current time in whole seconds; see [`Self::from_system_time_secs`].
     pub fn now_secs() -> Result<Self, TimeError> {
-        Self::from_system_time_secs(SystemTime::now())
+        Self::from_system_time_secs(now())
     }
 
     /// The timestamp as it was given.
