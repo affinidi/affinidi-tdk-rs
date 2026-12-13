@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.55.1] - 2026-12-13
+
+- **Fixed: 0.55.0 could fail to compile in a project whose lockfile already held trust-tasks-proof 0.47 on affinidi-did-resolver-cache-sdk 0.10.** trust-tasks-proof 0.47 accepted both resolver-cache 0.10 and 0.11, so cargo could keep it on 0.10 beside this crate's 0.11, and `protocols::mux` then passed a 0.11 `DIDCacheClient` where 0.10's was expected. This release requires trust-tasks-proof 0.48, which requires affinidi-data-integrity 0.11 and resolver-cache 0.11 only (trustoverip/dtgwg-trust-tasks-tf#1559). trust-tasks-proof's types are not in this crate's public API, so this is not a breaking change. No behaviour change.
+
 ## [0.55.0] - 2026-12-13
 
 No `chrono` type in the public API (#1176), and the new generation of its dependencies. No change to send, receive, ack or reconnect behaviour (R1.1, R1.7 and R6.2 are untouched).
