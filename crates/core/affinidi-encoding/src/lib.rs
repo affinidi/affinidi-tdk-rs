@@ -10,10 +10,11 @@ pub mod multibase;
 pub mod multicodec;
 
 pub use multibase::{
-    BASE58BTC_PREFIX, BASE64URL_PREFIX, canonical_multikey_prefix, decode_base58btc,
-    decode_base64url, decode_multikey, decode_multikey_checked, decode_multikey_expecting,
-    decode_multikey_with_codec, encode_base58btc, encode_base64url, encode_multikey,
-    encode_multikey_canonical, validate_base58btc,
+    BASE58BTC_PREFIX, BASE64URL_PREFIX, MAX_MULTIKEY_LEN, canonical_multikey_prefix,
+    decode_base58btc, decode_base64url, decode_multikey, decode_multikey_canonical,
+    decode_multikey_checked, decode_multikey_expecting, decode_multikey_with_codec,
+    encode_base58btc, encode_base64url, encode_multikey, encode_multikey_canonical,
+    validate_base58btc,
 };
 pub use multicodec::{
     BLS12381_G1_PUB, BLS12381_G2_PUB, Codec, ED25519_PRIV, ED25519_PUB, ML_DSA_44_PRIV_SEED,

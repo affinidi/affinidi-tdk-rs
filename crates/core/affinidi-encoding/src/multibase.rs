@@ -74,6 +74,14 @@ pub fn canonical_multikey_prefix(codec: Codec) -> char {
     }
 }
 
+/// The longest Multikey string the decoders accept, in bytes.
+///
+/// The largest public key the TDK knows, ML-DSA-87 (2,592 bytes plus a
+/// 2-byte multicodec prefix), is about 3,540 characters in base58btc and
+/// 3,460 in base64url. base58 decoding costs time quadratic in the input
+/// length, so a longer string is refused before it is decoded.
+pub const MAX_MULTIKEY_LEN: usize = 8192;
+
 /// Decode the multibase layer of a Multikey: base58btc (`z`) for every
 /// codec, or base64url (`u`) for a codec whose canonical encoding is `u`.
 ///
@@ -81,7 +89,18 @@ pub fn canonical_multikey_prefix(codec: Codec) -> char {
 /// that way before 0.2.2 and those keys are already in use. base64url is
 /// refused for any codec whose canonical encoding is base58btc, so that a
 /// classical key (Ed25519, P-256, ...) keeps a single Multikey string.
+///
+/// An ML-DSA key therefore has two accepted strings. Compare keys by their
+/// decoded bytes or by [`encode_multikey_canonical`], never by the string a
+/// caller supplied, or use [`decode_multikey_canonical`] to accept only the
+/// canonical string.
 fn decode_multikey_multibase(key: &str) -> Result<Vec<u8>, EncodingError> {
+    if key.len() > MAX_MULTIKEY_LEN {
+        return Err(EncodingError::MultikeyTooLong {
+            len: key.len(),
+            max: MAX_MULTIKEY_LEN,
+        });
+    }
     match key.chars().next() {
         Some(BASE58BTC_PREFIX) => decode_base58btc(key),
         Some(BASE64URL_PREFIX) => {
@@ -174,6 +193,26 @@ fn check_key_length(codec: Codec, data: &[u8]) -> Result<(), EncodingError> {
         }),
         _ => Ok(()),
     }
+}
+
+/// Decode a Multikey that must be in its codec's canonical encoding (see
+/// [`canonical_multikey_prefix`]), returning its codec and key bytes, with
+/// the key length checked as [`decode_multikey_checked`] does.
+///
+/// This refuses the legacy base58btc (`z`) form of an ML-DSA key with
+/// [`EncodingError::NonCanonicalMultibase`], so each key has exactly one
+/// accepted string. Use it where a Multikey string is compared, hashed or
+/// used as an identifier.
+pub fn decode_multikey_canonical(key: &str) -> Result<(Codec, Vec<u8>), EncodingError> {
+    let (codec, data) = decode_multikey_checked(key)?;
+    let prefix = canonical_multikey_prefix(codec);
+    if !key.starts_with(prefix) {
+        return Err(EncodingError::NonCanonicalMultibase {
+            codec: codec.to_u64(),
+            prefix: key.chars().next().unwrap_or('\0'),
+        });
+    }
+    Ok((codec, data))
 }
 
 /// Encode key bytes with a multicodec prefix as a Multikey in the encoding
@@ -363,6 +402,57 @@ mod tests {
             decode_multikey_checked(&k).unwrap(),
             (Codec::MlDsa44Pub, vec![1u8; 1312])
         );
+    }
+
+    /// `decode_multikey_canonical` accepts only the canonical string, so an
+    /// ML-DSA key has exactly one accepted form there.
+    #[test]
+    fn canonical_decoder_refuses_legacy_ml_dsa_form() {
+        let canonical = encode_multikey_canonical(crate::ML_DSA_44_PUB, &[1u8; 1312]);
+        let legacy = encode_multikey(crate::ML_DSA_44_PUB, &[1u8; 1312]);
+        assert_eq!(
+            decode_multikey_canonical(&canonical).unwrap(),
+            (Codec::MlDsa44Pub, vec![1u8; 1312])
+        );
+        assert!(matches!(
+            decode_multikey_canonical(&legacy).unwrap_err(),
+            EncodingError::NonCanonicalMultibase {
+                codec: crate::ML_DSA_44_PUB,
+                prefix: 'z'
+            }
+        ));
+        let ed = encode_multikey(crate::ED25519_PUB, &[7u8; 32]);
+        assert_eq!(
+            decode_multikey_canonical(&ed).unwrap(),
+            (Codec::Ed25519Pub, vec![7u8; 32])
+        );
+    }
+
+    /// An over-long Multikey is refused before any base58 or base64url
+    /// decoding, and the longest real key still decodes.
+    #[test]
+    fn over_long_multikey_is_refused_before_decoding() {
+        let k87 = encode_multikey(crate::ML_DSA_87_PUB, &[3u8; 2592]);
+        assert!(k87.len() <= MAX_MULTIKEY_LEN);
+        assert_eq!(decode_multikey(&k87).unwrap(), vec![3u8; 2592]);
+
+        for prefix in ['z', 'u'] {
+            let long = format!("{prefix}{}", "2".repeat(MAX_MULTIKEY_LEN));
+            for result in [
+                decode_multikey(&long).map(|_| ()),
+                decode_multikey_with_codec(&long).map(|_| ()),
+                decode_multikey_checked(&long).map(|_| ()),
+                decode_multikey_canonical(&long).map(|_| ()),
+            ] {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    EncodingError::MultikeyTooLong {
+                        max: MAX_MULTIKEY_LEN,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     /// base64url is refused for a classical key, so an Ed25519 key has one

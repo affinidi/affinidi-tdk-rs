@@ -20,6 +20,9 @@ pub enum EncodingError {
     #[error("Multikey for codec 0x{codec:x} may not use multibase prefix '{prefix}'")]
     NonCanonicalMultibase { codec: u64, prefix: char },
 
+    #[error("Multikey is {len} bytes long, more than the {max} allowed")]
+    MultikeyTooLong { len: usize, max: usize },
+
     #[error("Invalid multicodec: {0}")]
     InvalidMulticodec(String),
 

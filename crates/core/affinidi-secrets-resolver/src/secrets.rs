@@ -91,6 +91,12 @@ impl TryFrom<SecretShadow> for Secret {
         match shadow.secret_material {
             SecretMaterial::JWK(jwk) => {
                 let mut secret = Secret::from_jwk(&jwk)?;
+                if !shadow.type_.fits(secret.key_type) {
+                    return Err(SecretsResolverError::KeyError(format!(
+                        "secret type {:?} does not match its {} key",
+                        shadow.type_, secret.key_type
+                    )));
+                }
                 secret.id = shadow.id;
                 secret.type_ = shadow.type_;
                 Ok(secret)
@@ -306,11 +312,19 @@ impl Secret {
                 let d = Zeroizing::new(Secret::convert_to_raw(
                     params.d.as_ref().ok_or_else(missing_d)?,
                 )?);
-                if matches!(key_type, KeyType::Ed25519 | KeyType::X25519) {
-                    check_len(&params.curve, "x", &x, 32)?;
-                    check_len(&params.curve, "d", &d, 32)?;
-                    check_okp_pair(key_type, &d, &x)?;
+                // OKP (RFC 8037) is only defined here for Ed25519 and X25519.
+                // Any other curve name is refused rather than stored with an
+                // unchecked `x` and `d`: ML-DSA keys are AKP JWKs, and no
+                // other key type is written as OKP.
+                if !matches!(key_type, KeyType::Ed25519 | KeyType::X25519) {
+                    return Err(SecretsResolverError::KeyError(format!(
+                        "unsupported OKP curve {}",
+                        params.curve
+                    )));
                 }
+                check_len(&params.curve, "x", &x, 32)?;
+                check_len(&params.curve, "d", &d, 32)?;
+                check_okp_pair(key_type, &d, &x)?;
                 Ok(Secret {
                     id: jwk.key_id.clone().unwrap_or_default(),
                     type_: SecretType::JsonWebKey2020,
@@ -403,6 +417,10 @@ impl Secret {
     /// Create a new Secret from a JWK JSON string.
     ///
     /// `key_id` overrides any `kid` in the JWK.
+    ///
+    /// The private key in `jwk` stays in the caller's string, which this
+    /// function cannot wipe. Hold it in a [`zeroize::Zeroizing`] buffer (or
+    /// zeroize it after the call) where that matters.
     ///
     /// ```
     /// use affinidi_secrets_resolver::secrets::Secret;
@@ -771,6 +789,24 @@ pub enum SecretType {
     Other,
 }
 
+impl SecretType {
+    /// Whether a secret of this type can hold a `key_type` key. The
+    /// key-specific types each name one key type; `JsonWebKey2020`,
+    /// `Multikey` and `Other` hold any.
+    pub fn fits(&self, key_type: KeyType) -> bool {
+        match self {
+            SecretType::Ed25519VerificationKey2018 | SecretType::Ed25519VerificationKey2020 => {
+                key_type == KeyType::Ed25519
+            }
+            SecretType::X25519KeyAgreementKey2019 | SecretType::X25519KeyAgreementKey2020 => {
+                key_type == KeyType::X25519
+            }
+            SecretType::EcdsaSecp256k1VerificationKey2019 => key_type == KeyType::Secp256k1,
+            SecretType::JsonWebKey2020 | SecretType::Multikey | SecretType::Other => true,
+        }
+    }
+}
+
 // KeyType is re-exported from affinidi_crypto
 
 /// Represents secret crypto material.
@@ -894,6 +930,49 @@ mod tests {
         let mut mixed = a.clone();
         mixed["privateKeyJwk"]["d"] = b["privateKeyJwk"]["d"].clone();
         assert!(serde_json::from_value::<Secret>(mixed).is_err());
+    }
+
+    /// OKP is only accepted for Ed25519 and X25519. Another curve name the
+    /// key-type parser knows is refused, not stored with unchecked `x`/`d`.
+    #[test]
+    fn from_jwk_refuses_other_okp_curves() {
+        for crv in ["P-256", "secp256k1", "Bls12381G2", "ML-DSA-44"] {
+            let jwk = json!({
+                "crv": crv,
+                "kty": "OKP",
+                "d": BASE64_URL_SAFE_NO_PAD.encode([1u8; 32]),
+                "x": BASE64_URL_SAFE_NO_PAD.encode([2u8; 32]),
+            });
+            assert!(
+                Secret::from_jwk_value("k", &jwk).is_err(),
+                "OKP {crv} accepted"
+            );
+        }
+    }
+
+    /// A stored secret's `type` must fit the key its JWK holds.
+    #[test]
+    fn deserialize_refuses_a_type_that_does_not_fit_the_key() {
+        let ed = serde_json::to_value(Secret::generate_ed25519(Some("k"), None)).unwrap();
+        for (type_, ok) in [
+            ("JsonWebKey2020", true),
+            ("Multikey", true),
+            ("Ed25519VerificationKey2020", true),
+            ("Ed25519VerificationKey2018", true),
+            ("X25519KeyAgreementKey2020", false),
+            ("EcdsaSecp256k1VerificationKey2019", false),
+        ] {
+            let mut v = ed.clone();
+            v["type"] = json!(type_);
+            assert_eq!(serde_json::from_value::<Secret>(v).is_ok(), ok, "{type_}");
+        }
+        let x = serde_json::to_value(Secret::generate_x25519(Some("k"), None).unwrap()).unwrap();
+        let mut v = x.clone();
+        v["type"] = json!("Ed25519VerificationKey2020");
+        assert!(serde_json::from_value::<Secret>(v).is_err());
+        let mut v = x;
+        v["type"] = json!("X25519KeyAgreementKey2019");
+        assert!(serde_json::from_value::<Secret>(v).is_ok());
     }
 
     #[test]

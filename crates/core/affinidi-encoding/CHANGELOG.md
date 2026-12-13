@@ -24,6 +24,16 @@ Multikey to be base64url with the `u` header (`ukC...` for ML-DSA-44,
   `EncodingError::NonCanonicalMultibase`** (the enum is `#[non_exhaustive]`).
   The `InvalidMultibasePrefix` message now names both accepted prefixes.
 - `encode_multikey` is unchanged: it still encodes base58btc for every codec.
+- **Added: `decode_multikey_canonical`**, which accepts only a codec's
+  canonical string and refuses the legacy base58btc form of an ML-DSA key, so
+  a Multikey string used as an identifier or hashed has one accepted form.
+  The other decoders still accept both forms; compare keys by their decoded
+  bytes or by `encode_multikey_canonical`.
+- **Changed: the Multikey decoders refuse a string longer than
+  `MAX_MULTIKEY_LEN` (8,192 bytes)** with the new
+  `EncodingError::MultikeyTooLong`, before any base58 or base64url decoding.
+  base58 decoding takes time quadratic in its input, and the longest real
+  Multikey (ML-DSA-87) is about 3,540 characters.
 
 ## [0.2.1] - 2026-12-07
 

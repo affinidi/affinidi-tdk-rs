@@ -10,6 +10,17 @@ Canonical (W3C) Multikeys for ML-DSA public keys
   every other key type. Also **`Secret::get_public_multikey_hash`**.
 - `get_public_keymultibase` is unchanged and still returns base58btc for every
   key type, ML-DSA included.
+- **Changed (security): an OKP JWK must be Ed25519 or X25519.** Any other
+  `crv` the key-type parser knows (P-256, secp256k1, ML-DSA-44, ...) was
+  stored with unchecked `x` and `d`; it is now refused. ML-DSA keys are AKP
+  JWKs, and no TDK generator writes another curve as OKP.
+- **Changed (security): a deserialized secret's `type` must fit its key.**
+  `Ed25519VerificationKey2018/2020` must hold an Ed25519 key,
+  `X25519KeyAgreementKey2019/2020` an X25519 key and
+  `EcdsaSecp256k1VerificationKey2019` a secp256k1 key. `JsonWebKey2020`,
+  `Multikey` and `Other` hold any key. Added `SecretType::fits`.
+- `from_jwk_str` documents that the caller's string, which holds the private
+  key, is the caller's to zeroize.
 - Requires affinidi-encoding 0.2.2.
 
 ## [0.7.2] - 2026-12-11
