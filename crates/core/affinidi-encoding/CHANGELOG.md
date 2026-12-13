@@ -1,5 +1,40 @@
 # Affinidi Encoding Changelog
 
+## [0.2.2] - 2026-12-13
+
+Base64url (`u`) Multikeys for ML-DSA public keys
+
+The W3C Quantum-Resistant Cryptosuites draft requires an ML-DSA public key
+Multikey to be base64url with the `u` header (`ukC...` for ML-DSA-44,
+`ukS...` for ML-DSA-65), not base58btc. did:webvh v1.1 adopts that encoding.
+
+- **Added: `encode_multikey_canonical`**, which encodes ML-DSA-44/65/87 public
+  keys base64url (`u`) and every other codec base58btc (`z`), and
+  **`canonical_multikey_prefix`**, which says which one a codec uses. ML-DSA-87
+  is not in the W3C draft; it follows the rest of the family.
+- **Added: `encode_base64url`, `decode_base64url` and `BASE64URL_PREFIX`.**
+  Padding is refused.
+- **Changed: `decode_multikey`, `decode_multikey_with_codec`,
+  `decode_multikey_checked`, `decode_multikey_expecting` (and so
+  `did_key::decode`) accept a base64url ML-DSA public key** as well as the
+  base58btc form, which keeps decoding. A base64url Multikey for any other
+  codec is refused with the new `EncodingError::NonCanonicalMultibase`, so a
+  classical key still has a single Multikey string.
+- **Added: `EncodingError::InvalidBase64Url` and
+  `EncodingError::NonCanonicalMultibase`** (the enum is `#[non_exhaustive]`).
+  The `InvalidMultibasePrefix` message now names both accepted prefixes.
+- `encode_multikey` is unchanged: it still encodes base58btc for every codec.
+- **Added: `decode_multikey_canonical`**, which accepts only a codec's
+  canonical string and refuses the legacy base58btc form of an ML-DSA key, so
+  a Multikey string used as an identifier or hashed has one accepted form.
+  The other decoders still accept both forms; compare keys by their decoded
+  bytes or by `encode_multikey_canonical`.
+- **Changed: the Multikey decoders refuse a string longer than
+  `MAX_MULTIKEY_LEN` (8,192 bytes)** with the new
+  `EncodingError::MultikeyTooLong`, before any base58 or base64url decoding.
+  base58 decoding takes time quadratic in its input, and the longest real
+  Multikey (ML-DSA-87) is about 3,540 characters.
+
 ## [0.2.1] - 2026-12-07
 
 Multicodec constants for ML-KEM-768 keys

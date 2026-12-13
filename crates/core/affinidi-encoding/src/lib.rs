@@ -1,7 +1,7 @@
 //! Multibase and multicodec encoding utilities for Affinidi TDK
 //!
 //! This crate provides encoding primitives used across the TDK:
-//! - Multibase encoding/decoding (base58btc, etc.)
+//! - Multibase encoding/decoding (base58btc, base64url)
 //! - Multicodec varint prefixes and codec constants
 //! - Utilities for encoding/decoding DID keys
 
@@ -10,8 +10,10 @@ pub mod multibase;
 pub mod multicodec;
 
 pub use multibase::{
-    BASE58BTC_PREFIX, decode_base58btc, decode_multikey, decode_multikey_checked,
-    decode_multikey_expecting, decode_multikey_with_codec, encode_base58btc, encode_multikey,
+    BASE58BTC_PREFIX, BASE64URL_PREFIX, MAX_MULTIKEY_LEN, canonical_multikey_prefix,
+    decode_base58btc, decode_base64url, decode_multikey, decode_multikey_canonical,
+    decode_multikey_checked, decode_multikey_expecting, decode_multikey_with_codec,
+    encode_base58btc, encode_base64url, encode_multikey, encode_multikey_canonical,
     validate_base58btc,
 };
 pub use multicodec::{
