@@ -2,6 +2,10 @@
 
 All notable changes to this crate are documented here.
 
+## [0.17.0] - 2026-12-13
+
+**Breaking (R3.6): moves to affinidi-keri 0.11** (affinidi-keri-core, -crypto and affinidi-keri), whose types appear in this crate's public API (`KeyState`, `ParsedMessage`, `TransIdxSigGroup`, `Threshold`, `SadValue`, `InceptionConfig`). No change to this crate's own code. keri 0.11 has no `chrono` dependency (#1176), so `chrono` leaves this crate's dependency tree.
+
 ## [0.16.1] - 2026-12-13
 
 `chrono` is no longer a dependency (#1176). Internal only: KERI reply `dt` values are still written as keripy does (`2026-01-01T00:00:00.000000+00:00`) and still ordered by instant; the clock is read through `affinidi_time::now()`. The `create` feature no longer enables `chrono/clock`.
