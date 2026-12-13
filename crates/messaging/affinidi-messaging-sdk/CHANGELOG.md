@@ -12,6 +12,10 @@ Hybrid post-quantum DIDComm with ML-KEM-1024 when the recipient publishes it
   either set); a classical peer still gets standard DIDComm v2.1.
 - `unpack` opens 1024 envelopes with a local ML-KEM-1024 secret and reports
   `post_quantum: true` for them.
+- Mediator authentication (via affinidi-did-authentication 0.6.1) follows
+  the same rule: hybrid only when both the mediator's and this client's DID
+  documents opt in, so a client that never opted in keeps authenticating
+  classically.
 - Requires affinidi-messaging-didcomm 0.17.3, affinidi-did-common 0.6.4,
   affinidi-crypto 0.5.4, affinidi-secrets-resolver 0.7.4.
 
