@@ -567,7 +567,41 @@ impl Secret {
     }
 
     /// Get the multibase (Base58btc) encoded public key
+    ///
+    /// Every key type is encoded base58btc (`z`), ML-DSA keys included. For
+    /// the encoding the W3C Quantum-Resistant Cryptosuites draft requires of
+    /// an ML-DSA Multikey (base64url, `u`), use
+    /// [`get_public_multikey`](Self::get_public_multikey).
     pub fn get_public_keymultibase(&self) -> Result<String> {
+        let encoded = self.public_multicodec_bytes()?;
+        Ok(affinidi_encoding::encode_base58btc(&encoded.into_bytes()))
+    }
+
+    /// Get the public key as a Multikey in the encoding its key type
+    /// requires: base64url (`u`) for an ML-DSA key, as the W3C
+    /// Quantum-Resistant Cryptosuites draft specifies, and base58btc (`z`)
+    /// for every other key type, the same string as
+    /// [`get_public_keymultibase`](Self::get_public_keymultibase).
+    ///
+    /// See [`affinidi_encoding::canonical_multikey_prefix`].
+    pub fn get_public_multikey(&self) -> Result<String> {
+        let encoded = self.public_multicodec_bytes()?;
+        let multi = MultiEncoded::new(encoded.as_bytes())
+            .map_err(|e| SecretsResolverError::KeyError(format!("Invalid multicodec: {e}")))?;
+        Ok(affinidi_encoding::encode_multikey_canonical(
+            multi.codec(),
+            multi.data(),
+        ))
+    }
+
+    /// Hash of [`get_public_multikey`](Self::get_public_multikey), in the
+    /// format of [`base58_hash_string`](Self::base58_hash_string).
+    pub fn get_public_multikey_hash(&self) -> Result<String> {
+        Secret::base58_hash_string(&self.get_public_multikey()?)
+    }
+
+    /// The public key with its multicodec header, not yet multibase encoded.
+    fn public_multicodec_bytes(&self) -> Result<MultiEncodedBuf> {
         let encoded = match self.key_type {
             KeyType::Ed25519 => MultiEncodedBuf::encode_bytes(ED25519_PUB, &self.public_bytes),
             KeyType::X25519 => MultiEncodedBuf::encode_bytes(X25519_PUB, &self.public_bytes),
@@ -593,7 +627,7 @@ impl Secret {
                 ));
             }
         };
-        Ok(affinidi_encoding::encode_base58btc(&encoded.into_bytes()))
+        Ok(encoded)
     }
 
     /// Generates a hash of the multikey - useful where you want to pre-rotate keys
@@ -1220,6 +1254,44 @@ mod tests {
     /// match the registered varint multicodec. This guards against the class
     /// of bug where we invent our own codec value — tests that only sign and
     /// verify cannot catch it because encode and decode use the same constant.
+    /// `get_public_multikey` follows the W3C Quantum-Resistant Cryptosuites
+    /// draft: base64url (`ukC` / `ukS`) for ML-DSA, while
+    /// `get_public_keymultibase` keeps its base58btc output. Both decode to
+    /// the same key bytes.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_public_multikey_is_base64url() {
+        let seed = [9u8; 32];
+        for (secret, prefix) in [
+            (Secret::generate_ml_dsa_44(None, Some(&seed)), "ukC"),
+            (Secret::generate_ml_dsa_65(None, Some(&seed)), "ukS"),
+            (Secret::generate_ml_dsa_87(None, Some(&seed)), "u"),
+        ] {
+            let canonical = secret.get_public_multikey().unwrap();
+            let legacy = secret.get_public_keymultibase().unwrap();
+            assert!(canonical.starts_with(prefix), "{}", &canonical[..4]);
+            assert!(legacy.starts_with('z'));
+            assert_eq!(
+                affinidi_encoding::decode_multikey(&canonical).unwrap(),
+                affinidi_encoding::decode_multikey(&legacy).unwrap(),
+            );
+            assert_eq!(
+                secret.get_public_multikey_hash().unwrap(),
+                Secret::base58_hash_string(&canonical).unwrap()
+            );
+        }
+    }
+
+    /// For a classical key the canonical Multikey is the base58btc one.
+    #[test]
+    fn classical_public_multikey_is_base58btc() {
+        let secret = Secret::generate_ed25519(None, Some(&[4u8; 32]));
+        assert_eq!(
+            secret.get_public_multikey().unwrap(),
+            secret.get_public_keymultibase().unwrap()
+        );
+    }
+
     #[cfg(feature = "ml-dsa")]
     #[test]
     fn ml_dsa_multikey_uses_registered_codecs() {

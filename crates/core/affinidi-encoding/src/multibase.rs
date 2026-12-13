@@ -7,9 +7,13 @@
 
 use crate::EncodingError;
 use crate::multicodec::{Codec, MultiEncoded};
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 
 /// Multibase prefix for base58btc (Bitcoin alphabet)
 pub const BASE58BTC_PREFIX: char = 'z';
+
+/// Multibase prefix for base64url without padding (RFC 4648 §5)
+pub const BASE64URL_PREFIX: char = 'u';
 
 /// Decode a base58btc multibase string (must start with 'z')
 ///
@@ -30,6 +34,71 @@ pub fn encode_base58btc(bytes: &[u8]) -> String {
     format!("{}{}", BASE58BTC_PREFIX, bs58::encode(bytes).into_string())
 }
 
+/// Decode a base64url (no padding) multibase string (must start with 'u')
+///
+/// Returns the decoded bytes without the prefix. Padding characters (`=`)
+/// are refused: the multibase `u` encoding is base64url *without* padding.
+pub fn decode_base64url(s: &str) -> Result<Vec<u8>, EncodingError> {
+    let Some(encoded) = s.strip_prefix(BASE64URL_PREFIX) else {
+        let prefix = s.chars().next().unwrap_or('\0');
+        return Err(EncodingError::InvalidMultibasePrefix(prefix));
+    };
+
+    BASE64_URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|e| EncodingError::InvalidBase64Url(e.to_string()))
+}
+
+/// Encode bytes as base64url (no padding) with multibase prefix 'u'
+pub fn encode_base64url(bytes: &[u8]) -> String {
+    format!(
+        "{}{}",
+        BASE64URL_PREFIX,
+        BASE64_URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
+/// The multibase prefix a Multikey of `codec` is encoded with.
+///
+/// The W3C Quantum-Resistant Cryptosuites draft
+/// (<https://w3c.github.io/vc-di-quantum-resistant/>, "Multikey") requires
+/// an ML-DSA public key to be encoded as base64url with the `u` header.
+/// That draft defines ML-DSA-44 and ML-DSA-65 only; ML-DSA-87 follows the
+/// same rule so that the whole ML-DSA family has one encoding. Every other
+/// key type is base58btc (`z`), as the Controlled Identifiers Multikey
+/// format specifies.
+pub fn canonical_multikey_prefix(codec: Codec) -> char {
+    match codec {
+        Codec::MlDsa44Pub | Codec::MlDsa65Pub | Codec::MlDsa87Pub => BASE64URL_PREFIX,
+        _ => BASE58BTC_PREFIX,
+    }
+}
+
+/// Decode the multibase layer of a Multikey: base58btc (`z`) for every
+/// codec, or base64url (`u`) for a codec whose canonical encoding is `u`.
+///
+/// base58btc stays accepted for ML-DSA keys because the TDK encoded them
+/// that way before 0.2.2 and those keys are already in use. base64url is
+/// refused for any codec whose canonical encoding is base58btc, so that a
+/// classical key (Ed25519, P-256, ...) keeps a single Multikey string.
+fn decode_multikey_multibase(key: &str) -> Result<Vec<u8>, EncodingError> {
+    match key.chars().next() {
+        Some(BASE58BTC_PREFIX) => decode_base58btc(key),
+        Some(BASE64URL_PREFIX) => {
+            let bytes = decode_base64url(key)?;
+            let codec = MultiEncoded::new(&bytes)?.codec_type();
+            if canonical_multikey_prefix(codec) != BASE64URL_PREFIX {
+                return Err(EncodingError::NonCanonicalMultibase {
+                    codec: codec.to_u64(),
+                    prefix: BASE64URL_PREFIX,
+                });
+            }
+            Ok(bytes)
+        }
+        other => Err(EncodingError::InvalidMultibasePrefix(other.unwrap_or('\0'))),
+    }
+}
+
 /// Validate that a string is valid base58btc multibase (starts with 'z' and decodes correctly)
 pub fn validate_base58btc(s: &str) -> Result<(), EncodingError> {
     decode_base58btc(s)?;
@@ -41,14 +110,14 @@ pub fn validate_base58btc(s: &str) -> Result<(), EncodingError> {
 /// Returns just the key bytes without the multicodec prefix.
 /// This is the inverse of how keys are encoded in DID documents (publicKeyMultibase).
 pub fn decode_multikey(key: &str) -> Result<Vec<u8>, EncodingError> {
-    let bytes = decode_base58btc(key)?;
+    let bytes = decode_multikey_multibase(key)?;
     let multi_encoded = MultiEncoded::new(&bytes)?;
     Ok(multi_encoded.data().to_vec())
 }
 
 /// Decode a multikey string and return both codec and key bytes
 pub fn decode_multikey_with_codec(key: &str) -> Result<(u64, Vec<u8>), EncodingError> {
-    let bytes = decode_base58btc(key)?;
+    let bytes = decode_multikey_multibase(key)?;
     let multi_encoded = MultiEncoded::new(&bytes)?;
     Ok((multi_encoded.codec(), multi_encoded.data().to_vec()))
 }
@@ -67,7 +136,7 @@ pub fn decode_multikey_with_codec(key: &str) -> Result<(u64, Vec<u8>), EncodingE
 /// and secp256k1, 49 for P-384, 67 for P-521), as the Multikey format
 /// requires.
 pub fn decode_multikey_checked(key: &str) -> Result<(Codec, Vec<u8>), EncodingError> {
-    let bytes = decode_base58btc(key)?;
+    let bytes = decode_multikey_multibase(key)?;
     let multi_encoded = MultiEncoded::new(&bytes)?;
     let codec = multi_encoded.codec_type();
     let data = multi_encoded.data();
@@ -81,7 +150,7 @@ pub fn decode_multikey_checked(key: &str) -> Result<(Codec, Vec<u8>), EncodingEr
 /// Fails with [`EncodingError::UnexpectedCodec`] for any other codec, and
 /// with [`EncodingError::InvalidKeyLength`] for a key of the wrong length.
 pub fn decode_multikey_expecting(key: &str, expected: Codec) -> Result<Vec<u8>, EncodingError> {
-    let bytes = decode_base58btc(key)?;
+    let bytes = decode_multikey_multibase(key)?;
     let multi_encoded = MultiEncoded::new(&bytes)?;
     let codec = multi_encoded.codec_type();
     if codec != expected {
@@ -104,6 +173,21 @@ fn check_key_length(codec: Codec, data: &[u8]) -> Result<(), EncodingError> {
             actual: data.len(),
         }),
         _ => Ok(()),
+    }
+}
+
+/// Encode key bytes with a multicodec prefix as a Multikey in the encoding
+/// its codec requires: base64url (`u`) for an ML-DSA public key, base58btc
+/// (`z`) for everything else. See [`canonical_multikey_prefix`].
+///
+/// Use this, rather than [`encode_multikey`], to produce a Multikey that
+/// conforms to the W3C Quantum-Resistant Cryptosuites draft.
+pub fn encode_multikey_canonical(codec: u64, key_bytes: &[u8]) -> String {
+    let encoded = crate::multicodec::MultiEncodedBuf::encode_bytes(codec, key_bytes);
+    if canonical_multikey_prefix(Codec::from_u64(codec)) == BASE64URL_PREFIX {
+        encode_base64url(encoded.as_bytes())
+    } else {
+        encode_base58btc(encoded.as_bytes())
     }
 }
 
@@ -196,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_multikey_checked_refuses_non_base58btc() {
+    fn decode_multikey_checked_refuses_unknown_multibase() {
         assert!(matches!(
             decode_multikey_checked("fed01").unwrap_err(),
             EncodingError::InvalidMultibasePrefix('f')
@@ -222,6 +306,86 @@ mod tests {
             decode_multikey_expecting(&short, Codec::X25519Pub).unwrap_err(),
             EncodingError::InvalidKeyLength { .. }
         ));
+    }
+
+    #[test]
+    fn base64url_roundtrip_and_no_padding() {
+        let encoded = encode_base64url(b"hello");
+        assert_eq!(encoded, "uaGVsbG8");
+        assert_eq!(decode_base64url(&encoded).unwrap(), b"hello");
+        assert!(matches!(
+            decode_base64url("uaGVsbG8=").unwrap_err(),
+            EncodingError::InvalidBase64Url(_)
+        ));
+        assert!(matches!(
+            decode_base64url("zCn8eVZg").unwrap_err(),
+            EncodingError::InvalidMultibasePrefix('z')
+        ));
+    }
+
+    /// The W3C draft's Multikey prefixes: `u` + base64url of the varint
+    /// header gives `ukC` for ML-DSA-44 and `ukS` for ML-DSA-65.
+    #[test]
+    fn canonical_ml_dsa_multikeys_use_base64url() {
+        let k44 = encode_multikey_canonical(crate::ML_DSA_44_PUB, &[1u8; 1312]);
+        let k65 = encode_multikey_canonical(crate::ML_DSA_65_PUB, &[2u8; 1952]);
+        let k87 = encode_multikey_canonical(crate::ML_DSA_87_PUB, &[3u8; 2592]);
+        assert!(k44.starts_with("ukC"), "{}", &k44[..8]);
+        assert!(k65.starts_with("ukS"), "{}", &k65[..8]);
+        assert!(k87.starts_with('u'));
+        // 2 header bytes + 1312 key bytes = 1314 bytes -> 1752 chars + 'u'
+        assert_eq!(k44.len(), 1 + 1752);
+
+        assert_eq!(
+            decode_multikey_checked(&k44).unwrap(),
+            (Codec::MlDsa44Pub, vec![1u8; 1312])
+        );
+        assert_eq!(
+            decode_multikey_expecting(&k65, Codec::MlDsa65Pub).unwrap(),
+            vec![2u8; 1952]
+        );
+        assert_eq!(decode_multikey(&k87).unwrap(), vec![3u8; 2592]);
+    }
+
+    #[test]
+    fn canonical_classical_multikeys_stay_base58btc() {
+        let k = encode_multikey_canonical(crate::ED25519_PUB, &[7u8; 32]);
+        assert_eq!(k, encode_multikey(crate::ED25519_PUB, &[7u8; 32]));
+        assert!(k.starts_with("z6Mk"));
+    }
+
+    /// Keys encoded base58btc before 0.2.2 keep decoding.
+    #[test]
+    fn base58btc_ml_dsa_multikeys_still_decode() {
+        let k = encode_multikey(crate::ML_DSA_44_PUB, &[1u8; 1312]);
+        assert!(k.starts_with('z'));
+        assert_eq!(
+            decode_multikey_checked(&k).unwrap(),
+            (Codec::MlDsa44Pub, vec![1u8; 1312])
+        );
+    }
+
+    /// base64url is refused for a classical key, so an Ed25519 key has one
+    /// Multikey string only.
+    #[test]
+    fn base64url_classical_multikey_is_refused() {
+        let encoded =
+            crate::multicodec::MultiEncodedBuf::encode_bytes(crate::ED25519_PUB, &[7u8; 32]);
+        let k = encode_base64url(encoded.as_bytes());
+        for result in [
+            decode_multikey_checked(&k).map(|_| ()),
+            decode_multikey(&k).map(|_| ()),
+            decode_multikey_with_codec(&k).map(|_| ()),
+            decode_multikey_expecting(&k, Codec::Ed25519Pub).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result.unwrap_err(),
+                EncodingError::NonCanonicalMultibase {
+                    codec: crate::ED25519_PUB,
+                    prefix: 'u'
+                }
+            ));
+        }
     }
 
     #[test]

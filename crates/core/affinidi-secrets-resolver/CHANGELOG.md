@@ -1,5 +1,17 @@
 # Affinidi Secrets Manager
 
+## [0.7.3] - 2026-12-13
+
+Canonical (W3C) Multikeys for ML-DSA public keys
+
+- **Added: `Secret::get_public_multikey`**, the public key as a Multikey in
+  the encoding its key type requires: base64url (`u`) for ML-DSA, as the W3C
+  Quantum-Resistant Cryptosuites draft specifies, and base58btc (`z`) for
+  every other key type. Also **`Secret::get_public_multikey_hash`**.
+- `get_public_keymultibase` is unchanged and still returns base58btc for every
+  key type, ML-DSA included.
+- Requires affinidi-encoding 0.2.2.
+
 ## [0.7.2] - 2026-12-11
 
 ML-DSA secrets load from and export to RFC 9964 AKP JWKs

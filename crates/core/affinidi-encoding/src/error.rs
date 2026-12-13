@@ -5,11 +5,20 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum EncodingError {
-    #[error("Invalid multibase prefix: expected 'z' (base58btc), got '{0}'")]
+    #[error("Invalid multibase prefix: expected 'z' (base58btc) or 'u' (base64url), got '{0}'")]
     InvalidMultibasePrefix(char),
 
     #[error("Invalid base58 encoding: {0}")]
     InvalidBase58(String),
+
+    #[error("Invalid base64url encoding: {0}")]
+    InvalidBase64Url(String),
+
+    /// A Multikey used a multibase encoding its codec does not permit, such
+    /// as base64url (`u`) for an Ed25519 key. See
+    /// [`crate::canonical_multikey_prefix`].
+    #[error("Multikey for codec 0x{codec:x} may not use multibase prefix '{prefix}'")]
+    NonCanonicalMultibase { codec: u64, prefix: char },
 
     #[error("Invalid multicodec: {0}")]
     InvalidMulticodec(String),
