@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.54.7] - 2026-12-13
+
+A sender DID that does not resolve no longer gets a live message deleted
+
+- `unpack` now reports a resolver failure for an authcrypt sender (`skid`) or
+  a JWS signer as `ATMError::DIDError`. It was a `DidcommError`, which the
+  websocket live stream classes as permanent, so with `delete_unprocessable`
+  on (the default) the message was deleted from the mediator at once, even
+  when the resolver was only briefly unavailable.
+- `DIDError` is a transient unpack failure
+  (`ATMError::is_transient_unpack_failure`), so the live stream now keeps the
+  message for redelivery. One that keeps failing is still deleted, after
+  3 failures and at least an hour, as for any transient failure. The pickup
+  drain already left both errors queued; it is unchanged.
+- Unchanged: a sender document that does not list the `skid` key, a key this
+  build cannot use, and an exhausted resolution budget are still properties
+  of the message, so it stays undecryptable and is deleted at once.
+- Code that matched `DidcommError` for an unresolvable sender or signer now
+  sees `DIDError`.
+
 ## [0.54.6] - 2026-12-12
 
 The websocket transport collects a live push the mediator could not make
