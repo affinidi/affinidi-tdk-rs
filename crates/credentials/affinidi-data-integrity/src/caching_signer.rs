@@ -147,7 +147,7 @@ mod tests {
         let caching = CachingSigner::new(secret.clone());
         let doc = json!({ "cache": "test" });
 
-        let created = chrono::Utc::now();
+        let created = std::time::SystemTime::now();
         let opts = || SignOptions::new().with_created(created);
 
         let plain_proof = DataIntegrityProof::sign(&doc, &secret, opts())

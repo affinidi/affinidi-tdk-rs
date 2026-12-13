@@ -166,7 +166,10 @@ waiting=""
 while IFS=$'\t' read -r name dir; do
   [ -z "$name" ] && continue
   echo "${CYAN}--- cargo publish -p $name --dry-run ---${NC}"
-  out=$(cargo publish -p "$name" --dry-run 2>&1) && rc=0 || rc=$?
+  # `name@version`: a bare name is ambiguous while a crates.io copy of the
+  # same crate is also in the graph (scripts/workspace-duplicates-allow.txt).
+  spec="$name@$(printf '%s\n' "$crate_versions" | awk -F'\t' -v n="$name" '$1 == n { print $2 }')"
+  out=$(cargo publish -p "$spec" --dry-run 2>&1) && rc=0 || rc=$?
   printf '%s\n' "$out"
   if [ "$rc" -eq 0 ]; then
     echo "  ${GREEN}ok${NC}   $name"

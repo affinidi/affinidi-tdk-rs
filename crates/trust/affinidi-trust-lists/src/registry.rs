@@ -7,12 +7,12 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::error::{Result, TrustListError};
 use crate::service_status::ServiceStatus;
 use crate::service_type::ServiceType;
-use crate::types::{ServiceDigitalIdentity, ServiceInformation, TrustServiceStatusList};
+use crate::types::{ServiceDigitalIdentity, ServiceInformation, TrustServiceStatusList, time_text};
 
 /// A trust anchor entry in the registry.
 ///
@@ -28,26 +28,27 @@ pub struct TrustAnchorEntry {
     /// `NextUpdate` of the trust list this entry was loaded from. Past it the
     /// entry is no longer trusted. `None` for entries added directly with
     /// [`TrustListRegistry::add_provider`], which do not expire.
-    pub list_next_update: Option<DateTime<Utc>>,
+    pub list_next_update: Option<SystemTime>,
 }
 
 impl TrustAnchorEntry {
     /// Why the entry cannot be trusted at `now`, or `Ok` if it can: its list
     /// must not be past `NextUpdate`, and its status at `now` (see
     /// [`ServiceInformation::status_at`]) must be active.
-    pub fn usable_at(&self, now: DateTime<Utc>) -> std::result::Result<(), String> {
+    pub fn usable_at(&self, now: SystemTime) -> std::result::Result<(), String> {
         if let Some(next_update) = self.list_next_update
             && now > next_update
         {
             return Err(format!(
-                "trust list for {} passed its next update {next_update}",
-                self.territory
+                "trust list for {} passed its next update {}",
+                self.territory,
+                time_text(next_update)
             ));
         }
         match self.service.status_at(now) {
             Some(status) if status.is_active() => Ok(()),
             Some(status) => Err(format!("Service status: {status}")),
-            None => Err(format!("no service status recorded at {now}")),
+            None => Err(format!("no service status recorded at {}", time_text(now))),
         }
     }
 }
@@ -104,19 +105,16 @@ impl TrustListRegistry {
     /// This does not authenticate the list: its XAdES signature is not
     /// verified by this crate. Load only lists whose bytes the caller has
     /// authenticated (see [`crate::xml::UnverifiedTrustList`]).
-    pub fn load_trust_list(
-        &mut self,
-        tl: &TrustServiceStatusList,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
+    pub fn load_trust_list(&mut self, tl: &TrustServiceStatusList, now: SystemTime) -> Result<()> {
         if !tl.is_current_at(now) {
             let info = &tl.scheme_information;
             return Err(TrustListError::NotCurrent(format!(
-                "trust list for {} issued {} with next update {} is not current at {now}",
+                "trust list for {} issued {} with next update {} is not current at {}",
                 info.scheme_territory,
-                info.list_issue_date_time,
+                time_text(info.list_issue_date_time),
                 info.next_update
-                    .map_or_else(|| "none (closed list)".to_string(), |next| next.to_string()),
+                    .map_or_else(|| "none (closed list)".to_string(), time_text),
+                time_text(now),
             )));
         }
 
@@ -175,7 +173,7 @@ impl TrustListRegistry {
             service_name: provider_name.to_string(),
             digital_identities: vec![identity],
             service_status: status,
-            status_starting_time: Utc::now(),
+            status_starting_time: affinidi_time::now(),
             history: Vec::new(),
         };
 
@@ -225,7 +223,7 @@ impl TrustListRegistry {
     /// Generic lookup by any digital identity type, at the system clock's
     /// current time.
     pub fn lookup_by_identity(&self, identity: &ServiceDigitalIdentity) -> LookupResult {
-        self.lookup_by_identity_at(identity, Utc::now())
+        self.lookup_by_identity_at(identity, affinidi_time::now())
     }
 
     /// Generic lookup by any digital identity type at `now`: an entry is
@@ -234,7 +232,7 @@ impl TrustListRegistry {
     pub fn lookup_by_identity_at(
         &self,
         identity: &ServiceDigitalIdentity,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> LookupResult {
         self.lookup_matching(identity, now, |_| true)
     }
@@ -242,7 +240,7 @@ impl TrustListRegistry {
     pub(crate) fn lookup_matching(
         &self,
         identity: &ServiceDigitalIdentity,
-        now: DateTime<Utc>,
+        now: SystemTime,
         accept: impl Fn(&TrustAnchorEntry) -> bool,
     ) -> LookupResult {
         // An empty identity value identifies nothing and is never indexed.
@@ -360,6 +358,7 @@ impl TrustListRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime};
 
     fn sample_cert(id: u8) -> Vec<u8> {
         vec![0x30, 0x82, id, 0x00] // Fake DER prefix + unique byte
@@ -516,7 +515,7 @@ mod tests {
             service_name: "EBSI QEAA".into(),
             digital_identities: vec![did_identity],
             service_status: ServiceStatus::Granted,
-            status_starting_time: Utc::now(),
+            status_starting_time: SystemTime::now(),
             history: Vec::new(),
         };
 
@@ -573,8 +572,8 @@ mod tests {
                 tsl_type: TslType::EuGeneric,
                 scheme_operator_name: "Test Authority".into(),
                 scheme_territory: "DE".into(),
-                list_issue_date_time: Utc::now() - chrono::Duration::days(1),
-                next_update: Some(Utc::now() + chrono::Duration::days(30)),
+                list_issue_date_time: SystemTime::now() - Duration::from_hours(24),
+                next_update: Some(SystemTime::now() + Duration::from_hours(24 * 30)),
                 pointers_to_other_tsl: Vec::new(),
             },
             trust_service_providers: vec![TrustServiceProvider {
@@ -591,7 +590,7 @@ mod tests {
                             ServiceDigitalIdentity::Did(String::new()),
                         ],
                         service_status: ServiceStatus::Granted,
-                        status_starting_time: Utc::now(),
+                        status_starting_time: SystemTime::now(),
                         history: Vec::new(),
                     },
                     ServiceInformation {
@@ -602,7 +601,7 @@ mod tests {
                             ServiceDigitalIdentity::X509Certificate(sample_cert(20)),
                         ],
                         service_status: ServiceStatus::Granted,
-                        status_starting_time: Utc::now(),
+                        status_starting_time: SystemTime::now(),
                         history: Vec::new(),
                     },
                 ],
@@ -610,7 +609,7 @@ mod tests {
         };
 
         let mut registry = TrustListRegistry::new();
-        registry.load_trust_list(&tl, Utc::now()).unwrap();
+        registry.load_trust_list(&tl, SystemTime::now()).unwrap();
         assert_eq!(registry.entry_count(), 1);
         assert!(
             registry
@@ -651,8 +650,8 @@ mod tests {
                 tsl_type: TslType::EuGeneric,
                 scheme_operator_name: "Test Authority".into(),
                 scheme_territory: "DE".into(),
-                list_issue_date_time: Utc::now() - chrono::Duration::days(1),
-                next_update: Some(Utc::now() + chrono::Duration::days(30)),
+                list_issue_date_time: SystemTime::now() - Duration::from_hours(24),
+                next_update: Some(SystemTime::now() + Duration::from_hours(24 * 30)),
                 pointers_to_other_tsl: Vec::new(),
             },
             trust_service_providers: vec![TrustServiceProvider {
@@ -668,14 +667,14 @@ mod tests {
                         ServiceDigitalIdentity::X509Certificate(sample_cert(11)),
                     ],
                     service_status: ServiceStatus::Granted,
-                    status_starting_time: Utc::now(),
+                    status_starting_time: SystemTime::now(),
                     history: Vec::new(),
                 }],
             }],
         };
 
         let mut registry = TrustListRegistry::new();
-        registry.load_trust_list(&tl, Utc::now()).unwrap();
+        registry.load_trust_list(&tl, SystemTime::now()).unwrap();
 
         assert_eq!(registry.entry_count(), 1);
         assert!(
@@ -690,7 +689,7 @@ mod tests {
             "every identity of a service is indexed"
         );
 
-        let after_next_update = Utc::now() + chrono::Duration::days(31);
+        let after_next_update = SystemTime::now() + Duration::from_hours(24 * 31);
         assert!(
             !registry
                 .lookup_by_identity_at(
@@ -707,7 +706,7 @@ mod tests {
                 "CN=PID, C=DE".into(),
             )];
         let mut by_name = TrustListRegistry::new();
-        by_name.load_trust_list(&named, Utc::now()).unwrap();
+        by_name.load_trust_list(&named, SystemTime::now()).unwrap();
         assert!(
             by_name
                 .lookup_by_identity(&ServiceDigitalIdentity::X509SubjectName(
@@ -721,10 +720,10 @@ mod tests {
         );
 
         let mut stale = tl.clone();
-        stale.scheme_information.next_update = Some(Utc::now() - chrono::Duration::hours(1));
+        stale.scheme_information.next_update = Some(SystemTime::now() - Duration::from_hours(1));
         assert!(
             TrustListRegistry::new()
-                .load_trust_list(&stale, Utc::now())
+                .load_trust_list(&stale, SystemTime::now())
                 .is_err()
         );
 
@@ -732,7 +731,7 @@ mod tests {
         closed.scheme_information.next_update = None;
         assert!(
             TrustListRegistry::new()
-                .load_trust_list(&closed, Utc::now())
+                .load_trust_list(&closed, SystemTime::now())
                 .is_err()
         );
     }

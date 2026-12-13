@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-webs"
-version = "0.16.0"
+version = "0.16.1"
 description = "Implementation of the did:webs DID method: did:web discovery with KERI-verified key state"
 repository.workspace = true
 edition.workspace = true
@@ -20,7 +20,7 @@ default = []
 # Creating identifiers, as opposed to resolving them. Optional because it pulls
 # `affinidi-keri` (the controller, without its LMDB `store` feature: the key
 # event log lives in `keri.cesr`).
-create = ["dep:affinidi-keri", "dep:serde", "dep:getrandom", "chrono/clock"]
+create = ["dep:affinidi-keri", "dep:serde", "dep:getrandom"]
 # `WebsResolver` as an `affinidi-did-resolver-traits` `AsyncResolver`, so a
 # resolver chain can hold it without an adapter.
 resolver-traits = ["dep:affinidi-did-resolver-traits"]
@@ -30,8 +30,8 @@ affinidi-cesr = { version = "0.1.4", path = "../../../core/affinidi-cesr" }
 base64.workspace = true
 affinidi-keri = { version = "0.9.0", optional = true, default-features = false }
 # Resolution parses the `dt` of KERI replies, which BADA orders by; creation
-# also stamps them, which needs the clock.
-chrono = { workspace = true, features = ["std"] }
+# also stamps them, reading the clock through `affinidi_time::now`.
+affinidi-time = { version = "0.1", path = "../../../core/affinidi-time" }
 # >= 0.3.2: a public JWK serializes without a `d` member (it was `"d": null`).
 affinidi-crypto = { version = "0.5.0", path = "../../../core/affinidi-crypto" }
 affinidi-keri-core = "0.9"

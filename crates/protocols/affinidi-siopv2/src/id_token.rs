@@ -18,7 +18,6 @@ use affinidi_oid4vc_core::jwt::{
     decode_compact_jws_verified_with_algs, encode_compact_jws,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -88,7 +87,7 @@ impl<'a> IdTokenExpectations<'a> {
             allowed_algs,
             client_id,
             nonce,
-            now: Utc::now().timestamp(),
+            now: affinidi_time::unix_seconds(affinidi_time::now()),
             leeway_seconds: 60,
         }
     }
@@ -367,7 +366,7 @@ impl IdTokenBuilder {
             )
         })?;
 
-        let now = Utc::now().timestamp();
+        let now = affinidi_time::unix_seconds(affinidi_time::now());
 
         Ok(SelfIssuedIdToken {
             iss: sub.clone(), // iss == sub

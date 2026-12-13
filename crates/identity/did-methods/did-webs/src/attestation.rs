@@ -266,7 +266,7 @@ pub(crate) fn issue_key_roles(
     // Every earlier revocation, then the new ones; the earlier time stands.
     let mut revoked: Vec<RevokedKey> = prior_revoked.to_vec();
     for entry in &roles.revoked {
-        chrono::DateTime::parse_from_rfc3339(&entry.compromised_at).map_err(|e| {
+        affinidi_time::parse_rfc3339(&entry.compromised_at).map_err(|e| {
             DidWebsError::Create(format!(
                 "compromise time {:?} of {} is not RFC 3339: {e}",
                 entry.compromised_at, entry.key

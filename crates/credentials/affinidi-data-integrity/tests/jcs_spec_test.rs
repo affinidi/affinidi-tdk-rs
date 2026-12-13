@@ -1,6 +1,5 @@
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, VerifyOptions};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::DateTime;
 use serde_json::json;
 use tracing_subscriber::filter;
 
@@ -46,7 +45,7 @@ async fn eddsa_jcs_2022_reference() {
     let secret = Secret::from_multibase(pri_key, Some(&format!("did:key:{pub_key}#{pub_key}")))
         .expect("Couldn't create Secret");
 
-    let created = "2023-02-24T23:36:38Z".parse::<DateTime<_>>().unwrap();
+    let created = affinidi_time::parse_rfc3339("2023-02-24T23:36:38Z").unwrap();
     let proof = DataIntegrityProof::sign(
         &input_doc,
         &secret,

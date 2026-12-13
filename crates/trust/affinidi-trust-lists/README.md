@@ -79,7 +79,7 @@ if let LookupResult::Trusted(entry) = registry.lookup_by_certificate(issuer_cert
 }
 
 // Validate an mdoc x5chain (leaf first) to an active anchor
-let result = validate_x5chain_at(&x5chain, &registry, &[ServiceType::Pid], chrono::Utc::now())?;
+let result = validate_x5chain_at(&x5chain, &registry, &[ServiceType::Pid], affinidi_time::now())?;
 if result.valid {
     // the leaf chains to a usable `result.trust_anchor`; now verify the COSE signature
     // with the leaf's key

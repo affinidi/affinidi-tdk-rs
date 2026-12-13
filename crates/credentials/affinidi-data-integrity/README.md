@@ -126,7 +126,7 @@ let proof = DataIntegrityProof::sign(
     &doc,
     &secret,
     SignOptions::new()
-        .with_expires(Utc::now() + TimeDelta::minutes(5))
+        .with_expires(affinidi_time::now() + std::time::Duration::from_secs(300))
         .with_domain("https://verifier.example")
         .with_challenge(challenge),
 )

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.43.0] - 2026-12-13
+
+**Breaking (R3.6): moves to affinidi-messaging-sdk 0.55 and affinidi-tdk-common 0.10**, whose types (`ATM`, `ATMProfile`, `TDKError`) appear in this crate's public API, so it moves a minor although its own code is unchanged. No change to listener, delivery or ack behaviour. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176).
+
 ## [0.42.0] - 2026-12-02
 
 `DIDCommResponse` loses its ignored addressing setters (#1202)

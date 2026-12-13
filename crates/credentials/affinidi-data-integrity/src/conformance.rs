@@ -58,12 +58,12 @@ pub fn verify_conformance(
 /// [`verify_conformance`], with an explicit tolerance for a `created`
 /// timestamp in the verifier's future.
 ///
-/// Pass [`chrono::TimeDelta::zero`] to reject any future timestamp
-/// outright. Negative values are treated as zero.
+/// Pass [`std::time::Duration::ZERO`] to reject any future timestamp
+/// outright.
 pub fn verify_conformance_with_skew(
     proof: &DataIntegrityProof,
     expected: CryptoSuite,
-    clock_skew: chrono::TimeDelta,
+    clock_skew: std::time::Duration,
 ) -> Result<(), DataIntegrityError> {
     if proof.type_ != "DataIntegrityProof" {
         return Err(DataIntegrityError::Conformance(format!(
@@ -105,9 +105,9 @@ pub fn verify_conformance_with_skew(
         proof.created.as_deref(),
         proof.expires.as_deref(),
         &crate::ProofClock {
-            now: chrono::Utc::now(),
+            now: affinidi_time::now(),
             created_skew: clock_skew,
-            expiry_skew: chrono::TimeDelta::zero(),
+            expiry_skew: std::time::Duration::ZERO,
         },
     )?;
 
@@ -177,9 +177,11 @@ mod tests {
     /// failure — only a `created` beyond the allowance is.
     #[tokio::test]
     async fn conformance_tolerates_default_clock_skew() {
-        use chrono::{TimeDelta, Utc};
+        use std::time::{Duration, SystemTime};
         let mut p = sample_proof().await;
-        p.created = Some((Utc::now() + TimeDelta::seconds(5)).to_rfc3339());
+        p.created = Some(
+            affinidi_time::format_rfc3339(SystemTime::now() + Duration::from_secs(5)).unwrap(),
+        );
         verify_conformance(&p, CryptoSuite::EddsaJcs2022)
             .expect("5s ahead is inside the default 60s allowance");
     }
@@ -187,10 +189,12 @@ mod tests {
     /// Zero skew restores the strict behaviour for callers that want it.
     #[tokio::test]
     async fn conformance_zero_skew_rejects_any_future_created() {
-        use chrono::{TimeDelta, Utc};
+        use std::time::{Duration, SystemTime};
         let mut p = sample_proof().await;
-        p.created = Some((Utc::now() + TimeDelta::seconds(5)).to_rfc3339());
-        let err = verify_conformance_with_skew(&p, CryptoSuite::EddsaJcs2022, TimeDelta::zero())
+        p.created = Some(
+            affinidi_time::format_rfc3339(SystemTime::now() + Duration::from_secs(5)).unwrap(),
+        );
+        let err = verify_conformance_with_skew(&p, CryptoSuite::EddsaJcs2022, Duration::ZERO)
             .unwrap_err();
         assert!(matches!(err, DataIntegrityError::Conformance(_)));
     }

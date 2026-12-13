@@ -7,7 +7,7 @@
  * Run with: `cargo run --example browse_trust_list`
  */
 
-use chrono::Utc;
+use std::time::{Duration, SystemTime};
 
 use affinidi_trust_lists::*;
 
@@ -22,8 +22,8 @@ fn main() {
             tsl_type: TslType::EuGeneric,
             scheme_operator_name: "Bundesnetzagentur".into(),
             scheme_territory: "DE".into(),
-            list_issue_date_time: Utc::now(),
-            next_update: Some(Utc::now() + chrono::Duration::days(180)),
+            list_issue_date_time: SystemTime::now(),
+            next_update: Some(SystemTime::now() + Duration::from_hours(24 * 180)),
             pointers_to_other_tsl: Vec::new(),
         },
         trust_service_providers: vec![
@@ -40,7 +40,7 @@ fn main() {
                             b"BDR-PID-SIGNING-CERT".to_vec(),
                         )],
                         service_status: ServiceStatus::Granted,
-                        status_starting_time: Utc::now(),
+                        status_starting_time: SystemTime::now(),
                         history: Vec::new(),
                     },
                     ServiceInformation {
@@ -50,7 +50,7 @@ fn main() {
                             b"DTRUST-CA-QC-CERT".to_vec(),
                         )],
                         service_status: ServiceStatus::Granted,
-                        status_starting_time: Utc::now(),
+                        status_starting_time: SystemTime::now(),
                         history: Vec::new(),
                     },
                 ],
@@ -68,7 +68,7 @@ fn main() {
                             b"TELEKOM-WALLET-CERT".to_vec(),
                         )],
                         service_status: ServiceStatus::Granted,
-                        status_starting_time: Utc::now(),
+                        status_starting_time: SystemTime::now(),
                         history: Vec::new(),
                     },
                     ServiceInformation {
@@ -78,7 +78,7 @@ fn main() {
                             b"TELESEC-TSA-CERT".to_vec(),
                         )],
                         service_status: ServiceStatus::Granted,
-                        status_starting_time: Utc::now(),
+                        status_starting_time: SystemTime::now(),
                         history: Vec::new(),
                     },
                 ],
@@ -95,11 +95,11 @@ fn main() {
                         b"LEGACY-CA-CERT".to_vec(),
                     )],
                     service_status: ServiceStatus::Withdrawn,
-                    status_starting_time: Utc::now(),
+                    status_starting_time: SystemTime::now(),
                     history: vec![ServiceHistoryEntry {
                         service_type: ServiceType::CaPkc,
                         service_status: ServiceStatus::Granted,
-                        status_starting_time: Utc::now(),
+                        status_starting_time: SystemTime::now(),
                     }],
                 }],
             },
@@ -113,9 +113,8 @@ fn main() {
     println!("Sequence:   {}", tl.scheme_information.tsl_sequence_number);
     println!(
         "Issued:     {}",
-        tl.scheme_information
-            .list_issue_date_time
-            .format("%Y-%m-%d %H:%M UTC")
+        affinidi_time::format_rfc3339_secs(tl.scheme_information.list_issue_date_time)
+            .unwrap_or_default()
     );
     println!();
 
@@ -169,7 +168,7 @@ fn main() {
 
     let mut registry = TrustListRegistry::new();
     registry
-        .load_trust_list(&tl, Utc::now())
+        .load_trust_list(&tl, SystemTime::now())
         .expect("the example list is current");
 
     println!("  Total entries: {}", registry.entry_count());

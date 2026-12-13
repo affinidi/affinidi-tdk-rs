@@ -22,7 +22,6 @@ use affinidi_data_integrity::{
     DataIntegrityProof, SignOptions, VerifyOptions, crypto_suites::CryptoSuite, prepare_sign_input,
 };
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use multibase::Base;
 use serde_json::json;
 
@@ -47,7 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- 2. Build the proof configuration (everything except the signature)
     let suite = CryptoSuite::EddsaJcs2022;
-    let created = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let created = affinidi_time::format_rfc3339_secs(affinidi_time::now())?;
     let proof_config = DataIntegrityProof::new(
         suite,
         vm.clone(),
@@ -89,9 +88,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // bytes. Deterministic signing (Ed25519, ML-DSA, SLH-DSA are all
     // deterministic here) means the proofValue must match when the
     // `created` timestamp is pinned.
-    let options = SignOptions::new()
-        .with_cryptosuite(suite)
-        .with_created(proof.created.as_deref().unwrap().parse()?);
+    let options =
+        SignOptions::new()
+            .with_cryptosuite(suite)
+            .with_created(affinidi_time::parse_rfc3339(
+                proof.created.as_deref().unwrap(),
+            )?);
     let builtin_proof = DataIntegrityProof::sign(&credential, &backend_key, options).await?;
     assert_eq!(
         proof.proof_value, builtin_proof.proof_value,

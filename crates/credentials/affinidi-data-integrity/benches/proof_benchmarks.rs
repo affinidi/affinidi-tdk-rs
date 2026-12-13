@@ -9,7 +9,6 @@ use affinidi_data_integrity::{
     DataIntegrityProof, SignOptions, VerifyOptions, crypto_suites::CryptoSuite,
 };
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::TimeZone;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use serde_json::json;
 
@@ -33,8 +32,8 @@ fn sample_doc() -> serde_json::Value {
     })
 }
 
-fn fixed_created() -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+fn fixed_created() -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").unwrap()
 }
 
 /// One signer per suite, keyed on the suite name.

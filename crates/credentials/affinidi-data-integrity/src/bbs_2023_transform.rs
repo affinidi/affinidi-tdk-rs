@@ -1312,7 +1312,7 @@ fn check_derived_proof_config(
         string("created")?,
         string("expires")?,
         &crate::ProofClock {
-            now: verify.verification_time.unwrap_or_else(chrono::Utc::now),
+            now: verify.verification_time.unwrap_or_else(affinidi_time::now),
             created_skew: verify.clock_skew,
             expiry_skew: verify.expiry_clock_skew,
         },
@@ -2550,10 +2550,8 @@ mod tests {
         pk
     }
 
-    fn at(text: &str) -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339(text)
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    fn at(text: &str) -> std::time::SystemTime {
+        affinidi_time::parse_rfc3339(text).unwrap()
     }
 
     #[test]

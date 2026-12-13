@@ -34,9 +34,9 @@
  */
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use chrono::{DateTime, Utc};
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use std::time::SystemTime;
 
 use crate::error::{Result, TrustListError};
 use crate::service_status::ServiceStatus;
@@ -122,8 +122,8 @@ pub fn parse_trust_list_xml(xml: &str) -> Result<UnverifiedTrustList> {
     let mut tsl_type_uri = String::new();
     let mut tsl_version = 5u32;
     let mut tsl_sequence_number = 0u32;
-    let mut list_issue_date_time: Option<DateTime<Utc>> = None;
-    let mut next_update: Option<DateTime<Utc>> = None;
+    let mut list_issue_date_time: Option<SystemTime> = None;
+    let mut next_update: Option<SystemTime> = None;
     let mut signature_present = false;
     let mut providers: Vec<TrustServiceProvider> = Vec::new();
     let mut pointers: Vec<OtherTslPointer> = Vec::new();
@@ -370,9 +370,8 @@ pub fn parse_trust_list_xml(xml: &str) -> Result<UnverifiedTrustList> {
     })
 }
 
-fn parse_date_time(field: &str, value: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|date_time| date_time.with_timezone(&Utc))
+fn parse_date_time(field: &str, value: &str) -> Result<SystemTime> {
+    affinidi_time::parse_rfc3339(value)
         .map_err(|e| TrustListError::Parse(format!("{field} '{value}': {e}")))
 }
 
@@ -648,9 +647,7 @@ mod tests {
         let tl = parse_trust_list_xml(xml).unwrap().assume_authenticated();
 
         let mut registry = crate::TrustListRegistry::new();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = affinidi_time::parse_rfc3339("2026-02-01T00:00:00Z").unwrap();
         registry.load_trust_list(&tl, now).unwrap();
 
         assert_eq!(registry.entry_count(), 1);
@@ -771,9 +768,7 @@ mod tests {
         );
 
         let mut registry = crate::TrustListRegistry::new();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = affinidi_time::parse_rfc3339("2026-02-01T00:00:00Z").unwrap();
         registry.load_trust_list(&tl, now).unwrap();
         assert_eq!(registry.entry_count(), 0);
         for identity in [
@@ -803,9 +798,7 @@ mod tests {
         );
 
         let mut registry = crate::TrustListRegistry::new();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = affinidi_time::parse_rfc3339("2026-02-01T00:00:00Z").unwrap();
         registry.load_trust_list(&tl, now).unwrap();
         assert!(
             registry
@@ -847,17 +840,16 @@ mod tests {
             .assume_authenticated();
         let info = &tl.scheme_information;
         assert_eq!(
-            info.list_issue_date_time.to_rfc3339(),
-            "2026-01-01T00:00:00+00:00"
+            affinidi_time::format_rfc3339(info.list_issue_date_time).unwrap(),
+            "2026-01-01T00:00:00Z"
         );
         assert_eq!(
-            info.next_update.map(|next| next.to_rfc3339()),
-            Some("2026-07-01T00:00:00+00:00".to_string())
+            info.next_update
+                .map(|next| affinidi_time::format_rfc3339(next).unwrap()),
+            Some("2026-07-01T00:00:00Z".to_string())
         );
 
-        let after = chrono::DateTime::parse_from_rfc3339("2026-08-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let after = affinidi_time::parse_rfc3339("2026-08-01T00:00:00Z").unwrap();
         assert!(!tl.is_current_at(after));
         assert!(
             crate::TrustListRegistry::new()

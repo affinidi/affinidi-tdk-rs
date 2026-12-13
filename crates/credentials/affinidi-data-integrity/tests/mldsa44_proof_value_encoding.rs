@@ -95,7 +95,7 @@ async fn mldsa44_legacy_base58btc_proofs_still_verify() {
 
         let mut opts = SignOptions::new()
             .with_cryptosuite(legacy.cryptosuite)
-            .with_created(f["created"].as_str().unwrap().parse().unwrap());
+            .with_created(affinidi_time::parse_rfc3339(f["created"].as_str().unwrap()).unwrap());
         if let Some(purpose) = f["proof_purpose"].as_str() {
             opts = opts.with_proof_purpose(purpose.to_string());
         }

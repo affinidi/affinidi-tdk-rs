@@ -1,5 +1,13 @@
 # Affinidi VC Changelog
 
+## [0.4.0] - 2026-12-13
+
+No `chrono` type in the public API. Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543) from the Affinidi public APIs (#1176): instants are `std::time::SystemTime`, spans `std::time::Duration`, and RFC 3339 text goes through `affinidi-time`.
+
+- **Breaking:** `VerifiableCredential::check_validity` takes `now: std::time::SystemTime` by value (was `&chrono::DateTime<Utc>`). Pass `affinidi_time::now()` for the current time.
+- `validFrom` / `validUntil` / `issuanceDate` / `expirationDate` are still strings in the data model; they are parsed as RFC 3339 only for the check.
+- `chrono` is no longer a dependency.
+
 ## [0.3.4] - 2026-12-02
 
 unused dependencies removed

@@ -1,5 +1,12 @@
 # Meeting Place Changelog
 
+## [0.8.0] - 2026-12-13
+
+**Breaking (R3.6): moves to affinidi-tdk-common 0.10**, whose `TDKSharedState` / `TDKProfile` / `TDKError` appear in this crate's public API. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176).
+
+- An offer's `valid_until` is sent as RFC 3339 UTC (`…Z`) instead of in the machine's local offset (`…+11:00`); the instant is the same.
+- `chrono` is no longer a dependency.
+
 ## [0.7.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-tdk-common's `TDKSharedState` / `TDKProfile` appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.

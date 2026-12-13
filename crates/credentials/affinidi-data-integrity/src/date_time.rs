@@ -2,8 +2,8 @@
 //!
 //! VC Data Integrity 1.0 §2.1 types `expires` as an
 //! [XMLSCHEMA11-2] `dateTimeStamp`: a date-time that always carries a time
-//! zone, either `Z` or a `+hh:mm` / `-hh:mm` offset. `chrono`'s general
-//! parsers are deliberately lenient (lowercase `t`/`z`, a space separator,
+//! zone, either `Z` or a `+hh:mm` / `-hh:mm` offset. General RFC 3339
+//! parsers are often lenient (lowercase `t`/`z`, a space separator,
 //! leap seconds, offsets past ±14:00), and a value only some implementations
 //! accept is a value two verifiers can disagree about. This parser accepts
 //! exactly:
@@ -17,13 +17,13 @@
 //!
 //! [XMLSCHEMA11-2]: https://www.w3.org/TR/xmlschema11-2/#dateTimeStamp
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Utc};
+use std::time::{Duration, SystemTime};
 
 const MAX_OFFSET_HOURS: u32 = 14;
 
-/// Parses `value` as an `xsd:dateTimeStamp`, returning it in UTC, or a short
-/// description of what is wrong with it.
-pub(crate) fn parse_date_time_stamp(value: &str) -> Result<DateTime<Utc>, String> {
+/// Parses `value` as an `xsd:dateTimeStamp`, returning the instant it names,
+/// or a short description of what is wrong with it.
+pub(crate) fn parse_date_time_stamp(value: &str) -> Result<SystemTime, String> {
     let bytes = value.as_bytes();
     let mut cursor = Cursor { bytes, position: 0 };
 
@@ -47,8 +47,11 @@ pub(crate) fn parse_date_time_stamp(value: &str) -> Result<DateTime<Utc>, String
     if !(1..=12).contains(&month) {
         return Err(format!("month {month:02} is out of range"));
     }
-    let date = NaiveDate::from_ymd_opt(year as i32, month, day)
-        .ok_or_else(|| format!("day {day:02} does not exist in {year:04}-{month:02}"))?;
+    if day == 0 || day > days_in_month(year, month) {
+        return Err(format!(
+            "day {day:02} does not exist in {year:04}-{month:02}"
+        ));
+    }
     if hour > 23 {
         return Err(format!("hour {hour:02} is out of range"));
     }
@@ -58,16 +61,41 @@ pub(crate) fn parse_date_time_stamp(value: &str) -> Result<DateTime<Utc>, String
     if second > 59 {
         return Err(format!("second {second:02} is out of range"));
     }
-    let time = NaiveTime::from_hms_nano_opt(hour, minute, second, nanosecond)
-        .ok_or_else(|| "time of day is out of range".to_string())?;
-    let offset = FixedOffset::east_opt(offset_seconds)
-        .ok_or_else(|| "time zone offset is out of range".to_string())?;
 
-    date.and_time(time)
-        .and_local_timezone(offset)
-        .single()
-        .map(|local| local.with_timezone(&Utc))
+    let seconds = days_from_civil(i64::from(year), month, day) * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second)
+        - i64::from(offset_seconds);
+    affinidi_time::from_unix_seconds(seconds)
+        .and_then(|whole| whole.checked_add(Duration::from_nanos(u64::from(nanosecond))))
         .ok_or_else(|| "date-time is out of range".to_string())
+}
+
+fn is_leap_year(year: u32) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to the given proleptic Gregorian date (Howard
+/// Hinnant's `days_from_civil`). `month` is 1-12, `day` is valid for it.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month = i64::from(month);
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 struct Cursor<'a> {
@@ -166,11 +194,16 @@ impl Cursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::parse_date_time_stamp;
-    use chrono::{TimeZone, Utc};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// 2026-03-01T12:00:00Z.
+    fn noon_2026_03_01() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_772_366_400)
+    }
 
     #[test]
     fn accepts_utc_and_offsets() {
-        let expected = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+        let expected = noon_2026_03_01();
         assert_eq!(
             parse_date_time_stamp("2026-03-01T12:00:00Z").unwrap(),
             expected
@@ -202,11 +235,27 @@ mod tests {
         let parsed = parse_date_time_stamp("2026-03-01T12:00:00.123456789123Z").unwrap();
         assert_eq!(
             parsed,
-            Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap()
-                + chrono::TimeDelta::nanoseconds(123_456_789)
+            noon_2026_03_01() + Duration::from_nanos(123_456_789)
         );
         let parsed = parse_date_time_stamp("2026-03-01T12:00:00.5Z").unwrap();
-        assert_eq!(parsed.timestamp_subsec_millis(), 500);
+        assert_eq!(parsed, noon_2026_03_01() + Duration::from_millis(500));
+    }
+
+    /// The instant is computed without a date library; pin it against Unix
+    /// times worked out independently, across eras and both sides of 1970.
+    #[test]
+    fn computes_the_instant_across_eras() {
+        for (value, unix) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("1969-12-31T23:59:59Z", -1),
+            ("2000-02-29T13:14:15Z", 951_830_055),
+            ("1600-03-01T00:00:00Z", -11_670_912_000),
+            ("9999-12-31T23:59:59Z", 253_402_300_799),
+            ("0001-01-01T00:00:00Z", -62_135_596_800),
+        ] {
+            let parsed = parse_date_time_stamp(value).unwrap();
+            assert_eq!(affinidi_time::unix_seconds(parsed), unix, "{value}");
+        }
     }
 
     #[test]

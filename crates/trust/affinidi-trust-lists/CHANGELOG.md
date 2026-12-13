@@ -1,5 +1,14 @@
 # Affinidi Trust Lists Changelog
 
+## [0.3.0] - 2026-12-13
+
+No `chrono` type in the public API. Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543) from the Affinidi public APIs (#1176): instants are `std::time::SystemTime`, spans `std::time::Duration`, and RFC 3339 text goes through `affinidi-time`.
+
+- **Breaking:** `SchemeInformation::list_issue_date_time` / `next_update`, `ServiceInformation::status_starting_time`, `ServiceHistoryEntry::status_starting_time` and `TrustAnchorEntry::list_next_update` are `std::time::SystemTime` (was `chrono::DateTime<Utc>`). Serde still reads and writes RFC 3339 text (UTC, `Z`).
+- **Breaking:** every `now` parameter is `SystemTime`: `TrustServiceStatusList::is_current_at`, `ServiceInformation::status_at`, `TrustAnchorEntry::usable_at`, `TrustListRegistry::load_trust_list` / `lookup_by_identity_at`, `validate_chain_at`, `validate_x5chain_at`.
+- Error and status messages print times as RFC 3339 (`2026-01-01T00:00:00Z`) instead of chrono's display form.
+- `chrono` is no longer a dependency.
+
 ## [0.2.3] - 2026-12-02
 
 unused dependency removed

@@ -227,24 +227,21 @@ async fn create_register_offer(
     ));
 
     if let Some(valid_until) = &args.valid_until {
-        let valid_until = chrono::DateTime::parse_from_rfc3339(valid_until)
-            .map_err(|err| {
-                MeetingPlaceError::Configuration(format!(
-                    "invalid valid_until timestamp. Must be ISO-8601 (e.g. 2025-03-17T09:00:00-00:00): {err}"
-                ))
-            })?
-            .to_utc();
+        let valid_until = affinidi_time::parse_rfc3339(valid_until).map_err(|err| {
+            MeetingPlaceError::Configuration(format!(
+                "invalid valid_until timestamp. Must be ISO-8601 (e.g. 2025-03-17T09:00:00-00:00): {err}"
+            ))
+        })?;
 
-        let delta = valid_until - chrono::Utc::now();
-        if delta.num_seconds() <= 0 {
-            return Err(MeetingPlaceError::Configuration(
-                "valid_until must be in the future".to_string(),
-            ));
-        }
+        let delta = valid_until
+            .duration_since(std::time::SystemTime::now())
+            .ok()
+            .filter(|delta| delta.as_secs() > 0)
+            .ok_or_else(|| {
+                MeetingPlaceError::Configuration("valid_until must be in the future".to_string())
+            })?;
 
-        offer_details.valid_until(delta.to_std().map_err(|err| {
-            MeetingPlaceError::Configuration(format!("invalid valid_until: {err}"))
-        })?);
+        offer_details.valid_until(delta);
     }
 
     if let Some(maximum_usage) = args.maximum_usage {

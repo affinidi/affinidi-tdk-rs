@@ -46,7 +46,7 @@
  * Certificates signed on other curves (P-521, brainpool) do not validate.
  */
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use x509_parser::oid_registry::{OID_PKCS1_SHA1WITHRSA, OID_SHA1_WITH_RSA, OID_SIG_DSA_WITH_SHA1};
 use x509_parser::prelude::*;
 
@@ -165,7 +165,7 @@ pub fn validate_chain(
     registry: &TrustListRegistry,
     anchor_types: &[ServiceType],
 ) -> Result<ChainValidationResult> {
-    validate_chain_at(chain_der, registry, anchor_types, Utc::now())
+    validate_chain_at(chain_der, registry, anchor_types, affinidi_time::now())
 }
 
 /// Validate a certificate chain against the trust list registry at `now`.
@@ -182,7 +182,7 @@ pub fn validate_chain_at(
     chain_der: &[Vec<u8>],
     registry: &TrustListRegistry,
     anchor_types: &[ServiceType],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ChainValidationResult> {
     if chain_der.is_empty() {
         return Ok(ChainValidationResult::invalid(
@@ -191,7 +191,7 @@ pub fn validate_chain_at(
         ));
     }
 
-    let check_time = ASN1Time::from_timestamp(now.timestamp())
+    let check_time = ASN1Time::from_timestamp(affinidi_time::unix_seconds(now))
         .map_err(|e| TrustListError::Certificate(format!("validation time out of range: {e}")))?;
 
     let mut infos = Vec::with_capacity(chain_der.len());
@@ -300,7 +300,7 @@ pub fn validate_x5chain(
     registry: &TrustListRegistry,
     anchor_types: &[ServiceType],
 ) -> Result<ChainValidationResult> {
-    validate_chain_at(x5chain, registry, anchor_types, Utc::now())
+    validate_chain_at(x5chain, registry, anchor_types, affinidi_time::now())
 }
 
 /// Validate an x5chain from a COSE_Sign1 header against the trust list registry.
@@ -315,7 +315,7 @@ pub fn validate_x5chain_at(
     x5chain: &[Vec<u8>],
     registry: &TrustListRegistry,
     anchor_types: &[ServiceType],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ChainValidationResult> {
     validate_chain_at(x5chain, registry, anchor_types, now)
 }
@@ -427,7 +427,7 @@ fn find_issuing_anchor(
     cert: &X509Certificate,
     registry: &TrustListRegistry,
     accept: &dyn Fn(&TrustAnchorEntry) -> bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Option<(TrustAnchorEntry, Vec<u8>)> {
     registry
         .certificate_anchors()
@@ -449,6 +449,7 @@ mod tests {
         BasicConstraints, CertificateParams, CertifiedIssuer, CustomExtension, DnType, IsCa,
         KeyPair, KeyUsagePurpose,
     };
+    use std::time::{Duration, SystemTime};
 
     const ANCHOR_TYPES: &[ServiceType] = &[ServiceType::CaQc];
 
@@ -673,7 +674,7 @@ mod tests {
         let leaf = leaf_signed_by("Document Signer", &iaca);
         let registry = registry_with(iaca.der());
 
-        let far_future = Utc::now() + chrono::Duration::days(365 * 5000);
+        let far_future = SystemTime::now() + Duration::from_hours(24 * 365 * 5000);
         let result = validate_chain_at(&[leaf], &registry, ANCHOR_TYPES, far_future).unwrap();
         assert!(!result.valid);
         assert!(result.errors.iter().any(|e| e.contains("validity period")));
@@ -863,8 +864,8 @@ mod tests {
 
         let iaca = root("Test IACA");
         let leaf = leaf_signed_by("Document Signer", &iaca);
-        let issued = Utc::now() - chrono::Duration::days(1);
-        let next_update = Utc::now() + chrono::Duration::days(30);
+        let issued = SystemTime::now() - Duration::from_hours(24);
+        let next_update = SystemTime::now() + Duration::from_hours(24 * 30);
         let tl = TrustServiceStatusList {
             scheme_information: SchemeInformation {
                 tsl_version: 5,
@@ -894,18 +895,18 @@ mod tests {
             }],
         };
         let mut registry = TrustListRegistry::new();
-        registry.load_trust_list(&tl, Utc::now()).unwrap();
+        registry.load_trust_list(&tl, SystemTime::now()).unwrap();
 
         let current = validate_x5chain_at(
             std::slice::from_ref(&leaf),
             &registry,
             ANCHOR_TYPES,
-            Utc::now(),
+            SystemTime::now(),
         )
         .unwrap();
         assert!(current.valid, "{:?}", current.errors);
 
-        let later = next_update + chrono::Duration::days(1);
+        let later = next_update + Duration::from_hours(24);
         assert!(
             !validate_x5chain_at(std::slice::from_ref(&leaf), &registry, ANCHOR_TYPES, later)
                 .unwrap()

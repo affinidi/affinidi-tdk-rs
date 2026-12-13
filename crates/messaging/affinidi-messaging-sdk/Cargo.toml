@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.54.8"
+version = "0.55.0"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -42,7 +42,7 @@ trust-tasks-build = "0.3.1"
 
 [dependencies]
 # Affinidi Crates
-affinidi-tdk-common = { version = "0.9.0", path = "../../tdk/affinidi-tdk-common" }
+affinidi-tdk-common = { version = "0.10.0", path = "../../tdk/affinidi-tdk-common" }
 affinidi-crypto = { version = "0.5.2", path = "../../core/affinidi-crypto", features = ["jose"] }
 affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.2" }
 # Protocol-agnostic messaging vocabulary (ConnState, the future MessageTransport

@@ -24,7 +24,6 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_messaging_didcomm::message::{Message, pack};
 use affinidi_secrets_resolver::SecretsResolver;
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use chrono::DateTime;
 use errors::{DIDAuthError, HttpStatusError, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -117,11 +116,11 @@ impl TokensType {
 /// Parses an RFC 3339 expiry into seconds since the epoch. A timestamp
 /// before 1970 is an error rather than a wrapped (far-future) value.
 fn unix_secs_from_rfc3339(field: &str, value: &str) -> Result<u64> {
-    let timestamp = DateTime::parse_from_rfc3339(value)
+    let timestamp = affinidi_time::parse_rfc3339(value)
+        .map(affinidi_time::unix_seconds)
         .map_err(|_| {
             DIDAuthError::InvalidResponse(format!("{field} is not a valid RFC 3339 timestamp"))
-        })?
-        .timestamp();
+        })?;
     u64::try_from(timestamp)
         .map_err(|_| DIDAuthError::InvalidResponse(format!("{field} is before the Unix epoch")))
 }

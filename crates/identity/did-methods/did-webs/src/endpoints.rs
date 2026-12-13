@@ -159,8 +159,35 @@ pub(crate) fn fix_version_as(
 ///
 /// Replies supersede one another by `dt`, so this has to move forward between
 /// events that address the same subject.
+/// Always microseconds and a `+00:00` offset, e.g.
+/// `2026-01-01T00:00:00.000000+00:00`, as keripy writes them.
 pub(crate) fn timestamp() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.6f+00:00")
-        .to_string()
+    keri_timestamp(affinidi_time::now())
+}
+
+/// `time` in KERI's `dt` form. A time outside years 0000-9999, or before
+/// 1970, cannot come from the clock; it is written as the Unix epoch.
+fn keri_timestamp(time: std::time::SystemTime) -> String {
+    let whole = affinidi_time::format_rfc3339_secs(time)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+    let micros = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_micros());
+    format!("{}.{micros:06}+00:00", whole.trim_end_matches('Z'))
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::keri_timestamp;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// The form keripy writes and the earlier chrono format string produced:
+    /// always six fractional digits and a `+00:00` offset.
+    #[test]
+    fn keri_dt_has_microseconds_and_a_numeric_offset() {
+        let time = UNIX_EPOCH + Duration::new(1_767_225_600, 123_456_789);
+        assert_eq!(keri_timestamp(time), "2026-01-01T00:00:00.123456+00:00");
+        let whole = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+        assert_eq!(keri_timestamp(whole), "2026-01-01T00:00:00.000000+00:00");
+    }
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.55.0] - 2026-12-13
+
+**Breaking (R3.6): moves to affinidi-tdk-common 0.10** (affinidi-data-integrity 0.11), whose types (`TDKSharedState`, `TDKProfile`, `TDKError`) appear in this crate's public API, so it moves a minor although its own code is unchanged. No change to send, receive, ack or reconnect behaviour. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176); this crate's own `chrono` use is removed in a following release, with trust-tasks and didwebvh-rs.
+
 ## [0.54.8] - 2026-12-13
 
 A sender DID the resolver cannot reach no longer gets a live message deleted

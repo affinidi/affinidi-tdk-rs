@@ -18,9 +18,9 @@
  * with version detected from the `@context` array.
  */
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use crate::context::{CREDENTIALS_V1_CONTEXT, CREDENTIALS_V2_CONTEXT, validate_contexts};
 use crate::error::{Result, VcError};
@@ -229,20 +229,21 @@ impl VerifiableCredential {
         Ok(())
     }
 
-    /// Check if the credential is currently valid based on temporal fields.
+    /// Check whether the credential is valid at `now` (normally
+    /// `affinidi_time::now()`), based on its temporal fields.
     ///
     /// Returns `Ok(())` if the credential is within its validity period,
     /// or an error if expired or not yet valid.
-    pub fn check_validity(&self, now: &DateTime<Utc>) -> Result<()> {
+    pub fn check_validity(&self, now: SystemTime) -> Result<()> {
         // Check expiration (VCDM 1.1: expirationDate, VCDM 2.0: validUntil)
         let expiry = self
             .valid_until
             .as_deref()
             .or(self.expiration_date.as_deref());
         if let Some(exp_str) = expiry {
-            let exp = DateTime::parse_from_rfc3339(exp_str)
+            let exp = affinidi_time::parse_rfc3339(exp_str)
                 .map_err(|e| VcError::InvalidDate(format!("expiry: {e}")))?;
-            if now > &exp {
+            if now > exp {
                 return Err(VcError::Expired);
             }
         }
@@ -250,9 +251,9 @@ impl VerifiableCredential {
         // Check not-before (VCDM 1.1: issuanceDate, VCDM 2.0: validFrom)
         let not_before = self.valid_from.as_deref().or(self.issuance_date.as_deref());
         if let Some(nb_str) = not_before {
-            let nb = DateTime::parse_from_rfc3339(nb_str)
+            let nb = affinidi_time::parse_rfc3339(nb_str)
                 .map_err(|e| VcError::InvalidDate(format!("not-before: {e}")))?;
-            if now < &nb {
+            if now < nb {
                 return Err(VcError::NotYetValid);
             }
         }
@@ -546,7 +547,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(vc.check_validity(&Utc::now()).is_ok());
+        assert!(vc.check_validity(SystemTime::now()).is_ok());
     }
 
     #[test]
@@ -560,7 +561,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            vc.check_validity(&Utc::now()),
+            vc.check_validity(SystemTime::now()),
             Err(VcError::Expired)
         ));
     }
@@ -575,7 +576,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            vc.check_validity(&Utc::now()),
+            vc.check_validity(SystemTime::now()),
             Err(VcError::NotYetValid)
         ));
     }
