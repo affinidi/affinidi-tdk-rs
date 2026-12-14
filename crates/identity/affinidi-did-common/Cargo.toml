@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-common"
-version = "0.6.4"
+version = "0.6.5"
 description = "Affinidi DID Library"
 edition.workspace = true
 authors.workspace = true
@@ -33,7 +33,7 @@ ml-dsa = ["affinidi-crypto/ml-dsa"]
 
 [dependencies]
 affinidi-crypto = { version = "0.5.4", path = "../../core/affinidi-crypto" }
-affinidi-encoding = { version = "0.2.3", path = "../../core/affinidi-encoding" }
+affinidi-encoding = { version = "0.2.4", path = "../../core/affinidi-encoding" }
 
 # External Crates
 base64.workspace = true

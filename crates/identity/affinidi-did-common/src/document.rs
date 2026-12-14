@@ -137,8 +137,13 @@ fn expand_verification_method(
         return Ok(vm.clone());
     };
 
-    // Resolve as did:key to get the expanded verification method
-    let did_key_string = format!("did:key:{key_multibase}");
+    // Resolve as did:key to get the expanded verification method. did:key
+    // pins the multibase header to the key type, but this key may come from
+    // a method that does not (a did:peer:2 or did:web ML-DSA key in base58btc),
+    // so it is re-encoded in the key type's own header first.
+    let (codec, key_bytes) = affinidi_encoding::decode_multikey_with_codec(key_multibase)
+        .map_err(|e| DocumentError::KeyExpansionError(format!("Invalid multibase key: {e}")))?;
+    let did_key_string = affinidi_encoding::did_key::encode(codec, &key_bytes);
     let did_key: DID = did_key_string.parse().map_err(|e| {
         DocumentError::KeyExpansionError(format!("Failed to parse as did:key: {e}"))
     })?;
@@ -156,6 +161,13 @@ fn expand_verification_method(
     let mut new_properties: HashMap<String, serde_json::Value> = HashMap::new();
     for (k, v) in &resolved_vm.property_set {
         new_properties.insert(k.clone(), v.clone());
+    }
+    // Keep the document's own key string, not the re-encoded one.
+    if vm.property_set.contains_key("publicKeyMultibase") {
+        new_properties.insert(
+            "publicKeyMultibase".to_string(),
+            serde_json::Value::String(key_multibase.to_string()),
+        );
     }
 
     Ok(VerificationMethod {

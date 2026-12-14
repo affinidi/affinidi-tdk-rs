@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // custom resolver. In production the resolver would never need
     // to be told — it'd fetch DID documents on demand.
     let mut secret = Secret::generate_ed25519(None, Some(&[9u8; 32]));
-    let pk_mb = secret.get_public_keymultibase()?;
+    let pk_mb = secret.get_public_multikey()?;
     let vm = "did:web:example.com#key-0".to_string();
     secret.id = vm.clone();
 
@@ -99,7 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn build_did_key_signer(mut s: Secret, _hint: &str) -> Result<Secret, Box<dyn std::error::Error>> {
-    let pk_mb = s.get_public_keymultibase()?;
-    s.id = format!("did:key:{pk_mb}#{pk_mb}");
+    let pk_mb = s.get_public_multikey()?;
+    s.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}"))?;
     Ok(s)
 }

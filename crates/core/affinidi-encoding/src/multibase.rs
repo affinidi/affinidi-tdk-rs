@@ -66,10 +66,13 @@ pub fn encode_base64url(bytes: &[u8]) -> String {
 /// That draft defines ML-DSA-44 and ML-DSA-65 only; ML-DSA-87 follows the
 /// same rule so that the whole ML-DSA family has one encoding. Every other
 /// key type is base58btc (`z`), as the Controlled Identifiers Multikey
-/// format specifies.
+/// format specifies, except SLH-DSA-SHA2-128s, which the `did:key` method
+/// (w3c-ccg/did-key-spec#78) also encodes base64url.
 pub fn canonical_multikey_prefix(codec: Codec) -> char {
     match codec {
-        Codec::MlDsa44Pub | Codec::MlDsa65Pub | Codec::MlDsa87Pub => BASE64URL_PREFIX,
+        Codec::MlDsa44Pub | Codec::MlDsa65Pub | Codec::MlDsa87Pub | Codec::SlhDsaSha2_128sPub => {
+            BASE64URL_PREFIX
+        }
         _ => BASE58BTC_PREFIX,
     }
 }
@@ -216,8 +219,8 @@ pub fn decode_multikey_canonical(key: &str) -> Result<(Codec, Vec<u8>), Encoding
 }
 
 /// Encode key bytes with a multicodec prefix as a Multikey in the encoding
-/// its codec requires: base64url (`u`) for an ML-DSA public key, base58btc
-/// (`z`) for everything else. See [`canonical_multikey_prefix`].
+/// its codec requires: base64url (`u`) for an ML-DSA or SLH-DSA public key,
+/// base58btc (`z`) for everything else. See [`canonical_multikey_prefix`].
 ///
 /// Use this, rather than [`encode_multikey`], to produce a Multikey that
 /// conforms to the W3C Quantum-Resistant Cryptosuites draft.
