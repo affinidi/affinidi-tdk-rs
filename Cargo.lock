@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-trust-lists"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "affinidi-time",
  "base64 0.23.1",
