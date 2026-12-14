@@ -122,7 +122,7 @@ pub fn decrypt_bound(
 /// A hybrid `alg` for a different ML-KEM parameter set than the key's is
 /// refused.
 #[cfg(feature = "post-quantum")]
-pub fn decrypt_bound_pq<K: affinidi_crypto::ml_kem::MlKemPrivate>(
+pub fn decrypt_bound_pq_for<K: affinidi_crypto::ml_kem::MlKemPrivate>(
     jwe_str: &str,
     recipient_kid: &str,
     recipient_private: &PrivateKeyAgreement,
@@ -134,6 +134,26 @@ pub fn decrypt_bound_pq<K: affinidi_crypto::ml_kem::MlKemPrivate>(
         recipient_kid,
         recipient_private,
         Some(recipient_pq),
+        sender,
+    )
+}
+
+/// [`decrypt_bound_pq_for`] with an ML-KEM-768 private key. Kept with its
+/// original signature; use [`decrypt_bound_pq_for`] for an ML-KEM-1024 key
+/// or a set chosen at run time.
+#[cfg(feature = "post-quantum")]
+pub fn decrypt_bound_pq(
+    jwe_str: &str,
+    recipient_kid: &str,
+    recipient_private: &PrivateKeyAgreement,
+    recipient_pq: &affinidi_crypto::ml_kem::MlKem768PrivateKey,
+    sender: Option<SenderKey<'_>>,
+) -> Result<DecryptedJwe, DIDCommError> {
+    decrypt_bound_pq_for(
+        jwe_str,
+        recipient_kid,
+        recipient_private,
+        recipient_pq,
         sender,
     )
 }

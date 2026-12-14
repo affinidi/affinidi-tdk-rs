@@ -64,7 +64,7 @@ pub enum ParameterSet {
 
 impl ParameterSet {
     /// Every set, strongest first: the order key negotiation prefers them in.
-    pub const ALL: [ParameterSet; 2] = [Self::MlKem1024, Self::MlKem768];
+    pub const ALL: &'static [ParameterSet] = &[Self::MlKem1024, Self::MlKem768];
 
     /// The matching [`KeyType`].
     pub fn key_type(self) -> KeyType {
@@ -101,12 +101,18 @@ impl ParameterSet {
 
     /// The set whose public-key multicodec is `codec`.
     pub fn from_public_codec(codec: u64) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.public_codec() == codec)
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|s| s.public_codec() == codec)
     }
 
     /// The set whose private-key multicodec is `codec`.
     pub fn from_private_codec(codec: u64) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.private_codec() == codec)
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|s| s.private_codec() == codec)
     }
 
     /// Encapsulation-key length (FIPS 203 Table 3).
@@ -683,7 +689,7 @@ mod tests {
 
     #[test]
     fn parameter_set_maps_codecs_and_dispatches() {
-        for set in ParameterSet::ALL {
+        for &set in ParameterSet::ALL {
             assert_eq!(
                 ParameterSet::from_public_codec(set.public_codec()),
                 Some(set)

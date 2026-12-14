@@ -341,7 +341,8 @@ pub fn recipient_ml_kem_key<'a>(
         return None;
     }
     affinidi_crypto::ml_kem::ParameterSet::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .find_map(|set| select_ml_kem_key(doc, recipient_ka_kids, set))
 }
 

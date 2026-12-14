@@ -8,7 +8,8 @@ use affinidi_crypto::ml_kem::{
 };
 use affinidi_messaging_didcomm::DIDCommError;
 use affinidi_messaging_didcomm::jwe::decrypt::{
-    SenderKey, authcrypt_sender_kid, decrypt_bound, decrypt_bound_pq, recipient_pq_kid,
+    SenderKey, authcrypt_sender_kid, decrypt_bound, decrypt_bound_pq, decrypt_bound_pq_for,
+    recipient_pq_kid,
 };
 use affinidi_messaging_didcomm::jwe::encrypt::{self, PqRecipient};
 use affinidi_messaging_didcomm::jwe::envelope::{
@@ -418,7 +419,7 @@ fn party_1024() -> Party1024 {
 
 fn bob_1024_authcrypt(alice: &Party1024, bob: &Party1024, msg: &[u8]) -> String {
     let (bp, bq) = (bob.ka.public_key(), bob.pq.public_key());
-    encrypt::authcrypt_pq(
+    encrypt::authcrypt_pq_for(
         msg,
         ALICE,
         &alice.ka,
@@ -449,7 +450,7 @@ fn mlkem1024_authcrypt_round_trip() {
     assert_eq!(Base64UrlUnpadded::decode_vec(ek).unwrap().len(), 1568);
 
     let alice_pub = alice.ka.public_key();
-    let out = decrypt_bound_pq(
+    let out = decrypt_bound_pq_for(
         &jwe,
         BOB,
         &bob.ka,
@@ -464,7 +465,7 @@ fn mlkem1024_authcrypt_round_trip() {
 
     // A run-time-typed key decrypts it too.
     let any = MlKemPrivateKey::from(bob.pq.clone());
-    let out = decrypt_bound_pq(
+    let out = decrypt_bound_pq_for(
         &jwe,
         BOB,
         &bob.ka,
@@ -481,7 +482,7 @@ fn mlkem1024_anoncrypt_round_trip_multi_recipient() {
     let carol = party_1024();
     let (bp, bq) = (bob.ka.public_key(), bob.pq.public_key());
     let (cp, cq) = (carol.ka.public_key(), carol.pq.public_key());
-    let jwe = encrypt::anoncrypt_pq(
+    let jwe = encrypt::anoncrypt_pq_for(
         b"to both",
         &[
             PqRecipient {
@@ -502,7 +503,7 @@ fn mlkem1024_anoncrypt_round_trip_multi_recipient() {
     assert_eq!(header(&jwe).alg, ALG_ANONCRYPT_PQ_1024);
     assert_eq!(authcrypt_sender_kid(&jwe).unwrap(), None);
     for (kid, p) in [(BOB, &bob), ("did:example:carol#x", &carol)] {
-        let out = decrypt_bound_pq(&jwe, kid, &p.ka, &p.pq, None).unwrap();
+        let out = decrypt_bound_pq_for(&jwe, kid, &p.ka, &p.pq, None).unwrap();
         assert_eq!(out.plaintext, b"to both");
         assert!(!out.authenticated);
         assert!(out.is_post_quantum());
@@ -530,13 +531,13 @@ fn mixed_768_and_1024_recipients_are_refused() {
             pq_public: &cq,
         },
     ];
-    let Err(err) = encrypt::anoncrypt_pq(b"mixed", &recipients) else {
+    let Err(err) = encrypt::anoncrypt_pq_for(b"mixed", &recipients) else {
         panic!("mixed ML-KEM sets encrypted")
     };
     assert!(matches!(err, DIDCommError::KeyAgreement(_)), "{err:?}");
 
     // One set through the run-time-typed key picks that set's alg.
-    let jwe = encrypt::anoncrypt_pq(b"one", &recipients[1..]).unwrap();
+    let jwe = encrypt::anoncrypt_pq_for(b"one", &recipients[1..]).unwrap();
     assert_eq!(header(&jwe).alg, ALG_ANONCRYPT_PQ_1024);
 }
 
@@ -547,7 +548,7 @@ fn a_1024_alg_never_opens_with_a_768_key_and_back() {
     let alice_pub = alice.ka.public_key();
     let jwe = bob_1024_authcrypt(&alice, &bob, b"x");
     let k768 = MlKem768PrivateKey::generate();
-    let Err(err) = decrypt_bound_pq(
+    let Err(err) = decrypt_bound_pq_for(
         &jwe,
         BOB,
         &bob.ka,
@@ -560,7 +561,7 @@ fn a_1024_alg_never_opens_with_a_768_key_and_back() {
 
     let b768 = party();
     let jwe768 = bob_pq_anoncrypt(&b768);
-    assert!(decrypt_bound_pq(&jwe768, BOB, &b768.ka, &bob.pq, None).is_err());
+    assert!(decrypt_bound_pq_for(&jwe768, BOB, &b768.ka, &bob.pq, None).is_err());
 }
 
 #[test]
@@ -578,7 +579,7 @@ fn rewriting_the_1024_alg_to_768_is_refused() {
     v["protected"] = Base64UrlUnpadded::encode_string(h.to_string().as_bytes()).into();
     let downgraded = v.to_string();
     assert!(
-        decrypt_bound_pq(
+        decrypt_bound_pq_for(
             &downgraded,
             BOB,
             &bob.ka,
@@ -602,9 +603,9 @@ fn mlkem1024_tampered_ciphertext_or_wrong_key_is_refused() {
         ct[10] ^= 1;
         h["ek"] = Base64UrlUnpadded::encode_string(&ct).into();
     });
-    assert!(decrypt_bound_pq(&flipped, BOB, &bob.ka, &bob.pq, sender).is_err());
+    assert!(decrypt_bound_pq_for(&flipped, BOB, &bob.ka, &bob.pq, sender).is_err());
     let mallory = MlKem1024PrivateKey::generate();
-    assert!(decrypt_bound_pq(&jwe, BOB, &bob.ka, &mallory, sender).is_err());
+    assert!(decrypt_bound_pq_for(&jwe, BOB, &bob.ka, &mallory, sender).is_err());
     assert!(decrypt_bound(&jwe, BOB, &bob.ka, sender).is_err());
 }
 
@@ -618,7 +619,7 @@ fn mlkem1024_envelope_size_for_one_recipient() {
 
     let b768 = party();
     let (bp, bq) = (b768.ka.public_key(), b768.pq.public_key());
-    let jwe768 = encrypt::authcrypt_pq(
+    let jwe768 = encrypt::authcrypt_pq_for(
         &msg,
         ALICE,
         &alice.ka,

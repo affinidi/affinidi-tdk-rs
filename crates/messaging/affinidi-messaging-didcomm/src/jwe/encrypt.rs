@@ -233,7 +233,7 @@ impl<K: std::fmt::Debug> std::fmt::Debug for PqRecipient<'_, K> {
 /// Recipients with different ML-KEM parameter sets are refused: the `alg`
 /// is in the shared protected header.
 #[cfg(feature = "post-quantum")]
-pub fn authcrypt_pq<K: affinidi_crypto::ml_kem::MlKemPublic>(
+pub fn authcrypt_pq_for<K: affinidi_crypto::ml_kem::MlKemPublic>(
     plaintext: &[u8],
     sender_kid: &str,
     sender_private: &PrivateKeyAgreement,
@@ -247,15 +247,40 @@ pub fn authcrypt_pq<K: affinidi_crypto::ml_kem::MlKemPublic>(
     encrypt_pq(plaintext, Some((sender_kid, sender_private)), recipients)
 }
 
-/// Encrypt for one or more recipients with hybrid post-quantum anoncrypt
-/// (`ECDH-ES+MLKEM768+A256KW` or `ECDH-ES+MLKEM1024+A256KW`). See
-/// [`authcrypt_pq`] for when to use it.
+/// [`authcrypt_pq_for`] for ML-KEM-768 recipients
+/// (`ECDH-1PU+MLKEM768+A256KW`). Kept with its original signature; use
+/// [`authcrypt_pq_for`] for ML-KEM-1024 or a set chosen at run time.
 #[cfg(feature = "post-quantum")]
-pub fn anoncrypt_pq<K: affinidi_crypto::ml_kem::MlKemPublic>(
+pub fn authcrypt_pq(
+    plaintext: &[u8],
+    sender_kid: &str,
+    sender_private: &PrivateKeyAgreement,
+    recipients: &[PqRecipient<'_>],
+) -> Result<String, DIDCommError> {
+    authcrypt_pq_for(plaintext, sender_kid, sender_private, recipients)
+}
+
+/// Encrypt for one or more recipients with hybrid post-quantum anoncrypt
+/// (`ECDH-ES+MLKEM768+A256KW` or `ECDH-ES+MLKEM1024+A256KW`), after the
+/// recipients' ML-KEM parameter set. See [`authcrypt_pq_for`] for when to
+/// use it.
+#[cfg(feature = "post-quantum")]
+pub fn anoncrypt_pq_for<K: affinidi_crypto::ml_kem::MlKemPublic>(
     plaintext: &[u8],
     recipients: &[PqRecipient<'_, K>],
 ) -> Result<String, DIDCommError> {
     encrypt_pq(plaintext, None, recipients)
+}
+
+/// [`anoncrypt_pq_for`] for ML-KEM-768 recipients
+/// (`ECDH-ES+MLKEM768+A256KW`). Kept with its original signature; use
+/// [`anoncrypt_pq_for`] for ML-KEM-1024 or a set chosen at run time.
+#[cfg(feature = "post-quantum")]
+pub fn anoncrypt_pq(
+    plaintext: &[u8],
+    recipients: &[PqRecipient<'_>],
+) -> Result<String, DIDCommError> {
+    anoncrypt_pq_for(plaintext, recipients)
 }
 
 #[cfg(feature = "post-quantum")]

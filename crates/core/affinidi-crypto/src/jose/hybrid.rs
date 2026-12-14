@@ -69,7 +69,7 @@ pub fn authcrypt_alg(set: ParameterSet) -> &'static str {
 /// The ML-KEM set and mode of a hybrid `alg`: `Some((set, true))` for
 /// authcrypt, `Some((set, false))` for anoncrypt, `None` for any other `alg`.
 pub fn parse_alg(alg: &str) -> Option<(ParameterSet, bool)> {
-    ParameterSet::ALL.into_iter().find_map(|set| {
+    ParameterSet::ALL.iter().copied().find_map(|set| {
         if alg == authcrypt_alg(set) {
             Some((set, true))
         } else if alg == anoncrypt_alg(set) {

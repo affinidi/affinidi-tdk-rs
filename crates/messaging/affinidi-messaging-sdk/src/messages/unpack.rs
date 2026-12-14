@@ -422,7 +422,9 @@ impl SharedState {
         // none and decrypts as before.
         #[cfg(feature = "post-quantum")]
         let decrypted = {
-            use affinidi_messaging_didcomm::jwe::decrypt::{decrypt_bound_pq, recipient_pq_kid};
+            use affinidi_messaging_didcomm::jwe::decrypt::{
+                decrypt_bound_pq_for, recipient_pq_kid,
+            };
             let pq_kid = recipient_pq_kid(jwe_str, &recipient_kid_str).map_err(|e| {
                 ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
             })?;
@@ -440,7 +442,7 @@ impl SharedState {
                         ));
                     }
                     let pq_private = self.ml_kem_secret(&pq_kid).await?;
-                    decrypt_bound_pq(
+                    decrypt_bound_pq_for(
                         jwe_str,
                         &recipient_kid_str,
                         &recipient_private,

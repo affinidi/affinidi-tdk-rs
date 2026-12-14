@@ -951,7 +951,7 @@ where
         let plaintext = msg
             .to_json()
             .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")))?;
-        return affinidi_messaging_didcomm::jwe::encrypt::authcrypt_pq(
+        return affinidi_messaging_didcomm::jwe::encrypt::authcrypt_pq_for(
             &plaintext,
             sender_kid,
             sender_private,
@@ -1815,7 +1815,7 @@ mod tests {
         use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
         use affinidi_crypto::ml_kem::MlKem1024PrivateKey;
         use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
-        use affinidi_messaging_didcomm::jwe::decrypt::{SenderKey, decrypt_bound_pq};
+        use affinidi_messaging_didcomm::jwe::decrypt::{SenderKey, decrypt_bound_pq_for};
         use affinidi_messaging_didcomm::jwe::envelope::{ALG_AUTHCRYPT_PQ_1024, Jwe};
         use affinidi_secrets_resolver::{SimpleSecretsResolver, secrets::Secret};
 
@@ -1916,7 +1916,7 @@ mod tests {
         assert_eq!(alg(&hybrid), ALG_AUTHCRYPT_PQ_1024);
         let alice_pub = alice_pq_ka.public_key();
         let sender_kid = format!("{alice_pq}#x");
-        let out = decrypt_bound_pq(
+        let out = decrypt_bound_pq_for(
             &hybrid,
             &format!("{pq_service}#x"),
             &service_ka,

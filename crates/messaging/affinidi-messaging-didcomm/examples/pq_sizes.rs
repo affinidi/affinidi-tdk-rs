@@ -64,12 +64,12 @@ fn main() {
             (
                 "anoncrypt",
                 "pq-hybrid",
-                encrypt::anoncrypt_pq(&msg, &hy).unwrap().len(),
+                encrypt::anoncrypt_pq_for(&msg, &hy).unwrap().len(),
             ),
             (
                 "anoncrypt",
                 "pq-hybrid-1024",
-                encrypt::anoncrypt_pq(&msg, &hy1024).unwrap().len(),
+                encrypt::anoncrypt_pq_for(&msg, &hy1024).unwrap().len(),
             ),
             (
                 "authcrypt",
@@ -81,14 +81,14 @@ fn main() {
             (
                 "authcrypt",
                 "pq-hybrid",
-                encrypt::authcrypt_pq(&msg, "did:example:alice#x25519", &sender, &hy)
+                encrypt::authcrypt_pq_for(&msg, "did:example:alice#x25519", &sender, &hy)
                     .unwrap()
                     .len(),
             ),
             (
                 "authcrypt",
                 "pq-hybrid-1024",
-                encrypt::authcrypt_pq(&msg, "did:example:alice#x25519", &sender, &hy1024)
+                encrypt::authcrypt_pq_for(&msg, "did:example:alice#x25519", &sender, &hy1024)
                     .unwrap()
                     .len(),
             ),

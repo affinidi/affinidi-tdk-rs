@@ -15,9 +15,13 @@ Hybrid post-quantum DIDComm with ML-KEM-1024 when the recipient publishes it
 - Mediator authentication (via affinidi-did-authentication 0.6.1) follows
   the same rule: hybrid only when both the mediator's and this client's DID
   documents opt in, so a client that never opted in keeps authenticating
-  classically.
+  classically. **Behaviour change:** the default `post-quantum` feature now
+  also turns this on for ML-KEM-768, not only 1024. A mediator whose DID
+  document advertises `didcomm/v2;env=pq-hybrid` must be built with its own
+  `post-quantum` feature, or opted-in clients fail to authenticate.
 - Requires affinidi-messaging-didcomm 0.17.3, affinidi-did-common 0.6.4,
-  affinidi-crypto 0.5.4, affinidi-secrets-resolver 0.7.4.
+  affinidi-crypto 0.5.4, affinidi-secrets-resolver 0.7.4,
+  affinidi-did-authentication 0.6.1.
 
 ## [0.55.1] - 2026-12-13
 

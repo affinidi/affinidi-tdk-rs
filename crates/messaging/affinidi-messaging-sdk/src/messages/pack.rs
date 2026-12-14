@@ -141,7 +141,7 @@ impl SharedState {
                     #[cfg(feature = "post-quantum")]
                     Some((pq_kid, pq_pub)) => {
                         debug!("pack_encrypted: hybrid post-quantum authcrypt to {pq_kid}");
-                        affinidi_messaging_didcomm::jwe::encrypt::authcrypt_pq(
+                        affinidi_messaging_didcomm::jwe::encrypt::authcrypt_pq_for(
                             &message.to_json().map_err(|e| {
                                 ATMError::DidcommError("SDK".to_string(), e.to_string())
                             })?,
@@ -196,7 +196,7 @@ impl SharedState {
                     #[cfg(feature = "post-quantum")]
                     Some((pq_kid, pq_pub)) => {
                         debug!("pack_encrypted: hybrid post-quantum anoncrypt to {pq_kid}");
-                        affinidi_messaging_didcomm::jwe::encrypt::anoncrypt_pq(
+                        affinidi_messaging_didcomm::jwe::encrypt::anoncrypt_pq_for(
                             &message.to_json().map_err(|e| {
                                 ATMError::DidcommError("SDK".to_string(), e.to_string())
                             })?,
