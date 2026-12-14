@@ -1,5 +1,21 @@
 # Affinidi DID Authentication
 
+## [0.6.1] - 2026-12-13
+
+Hybrid post-quantum authcrypt for the authentication exchange, behind a new `post-quantum` feature
+
+- **Added: feature `post-quantum` (off by default; affinidi-messaging-sdk's
+  `post-quantum` turns it on).** When both the service's and the client's
+  DID documents list an ML-KEM key in `keyAgreement` and the
+  `didcomm/v2;env=pq-hybrid` accept profile, the authentication message is
+  packed `ECDH-1PU+MLKEM1024+A256KW` (or the 768 alg for the service's 768
+  key). Otherwise it stays standard DIDComm v2.1, as before: a client that
+  never opted in keeps authenticating classically, so it still works
+  against mediators that do not accept hybrid envelopes on
+  `/authenticate`.
+- Requires affinidi-messaging-didcomm 0.17.3, affinidi-did-common 0.6.4 and
+  affinidi-crypto 0.5.4.
+
 ## [0.6.0] - 2026-12-13
 
 **Breaking (R3.6): moves to affinidi-did-resolver-cache-sdk 0.11** (#1176), whose `DIDCacheClient` appears in this crate's public API (`authenticate` and the other DID-auth calls take `&DIDCacheClient`).

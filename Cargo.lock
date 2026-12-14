@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-authentication"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.2"
+version = "0.17.3"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.55.1"
+version = "0.55.2"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",

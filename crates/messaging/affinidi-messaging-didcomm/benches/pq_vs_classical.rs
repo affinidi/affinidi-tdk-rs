@@ -13,7 +13,7 @@
 
 use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement, PublicKeyAgreement};
 use affinidi_crypto::ml_kem::{MlKem768PrivateKey, MlKem768PublicKey};
-use affinidi_messaging_didcomm::jwe::decrypt::{SenderKey, decrypt_bound, decrypt_bound_pq};
+use affinidi_messaging_didcomm::jwe::decrypt::{SenderKey, decrypt_bound, decrypt_bound_pq_for};
 use affinidi_messaging_didcomm::jwe::encrypt::{self, PqRecipient};
 use affinidi_messaging_didcomm::jws::sign;
 use affinidi_messaging_didcomm::jws::verify::{
@@ -92,15 +92,17 @@ fn bench_encryption(c: &mut Criterion) {
             b.iter(|| encrypt::anoncrypt(black_box(&msg), &cl).unwrap())
         });
         g.bench_function(BenchmarkId::new("pack", "pq-hybrid"), |b| {
-            b.iter(|| encrypt::anoncrypt_pq(black_box(&msg), &pq).unwrap())
+            b.iter(|| encrypt::anoncrypt_pq_for(black_box(&msg), &pq).unwrap())
         });
         let cl_jwe = encrypt::anoncrypt(&msg, &cl).unwrap();
-        let pq_jwe = encrypt::anoncrypt_pq(&msg, &pq).unwrap();
+        let pq_jwe = encrypt::anoncrypt_pq_for(&msg, &pq).unwrap();
         g.bench_function(BenchmarkId::new("unpack", "classical"), |b| {
             b.iter(|| decrypt_bound(black_box(&cl_jwe), &r0.kid, &r0.ka, None).unwrap())
         });
         g.bench_function(BenchmarkId::new("unpack", "pq-hybrid"), |b| {
-            b.iter(|| decrypt_bound_pq(black_box(&pq_jwe), &r0.kid, &r0.ka, &r0.pq, None).unwrap())
+            b.iter(|| {
+                decrypt_bound_pq_for(black_box(&pq_jwe), &r0.kid, &r0.ka, &r0.pq, None).unwrap()
+            })
         });
         g.finish();
 
@@ -109,16 +111,18 @@ fn bench_encryption(c: &mut Criterion) {
             b.iter(|| encrypt::authcrypt(black_box(&msg), SENDER, &sender, &cl).unwrap())
         });
         g.bench_function(BenchmarkId::new("pack", "pq-hybrid"), |b| {
-            b.iter(|| encrypt::authcrypt_pq(black_box(&msg), SENDER, &sender, &pq).unwrap())
+            b.iter(|| encrypt::authcrypt_pq_for(black_box(&msg), SENDER, &sender, &pq).unwrap())
         });
         let cl_jwe = encrypt::authcrypt(&msg, SENDER, &sender, &cl).unwrap();
-        let pq_jwe = encrypt::authcrypt_pq(&msg, SENDER, &sender, &pq).unwrap();
+        let pq_jwe = encrypt::authcrypt_pq_for(&msg, SENDER, &sender, &pq).unwrap();
         let sk = Some(SenderKey::new(SENDER, &sender_pub));
         g.bench_function(BenchmarkId::new("unpack", "classical"), |b| {
             b.iter(|| decrypt_bound(black_box(&cl_jwe), &r0.kid, &r0.ka, sk).unwrap())
         });
         g.bench_function(BenchmarkId::new("unpack", "pq-hybrid"), |b| {
-            b.iter(|| decrypt_bound_pq(black_box(&pq_jwe), &r0.kid, &r0.ka, &r0.pq, sk).unwrap())
+            b.iter(|| {
+                decrypt_bound_pq_for(black_box(&pq_jwe), &r0.kid, &r0.ka, &r0.pq, sk).unwrap()
+            })
         });
         g.finish();
     }

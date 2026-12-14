@@ -1,5 +1,33 @@
 # Affinidi Crypto Changelog
 
+## [0.5.4] - 2026-12-13
+
+ML-KEM-1024 key encapsulation and its hybrid JOSE key derivation, behind `ml-kem`
+
+- **Added: `ml_kem::MlKem1024PublicKey` / `MlKem1024PrivateKey` and
+  `generate_ml_kem_1024`**, the same API as the ML-KEM-768 types: keys from
+  the 64-byte seed `d ‖ z`, load and export of the 3168-byte expanded
+  decapsulation key (`mlkem-1024-priv`), 1568-byte public keys validated on
+  decode, 1568-byte ciphertexts. A known-answer test pins the seed-to-key
+  derivation against an independent FIPS 203 implementation.
+- **Added: `ml_kem::ParameterSet`** (`#[non_exhaustive]`: `MlKem768`,
+  `MlKem1024`; `ALL` lists 1024 first), mapping to `KeyType`, the multicodecs
+  and the key and ciphertext lengths; the sealed `MlKemPublic` /
+  `MlKemPrivate` traits; and the `MlKemPublicKey` / `MlKemPrivateKey` enums for
+  a key whose set is known only at run time.
+- **Hardening: every hybrid KEK derivation (`derive_*_pq` and `*_pq_for`)
+  refuses an ML-KEM ciphertext whose length is wrong for the parameter set**,
+  instead of relying on an earlier `decapsulate` to have checked it.
+- **Added: `KeyType::MlKem1024`** (`"ML-KEM-1024"`), with
+  `key_agreement_curve() == None`, as for ML-KEM-768.
+- **Added: `jose::hybrid::ALG_ANONCRYPT_PQ_1024`
+  (`ECDH-ES+MLKEM1024+A256KW`) and `ALG_AUTHCRYPT_PQ_1024`
+  (`ECDH-1PU+MLKEM1024+A256KW`)**, `anoncrypt_alg` / `authcrypt_alg` /
+  `parse_alg`, and `derive_*_pq_for` functions that take the parameter set.
+  The `alg` is the Concat KDF AlgorithmID, so a 1024 KEK never equals a 768
+  one. The existing ML-KEM-768 functions and constants are unchanged.
+- Requires affinidi-encoding 0.2.3.
+
 ## [0.5.3] - 2026-12-12
 
 Require p521 0.14.1 or later (RUSTSEC-2026-0662)

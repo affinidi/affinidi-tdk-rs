@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.55.2] - 2026-12-13
+
+Hybrid post-quantum DIDComm with ML-KEM-1024 when the recipient publishes it
+
+- **`pack_encrypted` prefers ML-KEM-1024 over ML-KEM-768.** When the
+  recipient's DID document opts in to hybrid post-quantum DIDComm, the
+  envelope uses its strongest ML-KEM key: `ECDH-1PU+MLKEM1024+A256KW` /
+  `ECDH-ES+MLKEM1024+A256KW` for a 1024 key, the 768 algs otherwise. No API
+  change. Authcrypt still needs the sender's document to opt in too (with
+  either set); a classical peer still gets standard DIDComm v2.1.
+- `unpack` opens 1024 envelopes with a local ML-KEM-1024 secret and reports
+  `post_quantum: true` for them.
+- Mediator authentication (via affinidi-did-authentication 0.6.1) follows
+  the same rule: hybrid only when both the mediator's and this client's DID
+  documents opt in, so a client that never opted in keeps authenticating
+  classically. **Behaviour change:** the default `post-quantum` feature now
+  also turns this on for ML-KEM-768, not only 1024. A mediator whose DID
+  document advertises `didcomm/v2;env=pq-hybrid` must be built with its own
+  `post-quantum` feature, or opted-in clients fail to authenticate.
+- Requires affinidi-messaging-didcomm 0.17.3, affinidi-did-common 0.6.4,
+  affinidi-crypto 0.5.4, affinidi-secrets-resolver 0.7.4,
+  affinidi-did-authentication 0.6.1.
+
 ## [0.55.1] - 2026-12-13
 
 - **Fixed: 0.55.0 could fail to compile in a project whose lockfile already held trust-tasks-proof 0.47 on affinidi-did-resolver-cache-sdk 0.10.** trust-tasks-proof 0.47 accepted both resolver-cache 0.10 and 0.11, so cargo could keep it on 0.10 beside this crate's 0.11, and `protocols::mux` then passed a 0.11 `DIDCacheClient` where 0.10's was expected. This release requires trust-tasks-proof 0.48, which requires affinidi-data-integrity 0.11 and resolver-cache 0.11 only (trustoverip/dtgwg-trust-tasks-tf#1559). trust-tasks-proof's types are not in this crate's public API, so this is not a breaking change. No behaviour change.

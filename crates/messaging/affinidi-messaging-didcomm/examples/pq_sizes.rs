@@ -6,7 +6,7 @@
 //! the same ~1 KiB basicmessage, for 1 and 5 recipients.
 
 use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
-use affinidi_crypto::ml_kem::MlKem768PrivateKey;
+use affinidi_crypto::ml_kem::{MlKem768PrivateKey, MlKem1024PrivateKey};
 use affinidi_messaging_didcomm::jwe::encrypt::{self, PqRecipient};
 use affinidi_messaging_didcomm::jws::sign;
 use affinidi_messaging_didcomm::message::Message;
@@ -30,6 +30,9 @@ fn main() {
         let pq: Vec<_> = (0..n)
             .map(|_| MlKem768PrivateKey::generate().public_key())
             .collect();
+        let pq1024: Vec<_> = (0..n)
+            .map(|_| MlKem1024PrivateKey::generate().public_key())
+            .collect();
         let kids: Vec<_> = (0..n).map(|i| format!("did:example:r{i}#x25519")).collect();
         let pq_kids: Vec<_> = (0..n)
             .map(|i| format!("did:example:r{i}#mlkem768"))
@@ -43,6 +46,14 @@ fn main() {
                 pq_public: &pq[i],
             })
             .collect();
+        let hy1024: Vec<_> = (0..n)
+            .map(|i| PqRecipient {
+                kid: &kids[i],
+                public: &ka[i],
+                pq_kid: &pq_kids[i],
+                pq_public: &pq1024[i],
+            })
+            .collect();
 
         let sizes = [
             (
@@ -53,7 +64,12 @@ fn main() {
             (
                 "anoncrypt",
                 "pq-hybrid",
-                encrypt::anoncrypt_pq(&msg, &hy).unwrap().len(),
+                encrypt::anoncrypt_pq_for(&msg, &hy).unwrap().len(),
+            ),
+            (
+                "anoncrypt",
+                "pq-hybrid-1024",
+                encrypt::anoncrypt_pq_for(&msg, &hy1024).unwrap().len(),
             ),
             (
                 "authcrypt",
@@ -65,7 +81,14 @@ fn main() {
             (
                 "authcrypt",
                 "pq-hybrid",
-                encrypt::authcrypt_pq(&msg, "did:example:alice#x25519", &sender, &hy)
+                encrypt::authcrypt_pq_for(&msg, "did:example:alice#x25519", &sender, &hy)
+                    .unwrap()
+                    .len(),
+            ),
+            (
+                "authcrypt",
+                "pq-hybrid-1024",
+                encrypt::authcrypt_pq_for(&msg, "did:example:alice#x25519", &sender, &hy1024)
                     .unwrap()
                     .len(),
             ),

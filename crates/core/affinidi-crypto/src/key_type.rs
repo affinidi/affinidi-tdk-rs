@@ -51,6 +51,10 @@ pub enum KeyType {
     /// hybrid envelope uses it, beside a classical key-agreement key.
     #[cfg(feature = "ml-kem")]
     MlKem768,
+    /// ML-KEM-1024 (FIPS 203) — the CNSA 2.0 parameter set. Same role as
+    /// [`KeyType::MlKem768`].
+    #[cfg(feature = "ml-kem")]
+    MlKem1024,
 }
 
 impl TryFrom<&str> for KeyType {
@@ -75,6 +79,8 @@ impl TryFrom<&str> for KeyType {
             "SLH-DSA-SHA2-128s" => Ok(KeyType::SlhDsaSha2_128s),
             #[cfg(feature = "ml-kem")]
             "ML-KEM-768" => Ok(KeyType::MlKem768),
+            #[cfg(feature = "ml-kem")]
+            "ML-KEM-1024" => Ok(KeyType::MlKem1024),
             _ => Err(CryptoError::UnsupportedKeyType(value.to_string())),
         }
     }
@@ -100,6 +106,8 @@ impl fmt::Display for KeyType {
             KeyType::SlhDsaSha2_128s => write!(f, "SLH-DSA-SHA2-128s"),
             #[cfg(feature = "ml-kem")]
             KeyType::MlKem768 => write!(f, "ML-KEM-768"),
+            #[cfg(feature = "ml-kem")]
+            KeyType::MlKem1024 => write!(f, "ML-KEM-1024"),
             KeyType::Unknown => write!(f, "Unknown"),
         }
     }
@@ -143,7 +151,7 @@ impl KeyType {
             KeyType::SlhDsaSha2_128s => None,
             // A KEM, not an ECDH curve: only the hybrid envelope uses it.
             #[cfg(feature = "ml-kem")]
-            KeyType::MlKem768 => None,
+            KeyType::MlKem768 | KeyType::MlKem1024 => None,
         }
     }
 }

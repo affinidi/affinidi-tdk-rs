@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.17.3] - 2026-12-13
+
+Hybrid envelopes with ML-KEM-1024, the CNSA 2.0 parameter set, beside ML-KEM-768
+
+- **Added (feature `post-quantum`): `ECDH-1PU+MLKEM1024+A256KW` and
+  `ECDH-ES+MLKEM1024+A256KW`, `ALG_AUTHCRYPT_PQ_1024`, `ALG_ANONCRYPT_PQ_1024`.**
+  The alg is in the KDF input, as for 768.
+- **Added: `authcrypt_pq_for`, `anoncrypt_pq_for` and `decrypt_bound_pq_for`,**
+  generic over the ML-KEM key (`MlKem768*`, `MlKem1024*` or the run-time
+  `MlKem*Key`). `authcrypt_pq`, `anoncrypt_pq` and `decrypt_bound_pq` keep
+  their 0.17.2 signatures and stay ML-KEM-768 only. `PqRecipient` gains a
+  key type parameter that defaults to the 768 key, so existing callers
+  compile unchanged. The recipients' parameter set picks the alg; mixing 768
+  and 1024 recipients in one envelope is refused.
+- Decryption takes the parameter set from the alg and refuses a key of the
+  other set before any decapsulation (no alg confusion).
+- `is_post_quantum` and `authcrypt_sender_kid` recognise the 1024 algs.
+- A 1 KiB authcrypt to one recipient is 4,437 bytes with 1024 against
+  3,796 with 768 (`examples/pq_sizes.rs`).
+- Requires affinidi-crypto 0.5.4.
+
 ## [0.17.2] - 2026-12-11
 
 ML-DSA-44 and ML-DSA-87 JWS signatures beside ML-DSA-65, the parameter set fixed by the key
