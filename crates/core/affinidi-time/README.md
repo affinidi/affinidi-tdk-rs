@@ -33,6 +33,10 @@ affinidi-time = "0.1"
 - `serde_rfc3339` / `serde_rfc3339_option`: `#[serde(with = ...)]` modules for
   `SystemTime` fields.
 - `unix_seconds` / `from_unix_seconds`.
+- `format_http_date` / `parse_http_date` / `parse_http_date_lenient`: RFC 9110
+  HTTP-date (`Sun, 06 Nov 1994 08:49:37 GMT`) to and from `SystemTime`. The
+  formatter and the default reader use IMF-fixdate only; the lenient reader
+  also accepts the obsolete RFC 850 and asctime forms.
 
 ```rust
 use affinidi_time::Rfc3339Timestamp;

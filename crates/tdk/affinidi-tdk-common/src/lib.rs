@@ -275,6 +275,41 @@ fn user_agent() -> String {
     )
 }
 
+/// Make every TLS client in this process offer ML-KEM-1024 first, for servers
+/// that follow CNSA 2.0. The other groups stay as fallback, in rustls's
+/// default order, so servers without ML-KEM-1024 still connect, but the first
+/// handshake with each costs one extra round trip (rustls then remembers the
+/// group per server).
+///
+/// Call it once at program start, before any client is built. It installs the
+/// process-wide rustls crypto provider, which this crate's clients, `reqwest`,
+/// the websocket connector and any rustls server in the process all read.
+///
+/// Roll out clients first, servers to a CNSA 2.0 policy second: a server
+/// switched first leaves unchanged clients on a classical group.
+///
+/// # Errors
+///
+/// [`TDKError::Config`] if a provider is already installed: building any
+/// client of this crate installs the default one, and only the first
+/// installation takes effect.
+pub fn install_cnsa2_tls_provider() -> Result<(), TDKError> {
+    cnsa2_tls_provider().install_default().map_err(|_| {
+        TDKError::Config(
+            "a rustls crypto provider is already installed; call \
+             install_cnsa2_tls_provider before any TLS client is built"
+                .to_string(),
+        )
+    })
+}
+
+fn cnsa2_tls_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let mut provider = default_provider();
+    provider.kx_groups.insert(0, kx_group::MLKEM1024);
+    provider
+}
+
 /// The rustls configuration both client constructors share: the platform
 /// verifier, plus `extra_roots` where the platform allows it.
 fn platform_tls_config(extra_roots: &[CertificateDer<'static>]) -> Result<ClientConfig, TDKError> {
@@ -555,6 +590,21 @@ impl TDKSharedState {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn cnsa2_provider_offers_ml_kem_1024_before_the_default_groups() {
+        use rustls::NamedGroup;
+
+        let names = |p: rustls::crypto::CryptoProvider| -> Vec<NamedGroup> {
+            p.kx_groups.iter().map(|g| g.name()).collect()
+        };
+        let defaults = names(rustls::crypto::aws_lc_rs::default_provider());
+        assert!(!defaults.contains(&NamedGroup::MLKEM1024));
+        assert_eq!(
+            names(cnsa2_tls_provider()),
+            [vec![NamedGroup::MLKEM1024], defaults].concat()
+        );
+    }
 
     /// Serve one canned HTTP response on a loopback port; returns its URL.
     fn serve_once(response: &'static str) -> String {

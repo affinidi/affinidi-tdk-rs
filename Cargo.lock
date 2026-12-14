@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk-common"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-authentication",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-time"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "js-sys",
  "serde",

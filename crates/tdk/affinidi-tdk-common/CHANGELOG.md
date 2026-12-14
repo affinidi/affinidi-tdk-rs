@@ -1,5 +1,24 @@
 # Changelog — `affinidi-tdk-common`
 
+## [0.10.1] - 2026-12-14
+
+`install_cnsa2_tls_provider()`: opt-in ML-KEM-1024 key exchange for TLS
+
+- New `install_cnsa2_tls_provider()`. Called once at program start, it makes
+  every TLS client in the process (this crate's HTTP clients, `reqwest` and
+  the websocket connector) offer the `MLKEM1024` group first, so a server
+  with a CNSA 2.0 policy negotiates ML-KEM-1024 instead of falling back to
+  classical P-384. The default groups stay as fallback. The provider is
+  process-wide, so a rustls server in the same process gets the same order.
+- Nothing changes for a program that does not call it.
+- It returns an error when a rustls crypto provider is already installed,
+  which building any client of this crate does: call it first.
+- The first handshake with a server that lacks ML-KEM-1024 (hybrid or
+  classical) takes one extra round trip, because a key share is sent for the
+  first group only; rustls then remembers the group for that server.
+- Requires rustls 0.23.37 or later, the first release with the ML-KEM-1024
+  key-exchange group.
+
 ## [0.10.0] - 2026-12-13
 
 **Breaking (R3.6): moves to affinidi-data-integrity 0.11, affinidi-did-resolver-cache-sdk 0.11 and affinidi-did-authentication 0.6**, whose `DataIntegrityError`, `DIDCacheClient` / `DIDCacheConfig` and DID-auth types appear in this crate's public API, so it moves a minor although its own code is unchanged. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176): affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together.
