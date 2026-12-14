@@ -90,10 +90,20 @@ fn joined(parts: &[&[u8]]) -> Zeroizing<Vec<u8>> {
     z
 }
 
-fn binding(mlkem_ct: &[u8], cc_tag: &[u8]) -> Vec<u8> {
+/// The KDF's SuppPrivInfo: `SHA-256(mlkem_ct) || cc_tag`. Refuses a
+/// ciphertext of the wrong length for `set`, so this does not depend on the
+/// caller having decapsulated (which checks the same) first.
+fn binding(set: ParameterSet, mlkem_ct: &[u8], cc_tag: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    if mlkem_ct.len() != set.ciphertext_len() {
+        return Err(CryptoError::KeyAgreement(format!(
+            "{set} ciphertext must be {} bytes, got {}",
+            set.ciphertext_len(),
+            mlkem_ct.len()
+        )));
+    }
     let mut out = Sha256::digest(mlkem_ct).to_vec();
     out.extend_from_slice(cc_tag);
-    out
+    Ok(out)
 }
 
 fn kek_256(kek: Zeroizing<Vec<u8>>) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
@@ -142,7 +152,7 @@ pub fn derive_sender_key_es_pq_for(
         apu,
         apv,
         256,
-        &binding(mlkem_ct, &[]),
+        &binding(set, mlkem_ct, &[])?,
     )?)
 }
 
@@ -184,7 +194,7 @@ pub fn derive_recipient_key_es_pq_for(
         apu,
         apv,
         256,
-        &binding(mlkem_ct, &[]),
+        &binding(set, mlkem_ct, &[])?,
     )?)
 }
 
@@ -235,7 +245,7 @@ pub fn derive_sender_key_1pu_pq_for(
         apu,
         apv,
         256,
-        &binding(mlkem_ct, cc_tag),
+        &binding(set, mlkem_ct, cc_tag)?,
     )?)
 }
 
@@ -286,7 +296,7 @@ pub fn derive_recipient_key_1pu_pq_for(
         apu,
         apv,
         256,
-        &binding(mlkem_ct, cc_tag),
+        &binding(set, mlkem_ct, cc_tag)?,
     )?)
 }
 
@@ -295,6 +305,63 @@ mod tests {
     use super::*;
     use crate::jose::key_agreement::Curve;
     use crate::ml_kem::{MlKem768PrivateKey, MlKem1024PrivateKey};
+
+    /// Every KEK derivation refuses a ciphertext of the wrong length for its
+    /// set, without relying on an earlier decapsulation to have checked it.
+    #[test]
+    fn kek_derivation_refuses_a_ciphertext_of_the_wrong_length() {
+        let sender = PrivateKeyAgreement::generate(Curve::X25519);
+        let recipient = PrivateKeyAgreement::generate(Curve::X25519);
+        let eph = EphemeralKeyPair::generate(Curve::X25519);
+        let (ct1024, k) = MlKem1024PrivateKey::generate().public_key().encapsulate();
+        let (ct768, _) = MlKem768PrivateKey::generate().public_key().encapsulate();
+        let truncated = &ct1024[..ct1024.len() - 1];
+        let r = recipient.public_key();
+        let s = sender.public_key();
+        for (set, ct) in [
+            (ParameterSet::MlKem768, &ct1024[..]),
+            (ParameterSet::MlKem1024, &ct768[..]),
+            (ParameterSet::MlKem1024, truncated),
+            (ParameterSet::MlKem1024, &[][..]),
+        ] {
+            assert!(derive_sender_key_es_pq_for(set, &eph, &r, &k, ct, b"", b"apv").is_err());
+            assert!(
+                derive_recipient_key_es_pq_for(set, &recipient, &eph.public, &k, ct, b"", b"apv")
+                    .is_err()
+            );
+            assert!(
+                derive_sender_key_1pu_pq_for(set, &eph, &sender, &r, &k, ct, b"apu", b"apv", b"t")
+                    .is_err()
+            );
+            assert!(
+                derive_recipient_key_1pu_pq_for(
+                    set,
+                    &recipient,
+                    &s,
+                    &eph.public,
+                    &k,
+                    ct,
+                    b"apu",
+                    b"apv",
+                    b"t"
+                )
+                .is_err()
+            );
+        }
+        // The right length for the set is accepted.
+        assert!(
+            derive_sender_key_es_pq_for(
+                ParameterSet::MlKem1024,
+                &eph,
+                &r,
+                &k,
+                &ct1024,
+                b"",
+                b"apv"
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn anoncrypt_sender_and_recipient_agree() {
@@ -405,9 +472,8 @@ mod tests {
                 b"apv",
                 b"tag",
             )
-            .unwrap()
         };
-        let send = derive(ParameterSet::MlKem1024);
+        let send = derive(ParameterSet::MlKem1024).unwrap();
         let k2 = pq.decapsulate(&ct).unwrap();
         let recv = derive_recipient_key_1pu_pq_for(
             ParameterSet::MlKem1024,
@@ -422,8 +488,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*send, *recv);
-        // The alg is the KDF AlgorithmID: the same inputs under 768 differ.
-        assert_ne!(*send, *derive(ParameterSet::MlKem768));
+        // A 1024 ciphertext cannot be derived under 768 at all (wrong length);
+        // the alg is also the KDF AlgorithmID, which the envelope tests cover.
+        assert!(derive(ParameterSet::MlKem768).is_err());
     }
 
     #[test]

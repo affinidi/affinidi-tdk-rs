@@ -15,6 +15,9 @@ ML-KEM-1024 key encapsulation and its hybrid JOSE key derivation, behind `ml-kem
   and the key and ciphertext lengths; the sealed `MlKemPublic` /
   `MlKemPrivate` traits; and the `MlKemPublicKey` / `MlKemPrivateKey` enums for
   a key whose set is known only at run time.
+- **Hardening: every hybrid KEK derivation (`derive_*_pq` and `*_pq_for`)
+  refuses an ML-KEM ciphertext whose length is wrong for the parameter set**,
+  instead of relying on an earlier `decapsulate` to have checked it.
 - **Added: `KeyType::MlKem1024`** (`"ML-KEM-1024"`), with
   `key_agreement_curve() == None`, as for ML-KEM-768.
 - **Added: `jose::hybrid::ALG_ANONCRYPT_PQ_1024`
