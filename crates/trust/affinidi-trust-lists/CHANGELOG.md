@@ -1,5 +1,11 @@
 # Affinidi Trust Lists Changelog
 
+## [0.3.1] - 2026-12-14
+
+Test-only fix. No API or behaviour change.
+
+- x509 tests generate P-256 keys explicitly: rcgen 0.14.12 changed `KeyPair::generate()` to P-384, which broke the SHA-1 rejection test fixture (#1252).
+
 ## [0.3.0] - 2026-12-13
 
 No `chrono` type in the public API. Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543) from the Affinidi public APIs (#1176): instants are `std::time::SystemTime`, spans `std::time::Duration`, and RFC 3339 text goes through `affinidi-time`.

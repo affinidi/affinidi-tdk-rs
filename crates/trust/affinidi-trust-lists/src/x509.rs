@@ -447,11 +447,17 @@ mod tests {
     use crate::{ServiceStatus, ServiceType};
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, CustomExtension, DnType, IsCa,
-        KeyPair, KeyUsagePurpose,
+        KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     };
     use std::time::{Duration, SystemTime};
 
     const ANCHOR_TYPES: &[ServiceType] = &[ServiceType::CaQc];
+
+    /// Pins test keys to P-256: `relabel_as_sha1` rewrites the ECDSA-SHA256
+    /// OID, and rcgen 0.14.12 moved `KeyPair::generate()` to P-384.
+    fn test_key() -> std::result::Result<KeyPair, rcgen::Error> {
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+    }
 
     fn fixture_cert() -> Vec<u8> {
         include_bytes!("../tests/fixtures/test_cert.der").to_vec()
@@ -475,14 +481,14 @@ mod tests {
     fn root(name: &str) -> CertifiedIssuer<'static, KeyPair> {
         CertifiedIssuer::self_signed(
             ca_params(name, BasicConstraints::Unconstrained),
-            KeyPair::generate().unwrap(),
+            test_key().unwrap(),
         )
         .unwrap()
     }
 
     fn leaf_signed_by(name: &str, issuer: &CertifiedIssuer<'_, KeyPair>) -> Vec<u8> {
         leaf_params(name)
-            .signed_by(&KeyPair::generate().unwrap(), issuer)
+            .signed_by(&test_key().unwrap(), issuer)
             .unwrap()
             .der()
             .to_vec()
@@ -601,7 +607,7 @@ mod tests {
         let iaca = root("Test IACA");
         let intermediate = CertifiedIssuer::signed_by(
             ca_params("Intermediate", BasicConstraints::Constrained(0)),
-            KeyPair::generate().unwrap(),
+            test_key().unwrap(),
             &iaca,
         )
         .unwrap();
@@ -620,12 +626,9 @@ mod tests {
     #[test]
     fn issuer_without_ca_flag_is_rejected() {
         let iaca = root("Test IACA");
-        let not_ca = CertifiedIssuer::signed_by(
-            leaf_params("Not A CA"),
-            KeyPair::generate().unwrap(),
-            &iaca,
-        )
-        .unwrap();
+        let not_ca =
+            CertifiedIssuer::signed_by(leaf_params("Not A CA"), test_key().unwrap(), &iaca)
+                .unwrap();
         let leaf = leaf_signed_by("Document Signer", &not_ca);
         let registry = registry_with(iaca.der());
 
@@ -639,12 +642,12 @@ mod tests {
     fn path_length_constraint_is_honoured() {
         let iaca = CertifiedIssuer::self_signed(
             ca_params("Test IACA", BasicConstraints::Constrained(0)),
-            KeyPair::generate().unwrap(),
+            test_key().unwrap(),
         )
         .unwrap();
         let intermediate = CertifiedIssuer::signed_by(
             ca_params("Intermediate", BasicConstraints::Unconstrained),
-            KeyPair::generate().unwrap(),
+            test_key().unwrap(),
             &iaca,
         )
         .unwrap();
@@ -724,7 +727,7 @@ mod tests {
     fn issuer_key_usage_without_cert_signing_is_rejected() {
         let mut params = ca_params("Test IACA", BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        let iaca = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let iaca = CertifiedIssuer::self_signed(params, test_key().unwrap()).unwrap();
         let leaf = leaf_signed_by("Document Signer", &iaca);
         let registry = registry_with(iaca.der());
 
@@ -746,7 +749,7 @@ mod tests {
         extension.set_criticality(true);
         params.custom_extensions = vec![extension];
         let leaf = params
-            .signed_by(&KeyPair::generate().unwrap(), &iaca)
+            .signed_by(&test_key().unwrap(), &iaca)
             .unwrap()
             .der()
             .to_vec();
