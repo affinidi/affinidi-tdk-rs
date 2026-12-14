@@ -8,16 +8,14 @@
   every TLS client in the process (this crate's HTTP clients, `reqwest` and
   the websocket connector) offer the `MLKEM1024` group first, so a server
   with a CNSA 2.0 policy negotiates ML-KEM-1024 instead of falling back to
-  classical P-384. The default groups stay as fallback.
+  classical P-384. The default groups stay as fallback. The provider is
+  process-wide, so a rustls server in the same process gets the same order.
 - Nothing changes for a program that does not call it.
 - It returns an error when a rustls crypto provider is already installed,
   which building any client of this crate does: call it first.
-- Roll out in this order: clients with the call first, servers to a CNSA 2.0
-  policy second. A server switched first leaves unchanged clients on a
-  classical group.
-- Against a server that supports only the `X25519MLKEM768` hybrid the
-  handshake takes one extra round trip, because a key share is sent for the
-  first group only.
+- The first handshake with a server that lacks ML-KEM-1024 (hybrid or
+  classical) takes one extra round trip, because a key share is sent for the
+  first group only; rustls then remembers the group for that server.
 
 ## [0.10.0] - 2026-12-13
 
