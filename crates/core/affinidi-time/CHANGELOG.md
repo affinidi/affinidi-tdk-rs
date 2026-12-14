@@ -1,5 +1,26 @@
 # Affinidi Time Changelog
 
+## [0.1.2] - 2026-12-14
+
+- **Added:** RFC 9110 §5.6.7 HTTP-date support, the form of `Date`,
+  `Retry-After`, `Last-Modified` and `Expires`, in the new `http_date` module:
+  - `format_http_date` writes IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`)
+    from a `SystemTime`, dropping any fraction of a second; a year outside
+    0000..=9999 is `TimeError::OutOfRange`.
+  - `parse_http_date` reads IMF-fixdate only, the form every sender must
+    write.
+  - `parse_http_date_lenient` also reads the obsolete RFC 850
+    (`Sunday, 06-Nov-94 08:49:37 GMT`) and asctime
+    (`Sun Nov  6 08:49:37 1994`) forms that RFC 9110 says recipients must
+    accept. A two-digit year follows RFC 9110's 50-year rule against the
+    current clock.
+  - Both readers follow the grammar exactly: case-sensitive names, `GMT`
+    only (no `UT`, `UTC`, `Z` or numeric offsets), no extra or surrounding
+    whitespace, the weekday must match the date, the date must exist, and
+    second `60` is refused.
+- **Added:** `TimeError::ParseHttpDate { expected, input }` for text these
+  readers refuse. `TimeError` is `#[non_exhaustive]`, so this is additive.
+
 ## [0.1.1] - 2026-12-13
 
 - **Fixed:** the README's license badge returned "404 badge not found" on

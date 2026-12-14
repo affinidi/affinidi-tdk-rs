@@ -19,6 +19,10 @@
 //! - [`Rfc3339Date`] is the same for an RFC 3339 `full-date` (`2026-12-13`).
 //! - [`serde_rfc3339`] and [`serde_rfc3339_option`] serialize a [`SystemTime`]
 //!   field as RFC 3339 text.
+//! - [`format_http_date`], [`parse_http_date`] and [`parse_http_date_lenient`]
+//!   convert between an RFC 9110 HTTP-date (`Sun, 06 Nov 1994 08:49:37 GMT`,
+//!   the form of `Date` and `Retry-After`) and [`SystemTime`]; see
+//!   [`http_date`].
 //!
 //! ```
 //! use affinidi_time::{Rfc3339Timestamp, parse_rfc3339};
@@ -54,6 +58,9 @@ use time::{
     macros::format_description,
 };
 
+pub mod http_date;
+pub use http_date::{format_http_date, parse_http_date, parse_http_date_lenient};
+
 /// Why a time could not be parsed or formatted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -67,10 +74,20 @@ pub enum TimeError {
         /// The text that was refused.
         input: String,
     },
-    /// The instant cannot be written as RFC 3339: its year is outside
-    /// 0000..=9999.
+    /// The instant cannot be written as RFC 3339 (or as an HTTP-date): its
+    /// year is outside 0000..=9999. Also returned when parsed text names an
+    /// instant the platform's `SystemTime` cannot hold.
     #[error("time out of the range RFC 3339 can represent: {0}")]
     OutOfRange(String),
+    /// The text is not an RFC 9110 HTTP-date: see [`http_date`].
+    #[error("not an RFC 9110 {expected}: {input:?}")]
+    ParseHttpDate {
+        /// What was expected: `IMF-fixdate` ([`parse_http_date`]) or
+        /// `HTTP-date` ([`parse_http_date_lenient`]).
+        expected: &'static str,
+        /// The text that was refused.
+        input: String,
+    },
 }
 
 /// The current time.
