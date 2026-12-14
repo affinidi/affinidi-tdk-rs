@@ -248,9 +248,9 @@ mod tests {
             "ml-dsa-87" => Secret::generate_ml_dsa_87(None, Some(&[seed; 32])),
             _ => panic!("unknown kind {kind}"),
         };
-        let pk_mb = secret.get_public_keymultibase().unwrap();
+        let pk_mb = secret.get_public_multikey().unwrap();
         let mut s = secret.clone();
-        s.id = format!("did:key:{pk_mb}#{pk_mb}");
+        s.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
         s
     }
 

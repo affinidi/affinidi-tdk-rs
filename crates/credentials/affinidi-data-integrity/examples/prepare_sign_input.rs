@@ -29,8 +29,8 @@ use serde_json::json;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ---- 1. Set up keys and the document to sign ---------------------
     let mut backend_key = Secret::generate_ed25519(None, Some(&[42u8; 32]));
-    let pk_mb = backend_key.get_public_keymultibase()?;
-    let vm = format!("did:key:{pk_mb}#{pk_mb}");
+    let pk_mb = backend_key.get_public_multikey()?;
+    let vm = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}"))?;
     // Align the Secret's id with the proof's verificationMethod so the
     // built-in Signer::verification_method() matches our proof_config.
     backend_key.id = vm.clone();

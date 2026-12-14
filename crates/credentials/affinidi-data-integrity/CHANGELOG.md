@@ -1,5 +1,22 @@
 # Affinidi Data Integrity Changelog
 
+## [0.11.1] - 2026-12-14
+
+`DidKeyResolver` checks the did:key fragment (w3c-ccg/did-key-spec#78)
+
+- **Changed (behaviour): `resolve_did_key` / `DidKeyResolver` check the
+  verification method's fragment** against the key type: the multibase value
+  for a classical key, `vm` for ML-DSA and SLH-DSA. It used to drop the
+  fragment unchecked, so a proof naming `did:key:z6Mk…#anything` verified here
+  and failed at other verifiers. For ML-DSA and SLH-DSA the old
+  `#<multibase>` fragment is still accepted as a deprecated alias, so proofs
+  signed before this release keep verifying. A bare DID is still accepted.
+- **Changed (behaviour): a base58btc (`z`) ML-DSA or SLH-DSA did:key is
+  refused**; the spec requires the `u` header for those key types.
+- Examples and tests sign ML-DSA with `did:key:u…#vm` via
+  `affinidi_encoding::did_key::vm_id`.
+- Requires affinidi-encoding 0.2.4.
+
 ## [0.11.0] - 2026-12-13
 
 No `chrono` type in the public API (Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543) from the Affinidi public APIs (#1176): instants are `std::time::SystemTime`, spans `std::time::Duration`, and RFC 3339 text goes through `affinidi-time`).

@@ -16,8 +16,8 @@ use sha2::{Digest, Sha512};
 
 fn did_key_secret(seed: u8) -> Secret {
     let mut secret = Secret::generate_ml_dsa_87(None, Some(&[seed; 32]));
-    let pk_mb = secret.get_public_keymultibase().unwrap();
-    secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+    let pk_mb = secret.get_public_multikey().unwrap();
+    secret.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
     secret
 }
 
@@ -267,8 +267,8 @@ fn test_prepare_sign_input_refuses_mismatched_suite() {
 async fn test_suite_relabel_between_mldsa87_and_mldsa44_fails() {
     let key_87 = did_key_secret(37);
     let mut key_44 = Secret::generate_ml_dsa_44(None, Some(&[37u8; 32]));
-    let pk_mb = key_44.get_public_keymultibase().unwrap();
-    key_44.id = format!("did:key:{pk_mb}#{pk_mb}");
+    let pk_mb = key_44.get_public_multikey().unwrap();
+    key_44.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
     for (secret, suite, relabel) in [
         (
@@ -307,8 +307,8 @@ async fn test_suite_relabel_between_mldsa87_and_mldsa44_fails() {
 
 fn did_key_secret_65(seed: u8) -> Secret {
     let mut secret = Secret::generate_ml_dsa_65(None, Some(&[seed; 32]));
-    let pk_mb = secret.get_public_keymultibase().unwrap();
-    secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+    let pk_mb = secret.get_public_multikey().unwrap();
+    secret.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
     secret
 }
 

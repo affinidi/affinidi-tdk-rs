@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.5] - 2026-12-14
+
+ML-DSA did:keys use the `u` header and the `#vm` fragment (w3c-ccg/did-key-spec#78)
+
+- **Changed (behaviour), behind the `ml-dsa` feature: an ML-DSA did:key's
+  verification method is `did:key:u…#vm`.** 0.6.3 and 0.6.4 used `#<multibase>`. Every
+  relationship references the `#vm` id. Classical did:keys (Ed25519, P-256,
+  P-384, secp256k1, X25519) keep `#<multibase>`, and did:peer:0 keeps the
+  multikey fragment for every key type, since the did:peer spec did not change.
+- **Changed (behaviour): a did:key whose multibase header is not its key type's
+  is refused** at parse, so a base58btc (`z`) ML-DSA did:key is invalid, as the
+  spec requires. `DID::generate_key` produces `u` ML-DSA did:keys and sets the
+  key id to the `#vm` verification method.
+- **Fixed: `expand_peer_keys` re-encodes a key in its key type's header
+  before expanding it through did:key**, so a base58btc ML-DSA key in a
+  did:peer:2 document still expands. The document keeps its own
+  `publicKeyMultibase` string.
+- Requires affinidi-encoding 0.2.4.
+
 ## [0.6.4] - 2026-12-13
 
 ML-KEM-1024 keyAgreement keys are selected for the hybrid envelope, preferred over ML-KEM-768

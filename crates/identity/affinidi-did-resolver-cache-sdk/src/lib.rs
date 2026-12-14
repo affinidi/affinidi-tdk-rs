@@ -1504,7 +1504,7 @@ mod tests {
             (affinidi_encoding::ML_DSA_65_PUB, 1952),
             (affinidi_encoding::ML_DSA_87_PUB, 2592),
         ] {
-            let key = affinidi_encoding::encode_multikey(codec, &vec![9u8; len]);
+            let key = affinidi_encoding::encode_multikey_canonical(codec, &vec![9u8; len]);
             let did = format!("did:key:{key}");
             assert!(did.len() > 1000);
             let doc = client.resolve(&did).await.unwrap().doc;
@@ -1515,8 +1515,13 @@ mod tests {
             );
             assert!(doc.key_agreement.is_empty());
 
-            let vm = format!("{did}#{key}");
+            let vm = format!("{did}#vm");
+            assert_eq!(doc.verification_method[0].id.as_str(), vm);
             assert_eq!(client.resolve(&vm).await.unwrap().doc.id.as_str(), did);
+
+            // A base58btc ML-DSA did:key is invalid (did-key-spec#78).
+            let z = affinidi_encoding::encode_multikey(codec, &vec![9u8; len]);
+            assert!(client.resolve(&format!("did:key:{z}")).await.is_err());
 
             let peer =
                 format!("did:peer:2.V{key}.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc");
@@ -1623,7 +1628,10 @@ mod tests {
         // `MIN_CACHE_MAX_BYTES` is sized so this document fits.
         assert!(size < config::MIN_CACHE_MAX_BYTES, "{size} bytes");
 
-        let key = format!("did:key:{ml_dsa}");
+        let key = affinidi_encoding::did_key::encode(
+            affinidi_encoding::ML_DSA_87_PUB,
+            &affinidi_encoding::decode_multikey(&ml_dsa).unwrap(),
+        );
         let size = document_size(&client.resolve(&key).await.unwrap().doc);
         assert!(size < 64 * 1024, "{size} bytes");
     }

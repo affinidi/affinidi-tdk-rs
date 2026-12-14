@@ -465,12 +465,17 @@ impl DID {
         let multibase = key
             .public_multibase()
             .map_err(|e| DIDError::InvalidMethodSpecificId(e.to_string()))?;
-
-        let did_string = format!("did:key:{multibase}");
+        // did:key requires the key type's own header: `u` (base64url) for
+        // ML-DSA and SLH-DSA, `z` (base58btc) otherwise.
+        let (codec, key_bytes) = affinidi_encoding::decode_multikey_with_codec(&multibase)
+            .map_err(|e| DIDError::InvalidMethodSpecificId(e.to_string()))?;
+        let did_string = affinidi_encoding::did_key::encode(codec, &key_bytes);
         let did: DID = did_string.parse()?;
 
-        // Set the key ID to the DID URL with fragment
-        key.id = format!("{did_string}#{multibase}");
+        // The key ID is the DID's verification method: `did:key:z…#z…` for a
+        // classical key, `did:key:u…#vm` for ML-DSA and SLH-DSA.
+        key.id = affinidi_encoding::did_key::vm_id(&did_string)
+            .map_err(|e| DIDError::InvalidMethodSpecificId(e.to_string()))?;
 
         Ok((did, key))
     }

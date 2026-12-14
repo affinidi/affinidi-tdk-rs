@@ -25,6 +25,15 @@ fn decode_public_multikey(key: &str, what: &str) -> Result<(Codec, Vec<u8>), DID
 
 fn parse_key(identifier: &str) -> Result<DIDMethod, DIDError> {
     let (codec, key_bytes) = decode_public_multikey(identifier, "did:key")?;
+    // did:key pins the multibase header to the key type (`u` for ML-DSA and
+    // SLH-DSA, `z` otherwise) so that each key has exactly one did:key.
+    if !identifier.starts_with(affinidi_encoding::canonical_multikey_prefix(codec)) {
+        return Err(DIDError::InvalidMethodSpecificId(format!(
+            "invalid did:key key: codec 0x{:x} must use the '{}' multibase header",
+            codec.to_u64(),
+            affinidi_encoding::canonical_multikey_prefix(codec)
+        )));
+    }
 
     Ok(DIDMethod::Key {
         identifier: identifier.to_string(),

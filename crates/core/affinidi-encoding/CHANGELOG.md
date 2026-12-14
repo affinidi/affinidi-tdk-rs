@@ -1,5 +1,27 @@
 # Affinidi Encoding Changelog
 
+## [0.2.4] - 2026-12-14
+
+did:key per-key-type header and `#vm` fragment (w3c-ccg/did-key-spec#78)
+
+The did:key spec now fixes, per key type, the multibase header and the
+verification-method fragment: classical keys keep `did:key:z…#z…`; ML-DSA-44/65/87
+and SLH-DSA-SHA2-128s are `did:key:u…#vm`, so a multi-kilobyte key is not
+repeated in the fragment.
+
+- **Added: `did_key::vm_id`, `did_key::vm_fragment`, `did_key::uses_vm_fragment`,
+  `did_key::VM_FRAGMENT` and `did_key::decode_vm`.** `decode_vm` checks a
+  verification-method id's fragment against the key type; it can accept the
+  pre-#78 `#<multibase>` fragment of an ML-DSA/SLH-DSA key as a deprecated alias.
+- **Changed: `did_key::encode` uses the key type's header** (`u` for ML-DSA and
+  SLH-DSA). It produced `z` before.
+- **Changed (behaviour): `did_key::decode` and `did_key::decode_expecting` refuse
+  a base58btc (`z`) ML-DSA or SLH-DSA did:key** with `NonCanonicalMultibase`, as
+  the spec requires `invalidDid`. Classical did:keys are unaffected.
+- **Changed: `canonical_multikey_prefix` returns `u` for SLH-DSA-SHA2-128s**, so
+  `encode_multikey_canonical` and `decode_multikey_canonical` treat it as they
+  treat ML-DSA. `decode_multikey_checked` still accepts both encodings.
+
 ## [0.2.3] - 2026-12-13
 
 Multicodec constants for ML-KEM-1024 keys

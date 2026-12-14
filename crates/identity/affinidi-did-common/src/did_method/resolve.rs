@@ -36,7 +36,12 @@ impl DIDMethod {
         match self {
             DIDMethod::Key {
                 identifier, codec, ..
-            } => resolve_key(&did.base_url()?, identifier, codec.to_u64()),
+            } => resolve_key(
+                &did.base_url()?,
+                identifier,
+                codec.to_u64(),
+                affinidi_encoding::did_key::vm_fragment(*codec, identifier),
+            ),
             DIDMethod::Peer {
                 numalgo,
                 identifier,
@@ -54,11 +59,20 @@ impl DIDMethod {
 /// `subject` is the bare DID the document is for; every id, controller and
 /// reference is under it. `multikey` is the public key as a multikey (the
 /// did:key method-specific id), already validated at parse time, and `codec`
-/// its multicodec. Each verification method's fragment is its multikey.
-fn resolve_key(subject: &url::Url, multikey: &str, codec: u64) -> Result<Document, DIDError> {
+/// its multicodec. `fragment` is the primary verification method's fragment:
+/// for did:key the one its key type defines (`vm` for ML-DSA and SLH-DSA, the
+/// multikey otherwise, see [`affinidi_encoding::did_key::vm_fragment`]); for
+/// did:peer:0 always the multikey. A derived X25519 method's fragment is its
+/// own multikey.
+fn resolve_key(
+    subject: &url::Url,
+    multikey: &str,
+    codec: u64,
+    fragment: &str,
+) -> Result<Document, DIDError> {
     let identifier = multikey;
     let mut vm_id = subject.clone();
-    vm_id.set_fragment(Some(identifier));
+    vm_id.set_fragment(Some(fragment));
 
     let mut vms = Vec::new();
     let mut key_agreement = Vec::new();
@@ -164,7 +178,8 @@ fn resolve_peer(did: &DID, numalgo: &PeerNumAlgo, identifier: &str) -> Result<Do
             let key_multibase = identifier.strip_prefix('0').unwrap_or(identifier);
             let (codec, _) = affinidi_encoding::decode_multikey_with_codec(key_multibase)
                 .map_err(|e| DIDError::ResolutionError(format!("Invalid did:peer:0 key: {e}")))?;
-            resolve_key(&did.base_url()?, key_multibase, codec)
+            // did:peer's own spec still uses the multikey as the fragment.
+            resolve_key(&did.base_url()?, key_multibase, codec, key_multibase)
         }
         PeerNumAlgo::MultipleKeys => resolve_peer_2(did, identifier),
         PeerNumAlgo::GenesisDoc => Err(DIDError::ResolutionError(
@@ -460,9 +475,11 @@ mod tests {
     fn ml_dsa_did_key_len(set: affinidi_crypto::ml_dsa::ParameterSet) -> usize {
         use affinidi_crypto::ml_dsa::ParameterSet;
         match set {
-            ParameterSet::MlDsa44 => 1804,
-            ParameterSet::MlDsa65 => 2678,
-            ParameterSet::MlDsa87 => 3552,
+            // base64url (`u`) multikeys, per did-key-spec: ML-DSA-65's 2,615
+            // characters is the figure the spec quotes.
+            ParameterSet::MlDsa44 => 1761,
+            ParameterSet::MlDsa65 => 2615,
+            ParameterSet::MlDsa87 => 3468,
             other => unreachable!("no did:key length recorded for {other}"),
         }
     }
@@ -483,7 +500,14 @@ mod tests {
         assert_eq!(vm.type_, "Multikey");
         assert_eq!(vm.controller.as_str(), subject);
         let multibase = vm.property_set["publicKeyMultibase"].as_str().unwrap();
-        assert_eq!(vm.id.as_str(), format!("{subject}#{multibase}"));
+        // did:key uses the fixed `#vm` fragment for ML-DSA; did:peer:0 keeps
+        // the multikey.
+        let fragment = if subject.starts_with("did:key:") {
+            "vm"
+        } else {
+            multibase
+        };
+        assert_eq!(vm.id.as_str(), format!("{subject}#{fragment}"));
         let (codec, bytes) = affinidi_encoding::decode_multikey_checked(multibase).unwrap();
         assert_eq!(codec.to_u64(), set.public_codec(), "{set}");
         assert_eq!(
@@ -595,20 +619,30 @@ mod tests {
     #[test]
     fn malformed_ml_dsa_did_keys_are_refused() {
         use affinidi_crypto::ml_dsa::ParameterSet;
-        use affinidi_encoding::encode_multikey;
+        use affinidi_encoding::{encode_multikey, encode_multikey_canonical};
         for set in ParameterSet::ALL {
             let (did, key) = DID::generate_key(set.key_type()).unwrap();
             let did_string = did.to_string();
+            assert!(did_string.starts_with("did:key:u"), "{set}: `u` header");
+
+            // The same key base58btc-encoded is not a did:key: the header is
+            // pinned to the key type, so each key has one did:key.
+            let z = encode_multikey(set.public_codec(), key.public_bytes());
+            assert!(
+                format!("did:key:{z}").parse::<DID>().is_err(),
+                "{set}: `z` header"
+            );
 
             // Truncated: one character, then one byte, short; one byte long.
             let truncated = &did_string[..did_string.len() - 1];
             assert!(truncated.parse::<DID>().is_err(), "{set}: truncated string");
-            let short = encode_multikey(set.public_codec(), &key.public_bytes()[1..]);
+            let short = encode_multikey_canonical(set.public_codec(), &key.public_bytes()[1..]);
             assert!(
                 format!("did:key:{short}").parse::<DID>().is_err(),
                 "{set}: a byte short"
             );
-            let long = encode_multikey(set.public_codec(), &[key.public_bytes(), &[0]].concat());
+            let long =
+                encode_multikey_canonical(set.public_codec(), &[key.public_bytes(), &[0]].concat());
             assert!(
                 format!("did:key:{long}").parse::<DID>().is_err(),
                 "{set}: a byte long"
@@ -618,9 +652,9 @@ mod tests {
                 "{set}: did:peer:2 short key"
             );
 
-            // Not base58btc: '0' is outside the alphabet.
+            // '!' is outside the base64url alphabet.
             let mut corrupt = did_string.clone();
-            corrupt.replace_range(20..21, "0");
+            corrupt.replace_range(20..21, "!");
             assert!(corrupt.parse::<DID>().is_err(), "{set}: invalid character");
 
             // Another parameter set's key under this set's codec.
@@ -628,7 +662,10 @@ mod tests {
                 if other == set {
                     continue;
                 }
-                let wrong = encode_multikey(set.public_codec(), &vec![1u8; other.public_key_len()]);
+                let wrong = encode_multikey_canonical(
+                    set.public_codec(),
+                    &vec![1u8; other.public_key_len()],
+                );
                 assert!(
                     format!("did:key:{wrong}").parse::<DID>().is_err(),
                     "{other} key under the {set} codec"
@@ -642,8 +679,10 @@ mod tests {
     #[cfg(not(feature = "ml-dsa"))]
     #[test]
     fn ml_dsa_did_key_needs_the_feature() {
-        let multikey =
-            affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_65_PUB, &[7u8; 1952]);
+        let multikey = affinidi_encoding::encode_multikey_canonical(
+            affinidi_encoding::ML_DSA_65_PUB,
+            &[7u8; 1952],
+        );
         let did: DID = format!("did:key:{multikey}").parse().unwrap();
         let err = did.resolve().unwrap_err().to_string();
         assert!(err.contains("`ml-dsa` feature"), "{err}");

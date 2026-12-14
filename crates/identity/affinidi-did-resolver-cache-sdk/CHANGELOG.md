@@ -1,5 +1,18 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.2] - 2026-12-14
+
+ML-DSA did:keys in base64url resolve under the size guard (w3c-ccg/did-key-spec#78)
+
+- **Fixed, behind the `ml-dsa` feature: the DID size guard leaves a base64url
+  (`u`) ML-DSA key uncounted**, as it did a base58btc one. did:key now requires
+  the `u` header for ML-DSA (did-common 0.6.5), so without this every spec
+  ML-DSA did:key was refused as oversized. The `u` multikeys are shorter than
+  the `z` ones (1753, 2607 and 3460 characters), so the bound on what the guard
+  admits is unchanged. An ML-DSA did:key's verification method is now
+  `did:key:u…#vm`.
+- Requires affinidi-did-common 0.6.5 and affinidi-encoding 0.2.4.
+
 ## [0.11.1] - 2026-12-13
 
 Moves to did-scid 0.8 and affinidi-did-webs 0.17 (affinidi-keri 0.11), which drop `chrono` from the did:webs path (#1176). Neither crate's types appear in this crate's public API (its own `ScidResolver` and `WebsResolver` wrap them privately), so this is not a breaking change. No behaviour change.

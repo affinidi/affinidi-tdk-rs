@@ -56,7 +56,8 @@ pub trait VerificationMethodResolver: Send + Sync {
     async fn resolve_vm(&self, vm: &str) -> Result<ResolvedKey, DataIntegrityError>;
 }
 
-/// Resolves `did:key:zXXX#zXXX` verification methods with no I/O.
+/// Resolves `did:key` verification methods (`did:key:z…#z…`, or
+/// `did:key:u…#vm` for ML-DSA and SLH-DSA) with no I/O.
 ///
 /// Supports the signing-key multicodecs: Ed25519, P-256, P-384, P-521,
 /// secp256k1, and (with features enabled) ML-DSA-{44,65,87} and
@@ -75,10 +76,13 @@ impl VerificationMethodResolver for DidKeyResolver {
 /// `did:key:` is parseable locally, so callers with a key already in hand
 /// can skip the async machinery.
 ///
-/// The key comes from the DID. A `#fragment` is ignored and not compared
-/// with the DID's key.
+/// The key comes from the DID. A `#fragment`, when present, must be the
+/// one the did:key method defines for the key type: the multibase value for
+/// a classical key, `vm` for ML-DSA and SLH-DSA (w3c-ccg/did-key-spec#78).
+/// For ML-DSA and SLH-DSA the multibase value is still accepted as a
+/// deprecated alias, the form this crate's signers used before. A bare DID
+/// (no fragment) is accepted as before.
 pub fn resolve_did_key(vm: &str) -> Result<ResolvedKey, DataIntegrityError> {
-    // The key is read from the DID; the fragment is dropped unchecked.
     let did = vm.split('#').next().unwrap_or(vm);
     if !did.starts_with(did_key::DID_KEY_PREFIX) {
         return Err(DataIntegrityError::Resolver(format!(
@@ -86,9 +90,15 @@ pub fn resolve_did_key(vm: &str) -> Result<ResolvedKey, DataIntegrityError> {
         )));
     }
 
-    // did:key = "did:key:" base58btc(multicodec || public-key bytes). The
-    // codec's key length is enforced by `affinidi_encoding`.
-    let (codec, data) = did_key::decode(did).map_err(|e| match e {
+    // did:key = "did:key:" multibase(multicodec || public-key bytes), with
+    // the header the key type requires. The codec's key length and the
+    // fragment are enforced by `affinidi_encoding`.
+    let decoded = if vm.contains('#') {
+        did_key::decode_vm(vm, true)
+    } else {
+        did_key::decode(did)
+    };
+    let (codec, data) = decoded.map_err(|e| match e {
         EncodingError::InvalidKeyLength {
             codec,
             expected,
@@ -141,8 +151,8 @@ mod tests {
     #[tokio::test]
     async fn resolve_did_key_ed25519_roundtrip() {
         let secret = Secret::generate_ed25519(None, Some(&[1u8; 32]));
-        let pk_mb = secret.get_public_keymultibase().unwrap();
-        let vm = format!("did:key:{pk_mb}#{pk_mb}");
+        let pk_mb = secret.get_public_multikey().unwrap();
+        let vm = did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
         let resolved = DidKeyResolver.resolve_vm(&vm).await.unwrap();
         assert_eq!(resolved.key_type, KeyType::Ed25519);
@@ -153,21 +163,43 @@ mod tests {
     #[tokio::test]
     async fn resolve_did_key_ml_dsa_44_roundtrip() {
         let secret = Secret::generate_ml_dsa_44(None, Some(&[2u8; 32]));
-        let pk_mb = secret.get_public_keymultibase().unwrap();
-        let vm = format!("did:key:{pk_mb}#{pk_mb}");
+        let pk_mb = secret.get_public_multikey().unwrap();
+        let vm = did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
         let resolved = DidKeyResolver.resolve_vm(&vm).await.unwrap();
         assert_eq!(resolved.key_type, KeyType::MlDsa44);
         assert_eq!(resolved.public_key_bytes, secret.get_public_bytes());
         assert_eq!(resolved.public_key_bytes.len(), 1312);
+        assert!(vm.ends_with("#vm"));
+
+        // The pre-#78 `#<multibase>` fragment still resolves, as a
+        // deprecated alias; any other fragment does not.
+        let did = vm.strip_suffix("#vm").unwrap();
+        assert!(resolve_did_key(&format!("{did}#{pk_mb}")).is_ok());
+        assert!(resolve_did_key(&format!("{did}#key-1")).is_err());
+        // A base58btc ML-DSA did:key is invalid.
+        let z = secret.get_public_keymultibase().unwrap();
+        assert!(resolve_did_key(&format!("did:key:{z}#vm")).is_err());
+    }
+
+    #[test]
+    fn resolve_did_key_checks_classical_fragments() {
+        let secret = Secret::generate_ed25519(None, Some(&[1u8; 32]));
+        let pk_mb = secret.get_public_keymultibase().unwrap();
+        let did = format!("did:key:{pk_mb}");
+        assert!(resolve_did_key(&format!("{did}#{pk_mb}")).is_ok());
+        assert!(resolve_did_key(&did).is_ok());
+        // `#vm` is only for the post-quantum key types.
+        assert!(resolve_did_key(&format!("{did}#vm")).is_err());
+        assert!(resolve_did_key(&format!("{did}#key-1")).is_err());
     }
 
     #[cfg(feature = "slh-dsa")]
     #[tokio::test]
     async fn resolve_did_key_slh_dsa_roundtrip() {
         let secret = Secret::generate_slh_dsa_sha2_128s(None);
-        let pk_mb = secret.get_public_keymultibase().unwrap();
-        let vm = format!("did:key:{pk_mb}#{pk_mb}");
+        let pk_mb = secret.get_public_multikey().unwrap();
+        let vm = did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
         let resolved = DidKeyResolver.resolve_vm(&vm).await.unwrap();
         assert_eq!(resolved.key_type, KeyType::SlhDsaSha2_128s);
@@ -201,13 +233,13 @@ mod tests {
 
         // X25519 is a well-formed did:key but not a signing key.
         let x = affinidi_encoding::did_key::encode(affinidi_encoding::X25519_PUB, &[1u8; 32]);
-        let err = resolve_did_key(&format!("{x}#k")).unwrap_err();
+        let err = resolve_did_key(&did_key::vm_id(&x).unwrap()).unwrap_err();
         assert!(
             matches!(err, DataIntegrityError::InvalidPublicKey { len: 32, .. }),
             "got: {err:?}"
         );
 
-        // Only base58btc is a did:key.
+        // An Ed25519 did:key must be base58btc (`z`).
         let err = resolve_did_key("did:key:uAe0BAQ").unwrap_err();
         assert!(
             matches!(err, DataIntegrityError::Resolver(_)),
@@ -218,7 +250,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_did_key_p256_roundtrip() {
         let secret = Secret::generate_p256(None, Some(&[3u8; 32])).unwrap();
-        let pk_mb = secret.get_public_keymultibase().unwrap();
+        let pk_mb = secret.get_public_multikey().unwrap();
         let resolved = resolve_did_key(&format!("did:key:{pk_mb}#{pk_mb}")).unwrap();
         assert_eq!(resolved.key_type, KeyType::P256);
         assert_eq!(resolved.public_key_bytes.len(), 33);

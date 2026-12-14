@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.1"
+version = "0.11.2"
 description = "Affinidi DID Resolver SDK"
 edition.workspace = true
 authors.workspace = true
@@ -59,8 +59,8 @@ ignored = ["wasm-bindgen-futures"]
 # Affinidi Crates
 # 0.4.8: `NetworkError`, the failed fetch the method crates report.
 # 0.6.3: ML-DSA did:key resolution (the `ml-dsa` feature).
-affinidi-did-common = { version = "0.6.3", path = "../affinidi-did-common" }
-affinidi-encoding = { version = "0.2.1", path = "../../core/affinidi-encoding", optional = true }
+affinidi-did-common = { version = "0.6.5", path = "../affinidi-did-common" }
+affinidi-encoding = { version = "0.2.4", path = "../../core/affinidi-encoding", optional = true }
 # 0.1.4 introduced `ResolverError::NetworkFetch`, which this crate matches on;
 # 0.1.5 converts a `NetworkError` into it, with its `Retry-After`.
 affinidi-did-resolver-traits = { version = "0.3.0", path = "../affinidi-did-resolver-traits" }

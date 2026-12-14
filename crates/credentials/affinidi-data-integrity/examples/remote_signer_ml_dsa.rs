@@ -66,8 +66,8 @@ fn spawn_backend(secret: Secret) -> tokio::sync::mpsc::Sender<SignRequest> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend_secret = Secret::generate_ml_dsa_44(None, Some(&[88u8; 32]));
-    let pk_mb = backend_secret.get_public_keymultibase()?;
-    let vm = format!("did:key:{pk_mb}#{pk_mb}");
+    let pk_mb = backend_secret.get_public_multikey()?;
+    let vm = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}"))?;
     let public_key_bytes = backend_secret.get_public_bytes().to_vec();
     let backend = spawn_backend(backend_secret);
 

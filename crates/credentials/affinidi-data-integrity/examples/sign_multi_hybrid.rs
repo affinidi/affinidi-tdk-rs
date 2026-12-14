@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn build_signer_with_did_key(mut secret: Secret) -> Result<Secret, Box<dyn std::error::Error>> {
-    let pk_mb = secret.get_public_keymultibase()?;
-    secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+    let pk_mb = secret.get_public_multikey()?;
+    secret.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}"))?;
     Ok(secret)
 }

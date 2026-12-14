@@ -1105,10 +1105,10 @@ mod tests {
         use crate::{DidKeyResolver, VerifyOptions};
 
         let secret = Secret::generate_ed25519(None, Some(&[11u8; 32]));
-        let pk_mb = secret.get_public_keymultibase().unwrap();
+        let pk_mb = secret.get_public_multikey().unwrap();
         // Use the library-built VM URI so the resolver can find the key.
         let mut signer_secret = secret.clone();
-        signer_secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+        signer_secret.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
         let doc = json!({ "hello": "did:key" });
         let proof = DataIntegrityProof::sign(&doc, &signer_secret, SignOptions::new())
@@ -1129,9 +1129,9 @@ mod tests {
         use crate::{DidKeyResolver, VerifyOptions};
 
         let secret = Secret::generate_p256(None, None).expect("generate P-256");
-        let pk_mb = secret.get_public_keymultibase().unwrap();
+        let pk_mb = secret.get_public_multikey().unwrap();
         let mut signer_secret = secret.clone();
-        signer_secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+        signer_secret.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
         let doc = json!({ "ecdsa": "did:key" });
         let proof = DataIntegrityProof::sign(&doc, &signer_secret, SignOptions::new())
@@ -1156,9 +1156,9 @@ mod tests {
         use crate::{DidKeyResolver, VerifyOptions};
 
         let secret = Secret::generate_p256(None, None).expect("generate P-256");
-        let pk_mb = secret.get_public_keymultibase().unwrap();
+        let pk_mb = secret.get_public_multikey().unwrap();
         let mut signer_secret = secret.clone();
-        signer_secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+        signer_secret.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
         let doc = json!({ "amount": 10 });
         let proof = DataIntegrityProof::sign(&doc, &signer_secret, SignOptions::new())
@@ -1181,9 +1181,9 @@ mod tests {
         use crate::{DidKeyResolver, VerifyOptions};
 
         let secret = Secret::generate_ml_dsa_44(None, Some(&[21u8; 32]));
-        let pk_mb = secret.get_public_keymultibase().unwrap();
+        let pk_mb = secret.get_public_multikey().unwrap();
         let mut signer_secret = secret.clone();
-        signer_secret.id = format!("did:key:{pk_mb}#{pk_mb}");
+        signer_secret.id = affinidi_encoding::did_key::vm_id(&format!("did:key:{pk_mb}")).unwrap();
 
         let doc = json!({ "pqc": "did:key" });
         let proof = DataIntegrityProof::sign(&doc, &signer_secret, SignOptions::new())

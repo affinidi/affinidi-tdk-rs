@@ -44,6 +44,14 @@ use crate::errors::DIDCacheError;
 #[cfg(feature = "ml-dsa")]
 const ML_DSA_MULTIKEY_LENS: [usize; 3] = [1796, 2670, 3544];
 
+/// The base64url multikey lengths of ML-DSA-44, -65 and -87 public keys:
+/// `u` + base64url-no-pad(varint codec ‖ key), the encoding did:key requires
+/// for ML-DSA (w3c-ccg/did-key-spec#78) and the W3C Quantum-Resistant
+/// Cryptosuites use. Shorter than the base58btc lengths, so `MAX_UNCOUNTED`
+/// still bounds them.
+#[cfg(feature = "ml-dsa")]
+const ML_DSA_BASE64URL_MULTIKEY_LENS: [usize; 3] = [1753, 2607, 3460];
+
 /// The most bytes the guard leaves uncounted in one DID. Two multikey lengths,
 /// but one key: the ML-DSA-87 multikey of a `did:key` / `did:peer:0` (3544
 /// characters) and the *same* multikey repeated as the DID URL's fragment,
@@ -121,8 +129,10 @@ fn uncounted(_did: &str) -> usize {
 /// key it allows, as described in the module documentation.
 #[cfg(feature = "ml-dsa")]
 fn uncounted(did: &str) -> usize {
-    let is_ml_dsa_shaped =
-        |key: &str| key.starts_with('z') && ML_DSA_MULTIKEY_LENS.contains(&key.len());
+    let is_ml_dsa_shaped = |key: &str| {
+        (key.starts_with('z') && ML_DSA_MULTIKEY_LENS.contains(&key.len()))
+            || (key.starts_with('u') && ML_DSA_BASE64URL_MULTIKEY_LENS.contains(&key.len()))
+    };
     // The DID ends at its path, query or fragment.
     let end = did.find(['/', '?', '#']).unwrap_or(did.len());
     let (bare, rest) = did.split_at(end);
@@ -134,8 +144,9 @@ fn uncounted(did: &str) -> usize {
         if !is_ml_dsa_shaped(key) {
             return 0;
         }
-        // A verification method's id is `<did>#<multikey>`: the same key, so
-        // the same allowance.
+        // A did:key's ML-DSA verification method is `<did>#vm` (counted, two
+        // bytes); a did:peer:0's, and a did:key's before did-key-spec#78, is
+        // `<did>#<multikey>`: the same key, so the same allowance.
         let fragment = rest.strip_prefix('#').filter(|fragment| *fragment == key);
         return key.len() + fragment.map_or(0, str::len);
     }
@@ -182,6 +193,43 @@ mod tests {
     #[cfg(feature = "ml-dsa")]
     fn ml_dsa(codec: u64, len: usize) -> String {
         affinidi_encoding::encode_multikey(codec, &vec![7u8; len])
+    }
+
+    /// The base64url multikey of every ML-DSA public key has its set's
+    /// length.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn ml_dsa_base64url_multikey_lengths_are_fixed() {
+        let sets = [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ];
+        for ((codec, key_len), expected) in sets.into_iter().zip(ML_DSA_BASE64URL_MULTIKEY_LENS) {
+            for fill in [0x00, 0xff] {
+                let key = affinidi_encoding::encode_multikey_canonical(codec, &vec![fill; key_len]);
+                assert!(key.starts_with('u'));
+                assert_eq!(key.len(), expected, "codec 0x{codec:x}, fill {fill:#x}");
+            }
+        }
+    }
+
+    /// A spec did:key (`u` header, `#vm` fragment) has its key uncounted and
+    /// only `did:key:` and `#vm` counted.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn a_base64url_did_key_with_a_vm_fragment_is_admitted() {
+        for (codec, len) in [
+            (affinidi_encoding::ML_DSA_44_PUB, 1312),
+            (affinidi_encoding::ML_DSA_65_PUB, 1952),
+            (affinidi_encoding::ML_DSA_87_PUB, 2592),
+        ] {
+            let did = affinidi_encoding::did_key::encode(codec, &vec![7u8; len]);
+            assert_eq!(did.len() - uncounted(&did), "did:key:".len());
+            let vm = affinidi_encoding::did_key::vm_id(&did).unwrap();
+            assert_eq!(vm.len() - uncounted(&vm), "did:key:#vm".len());
+            assert!(check(&vm, 1000, 12).is_ok());
+        }
     }
 
     /// The multikey of every ML-DSA public key has its set's length, from the
