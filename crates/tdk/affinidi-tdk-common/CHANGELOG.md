@@ -16,6 +16,8 @@
 - The first handshake with a server that lacks ML-KEM-1024 (hybrid or
   classical) takes one extra round trip, because a key share is sent for the
   first group only; rustls then remembers the group for that server.
+- Requires rustls 0.23.37 or later, the first release with the ML-KEM-1024
+  key-exchange group.
 
 ## [0.10.0] - 2026-12-13
 
