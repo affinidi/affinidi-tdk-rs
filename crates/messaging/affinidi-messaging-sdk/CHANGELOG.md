@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.55.4] - 2026-12-15
+
+Test-only: the did:scid sender tests use didwebvh-rs 0.11 (a dev-dependency). No change to the library.
+
 ## [0.55.3] - 2026-12-15
 
 Post-quantum envelope reporting: monitor events and mediator statistics say how messages were protected
