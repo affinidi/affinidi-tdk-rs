@@ -1175,3 +1175,56 @@ mod post_quantum {
         );
     }
 }
+
+/// Each identifier's long-form `did:peer:4` document publishes the encryption
+/// key type the vectors declare for it, and `encryption_key_types` reads it:
+/// X25519 for the classical identities, the provisional `0x300000` hybrid
+/// Multikey for `pq_bob` and `pq_alice`.
+#[cfg(feature = "did-resolver")]
+#[test]
+fn encryption_key_types_reads_each_identifiers_published_key() {
+    use affinidi_tsp::vid::{EncryptionKeyType, encryption_key_types};
+    let v = Vectors::load();
+    for id in [
+        "alice",
+        "bob",
+        "nested_alice",
+        "nested_bob",
+        "p",
+        "q",
+        "pq_alice",
+        "pq_bob",
+    ] {
+        let long = v.id(id, "longForm");
+        let encoded = long.rsplit(':').next().unwrap();
+        let bytes = affinidi_encoding::decode_base58btc(encoded)
+            .unwrap_or_else(|e| panic!("{id}: long form: {e}"));
+        // Multicodec `json` (0x0200), then the document.
+        assert_eq!(&bytes[..2], [0x80, 0x04], "{id}: json multicodec");
+        let did = v.id(id, "id");
+        let mut doc: Value = serde_json::from_slice(&bytes[2..]).unwrap();
+        // A did:peer:4 document's ids are relative, and its methods name no
+        // controller; resolution makes the ids absolute against the DID and
+        // the DID each method's controller.
+        fn absolute(value: &mut Value, did: &str) {
+            match value {
+                Value::String(s) if s.starts_with('#') => *s = format!("{did}{s}"),
+                Value::Array(items) => items.iter_mut().for_each(|i| absolute(i, did)),
+                Value::Object(map) => map.values_mut().for_each(|i| absolute(i, did)),
+                _ => {}
+            }
+        }
+        absolute(&mut doc, &did);
+        for vm in doc["verificationMethod"].as_array_mut().unwrap() {
+            vm["controller"] = Value::String(did.clone());
+        }
+        doc["id"] = Value::String(did);
+        let doc: affinidi_did_common::Document = serde_json::from_value(doc).unwrap();
+        let want = match v.id(id, "encKeyType").as_str() {
+            "X25519" => EncryptionKeyType::X25519,
+            "MLKEM768-X25519" => EncryptionKeyType::MlKem768X25519,
+            other => panic!("{id}: encKeyType {other}"),
+        };
+        assert_eq!(encryption_key_types(&doc), [want], "{id}");
+    }
+}

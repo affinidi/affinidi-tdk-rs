@@ -10,7 +10,9 @@ pub mod did_resolver;
 #[cfg(all(feature = "did-resolver", feature = "pq"))]
 pub use did_resolver::MlDsa65VerifyingKey;
 #[cfg(feature = "did-resolver")]
-pub use did_resolver::{DidVidResolver, TSP_SERVICE_TYPE};
+pub use did_resolver::{
+    DidVidResolver, EncryptionKeyType, MLKEM768_X25519_PUB, TSP_SERVICE_TYPE, encryption_key_types,
+};
 
 use serde::{Deserialize, Serialize};
 use url::Url;

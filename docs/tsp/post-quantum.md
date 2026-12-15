@@ -78,6 +78,10 @@ and a hybrid encryption key 1216. So:
   is a breaking change left for the release that wires the receive path.
 - No resolver produces a hybrid encryption key, and no store holds a
   post-quantum key.
+  - `DidVidResolver::encryption_key_types` (from 0.7.1) does report that a VID
+    publishes one: a `keyAgreement` Multikey under the provisional
+    private-use multicodec `0x300000`, as the Appendix A vectors publish it.
+  - That is enough to tell which KEM sealed a message, not to seal or open one.
 - The SDK and the mediator cannot send or receive one.
 - `pack_pq` is direct messages only — no hops, no padding, no referral. Those
   live in the payload frame, which is identical across key types, so widening it

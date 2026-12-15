@@ -51,6 +51,56 @@ pub const TSP_SERVICE_TYPE: &str = "TSPTransport";
 /// while the fetch is in flight before it gives up.
 const MAX_RESOLVE_ATTEMPTS: usize = 3;
 
+/// The multicodec TSP Rev 3 publishes an `MLKEM768-X25519` hybrid encryption
+/// key under: the 1216-byte public key as a Multikey in `keyAgreement`.
+///
+/// **Provisional.** `0x300000` is in the multicodec private-use range and is
+/// what the specification's own vectors use (Appendix A, `pq_bob`); no public
+/// code is registered for the hybrid yet. Expect it to move when one is.
+pub const MLKEM768_X25519_PUB: u64 = 0x300000;
+
+/// The length of an `MLKEM768-X25519` public key: ML-KEM-768's 1184 bytes
+/// and X25519's 32 (`crypto::hpke_pq::PK_LEN`, which is behind `pq`).
+const MLKEM768_X25519_PUB_LEN: usize = 1216;
+
+/// A TSP encryption (HPKE KEM) key type, Rev 3 §8.2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EncryptionKeyType {
+    /// DHKEM(X25519, HKDF-SHA256): a 32-byte X25519 key.
+    X25519,
+    /// The `MLKEM768-X25519` hybrid KEM (§8.2.1): a 1216-byte key.
+    MlKem768X25519,
+}
+
+/// The TSP encryption key types a DID document publishes in `keyAgreement`,
+/// each at most once and in document order. A key of a TSP type but the
+/// wrong length is skipped, since nothing could seal to it.
+///
+/// A message sealed to the VID was sealed under one of these: a receiver
+/// splits an HPKE-Base ciphertext by its own key's type (the two KEMs share
+/// one ciphertext code). So a VID publishing exactly one type says which KEM
+/// protected a message sealed to it, which an observer such as a mediator
+/// can report without holding any key.
+pub fn encryption_key_types(doc: &Document) -> Vec<EncryptionKeyType> {
+    let mut types = Vec::new();
+    for (codec, bytes) in doc
+        .key_agreement
+        .iter()
+        .filter_map(|rel| verification_key(doc, rel))
+    {
+        let found = match (codec, bytes.len()) {
+            (X25519_PUB, 32) => EncryptionKeyType::X25519,
+            (MLKEM768_X25519_PUB, MLKEM768_X25519_PUB_LEN) => EncryptionKeyType::MlKem768X25519,
+            _ => continue,
+        };
+        if !types.contains(&found) {
+            types.push(found);
+        }
+    }
+    types
+}
+
 /// An ML-DSA-65 verifying key (FIPS 204, 1952 bytes).
 #[cfg(feature = "pq")]
 pub type MlDsa65VerifyingKey = Box<[u8; crate::crypto::ml_dsa::PK_LEN]>;
@@ -176,6 +226,25 @@ impl DidVidResolver {
             .get(vid)
             .map(|resolution| resolution.ml_dsa_65.clone())
             .ok_or_else(|| TspError::VidNotFound(vid.to_string()))
+    }
+
+    /// The TSP encryption key types `did`'s document publishes
+    /// ([`encryption_key_types`]), resolved through the DID cache client.
+    ///
+    /// Independent of [`Self::resolve_did`], which requires an X25519 key and
+    /// so cannot resolve a VID that publishes only the hybrid: this answers
+    /// for any resolvable document, an empty list when it publishes no TSP
+    /// encryption key. It neither reads nor fills the VID cache.
+    pub async fn encryption_key_types(
+        &self,
+        did: &str,
+    ) -> Result<Vec<EncryptionKeyType>, TspError> {
+        let response = self
+            .client
+            .resolve(did)
+            .await
+            .map_err(|e| TspError::DidResolution(format!("could not resolve {did}: {e}")))?;
+        Ok(encryption_key_types(&response.doc))
     }
 }
 
@@ -434,6 +503,54 @@ mod tests {
               {service}
             }}"#
         )
+    }
+
+    /// A document whose `keyAgreement` lists each `(codec, key)`, as Multikeys.
+    fn key_agreement_doc(keys: &[(u64, Vec<u8>)]) -> Document {
+        let did = "did:web:kem.example";
+        let vms: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, (codec, key))| {
+                let mk = encode_multikey(*codec, key);
+                format!(
+                    r#"{{"id":"{did}#k{i}","type":"Multikey","controller":"{did}","publicKeyMultibase":"{mk}"}}"#
+                )
+            })
+            .collect();
+        let refs: Vec<String> = (0..keys.len())
+            .map(|i| format!(r#""{did}#k{i}""#))
+            .collect();
+        serde_json::from_str(&format!(
+            r#"{{"id":"{did}","verificationMethod":[{}],"keyAgreement":[{}]}}"#,
+            vms.join(","),
+            refs.join(",")
+        ))
+        .expect("doc parses")
+    }
+
+    #[test]
+    fn encryption_key_types_reads_x25519_and_the_hybrid() {
+        use EncryptionKeyType::*;
+        let x = (X25519_PUB, vec![1; 32]);
+        let hybrid = (MLKEM768_X25519_PUB, vec![2; MLKEM768_X25519_PUB_LEN]);
+        let types = |keys: &[(u64, Vec<u8>)]| encryption_key_types(&key_agreement_doc(keys));
+
+        assert_eq!(types(std::slice::from_ref(&x)), [X25519]);
+        assert_eq!(types(std::slice::from_ref(&hybrid)), [MlKem768X25519]);
+        assert_eq!(
+            types(&[hybrid.clone(), x.clone(), x.clone()]),
+            [MlKem768X25519, X25519]
+        );
+        assert_eq!(types(&[]), []);
+        // A DIDComm ML-KEM key is not a TSP key, nor is a truncated hybrid.
+        assert_eq!(
+            types(&[
+                (affinidi_encoding::ML_KEM_768_PUB, vec![3; 1184]),
+                (MLKEM768_X25519_PUB, vec![2; MLKEM768_X25519_PUB_LEN - 1]),
+            ]),
+            []
+        );
     }
 
     #[test]

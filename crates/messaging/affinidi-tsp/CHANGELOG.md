@@ -1,5 +1,29 @@
 # Affinidi TSP Changelog
 
+## [0.7.1] - 2026-12-15
+
+`DidVidResolver` reports which TSP encryption key types a VID publishes, including the `MLKEM768-X25519` hybrid
+
+- **Added: `vid::encryption_key_types(&Document)`, `DidVidResolver::encryption_key_types(did)`,
+  `vid::EncryptionKeyType` (`X25519`, `MlKem768X25519`) and `vid::MLKEM768_X25519_PUB`.**
+  - They list the TSP encryption key types a DID document publishes in `keyAgreement`.
+  - A hybrid key is a Multikey under multicodec `0x300000`, 1216 bytes, as the
+    specification's Appendix A vectors publish `pq_bob`'s. The code is
+    private-use and **provisional** until a public one is registered.
+- **Why it matters to an observer.** Both KEMs share the `4F` ciphertext code,
+  and a receiver splits an HPKE-Base ciphertext by its own key's type. So a VID
+  that publishes exactly one type says which KEM a message sealed to it used.
+  A mediator can report post-quantum TSP traffic without holding any key.
+- **How it fits beside `resolve_did`.**
+  - The resolver method stands apart from `resolve_did`, which still requires an
+    X25519 key: a VID publishing only the hybrid resolves here, and nowhere
+    else yet.
+  - It is available without `pq`, since it reads key types and no
+    post-quantum cryptography.
+  - `ResolvedVid` is unchanged.
+- Tested against every Appendix A identifier's long-form `did:peer:4`
+  document.
+
 ## [0.7.0] - 2026-12-13
 
 **Breaking (R3.6): moves to affinidi-did-resolver-cache-sdk 0.11** (#1176), whose `DIDCacheClient` appears in this crate's public API (`DidVidResolver::new`). No change to this crate's own code or wire format.
