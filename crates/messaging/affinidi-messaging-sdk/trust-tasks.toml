@@ -20,8 +20,8 @@
 "messaging/message/get" = "0.1"
 "messaging/message/list" = "0.1"
 "messaging/message/status" = "0.2"
-"messaging/monitor/event" = ["0.2", "0.3"]
-"messaging/monitor/subscribe" = ["0.1", "0.2"]
+"messaging/monitor/event" = ["0.2", "0.3", "0.4"]
+"messaging/monitor/subscribe" = ["0.1", "0.2", "0.3"]
 "messaging/monitor/unsubscribe" = "0.1"
 "messaging/mux/ack" = "0.1"
 "messaging/mux/admin-list" = "0.1"
@@ -42,6 +42,6 @@
 "messaging/queue/purge" = "0.1"
 "messaging/queue/status" = "0.1"
 "messaging/receipt" = "0.1"
-"messaging/stats/show" = "0.1"
+"messaging/stats/show" = ["0.1", "0.2"]
 "messaging/wake/request" = "0.1"
 "messaging/wake/set" = "0.1"
