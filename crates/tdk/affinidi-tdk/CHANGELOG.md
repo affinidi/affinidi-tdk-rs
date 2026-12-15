@@ -1,5 +1,9 @@
 # Changelog — `affinidi-tdk`
 
+## [0.57.0] - 2026-12-15
+
+**Breaking (R3.6):** this crate re-exports did-scid (`did_scid`), which moves to 0.9 because its error type carries didwebvh-rs 0.11's `DIDWebVHError`. didwebvh-rs 0.11 refuses an unknown `parameters.method` and verifies every proof of a proof set. No source change here.
+
 ## [0.56.0] - 2026-12-13
 
 **Breaking (R3.6):** this crate re-exports affinidi-did-webs (`did_webs`) and did-scid (`did_scid`), which move to 0.17 (affinidi-keri 0.11) and 0.8 (`resolve_with_webs_resolver` and `ScidResolver::with_webs_resolver` removed). See those crates' changelogs. `chrono` is no longer in this crate's dependency tree outside the unpublished text client (#1176).

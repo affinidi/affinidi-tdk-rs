@@ -1,5 +1,9 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.3] - 2026-12-15
+
+Moves to didwebvh-rs 0.11 and did-scid 0.9, neither of which crosses this crate's public API. did:webvh resolution now refuses a log whose `parameters.method` is unknown (it was read as `did:webvh:1.0`) and verifies every proof of a proof set (didwebvh-rs 0.11). No source change.
+
 ## [0.11.2] - 2026-12-14
 
 ML-DSA did:keys in base64url resolve under the size guard (w3c-ccg/did-key-spec#78)

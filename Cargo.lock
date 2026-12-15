@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.2"
+version = "0.11.3"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-server"
-version = "0.15.0"
+version = "0.15.1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.55.3"
+version = "0.55.4"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -866,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.56.0"
+version = "0.57.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -2610,12 +2610,13 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad68a8197466f79faed7937349ee9f42894f17a5c4d77c00560e5fe39e519b1e"
+checksum = "540e4160bb811b53c46f47a4dde91f4a071223e265aecd6ce469146a9703329f"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
+ "affinidi-encoding",
  "affinidi-secrets-resolver",
  "affinidi-time",
  "ahash",

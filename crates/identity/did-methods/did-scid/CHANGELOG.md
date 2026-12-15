@@ -1,5 +1,9 @@
 # did:scid
 
+## [0.9.0] - 2026-12-15
+
+**Breaking: moves to didwebvh-rs 0.11.** `DIDSCIDError::WebVHError` carries didwebvh-rs's `DIDWebVHError`, so the didwebvh-rs major is part of this crate's API. didwebvh-rs 0.11 refuses an unknown `parameters.method` (it was read as `did:webvh:1.0`) and verifies every proof of a proof set; with its `experimental-pqc` feature it follows the did:webvh v1.1 draft's post-quantum rules. No source change here.
+
 ## [0.8.0] - 2026-12-13
 
 **Breaking: no did-webs type in the public API.** `resolve_with_webs_resolver` and `ScidResolver::with_webs_resolver` are removed. Both took an `affinidi_did_webs::WebsResolver`, which made every breaking did-webs release (such as 0.17, on keri 0.11) a breaking release of this crate and of everything that re-exports it.
