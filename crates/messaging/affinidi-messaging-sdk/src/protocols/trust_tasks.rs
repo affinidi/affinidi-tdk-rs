@@ -28,6 +28,14 @@
 //! membership events). [`decode_monitor_event`] decodes every batch at 0.2,
 //! traffic only; [`decode_monitor_event_v0_3`] decodes every batch at 0.3,
 //! with its membership events. Older batches are converted to either.
+//!
+//! `monitor/subscribe` 0.3 ([`TrustTasksOps::monitor_subscribe_v0_3`]) adds
+//! how each message was protected — hybrid post-quantum, classical or
+//! unencrypted — to every traffic event (`messaging/monitor/event` 0.4), and
+//! an `envelopes` filter. [`decode_monitor_event_v0_4`] decodes every batch at
+//! 0.4; the 0.2 and 0.3 decoders read a 0.4 batch without its envelope
+//! members. `stats/show` 0.2 ([`TrustTasksOps::stats_show_v0_2`]) adds the
+//! received counts by envelope and the mediator's post-quantum support.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -632,6 +640,7 @@ impl TrustTasksOps<'_> {
     /// message counters (monotonic — derive rates from successive readings),
     /// forwarding and circuit-breaker state, and the latest queue-survey
     /// aggregate (absent until the mediator's first survey completes).
+    #[allow(deprecated)]
     pub async fn stats_show(
         &self,
         profile: &Arc<ATMProfile>,
@@ -643,6 +652,36 @@ impl TrustTasksOps<'_> {
         task.recipient = Some(mediator_did.to_string());
 
         let response: TrustTask<stats::show::v0_1::Response> = self.exchange(profile, task).await?;
+        Ok(response.payload)
+    }
+
+    /// Send a `messaging/stats/show` 0.2 Trust Task (admin only):
+    /// [`stats_show`](Self::stats_show), plus how the messages that arrived
+    /// were protected and what the mediator supports for post-quantum
+    /// DIDComm.
+    ///
+    /// - `totals.received_by_envelope`: arrivals by envelope protection
+    ///   (`pq_hybrid`, `classical`, `unencrypted`, and `unknown` for those the
+    ///   mediator did not classify). Counting starts when the mediator first
+    ///   classifies, so these may sum to less than `received_count`. The PQC
+    ///   share is `pq_hybrid ÷ (pq_hybrid + classical + unencrypted)`.
+    /// - `totals.received_by_pq_kem`: hybrid arrivals by ML-KEM parameter set.
+    /// - `post_quantum`: whether the build opens hybrid envelopes, the KEMs it
+    ///   can open, those its own DID advertises, and its accept profile.
+    ///
+    /// A mediator that predates 0.2 refuses it as an unsupported type;
+    /// [`stats_show`](Self::stats_show) still works there.
+    pub async fn stats_show_v0_2(
+        &self,
+        profile: &Arc<ATMProfile>,
+    ) -> Result<stats::show::v0_2::Response, ATMError> {
+        let (profile_did, mediator_did) = profile.dids()?;
+        let p: stats::show::v0_2::Payload = payload(stats::show::v0_2::Payload::builder())?;
+        let mut task = TrustTask::for_payload(new_id(), p);
+        task.issuer = Some(profile_did.to_string());
+        task.recipient = Some(mediator_did.to_string());
+
+        let response: TrustTask<stats::show::v0_2::Response> = self.exchange(profile, task).await?;
         Ok(response.payload)
     }
 
@@ -903,18 +942,56 @@ impl TrustTasksOps<'_> {
     /// A mediator that predates 0.2 refuses the request as an unsupported
     /// type; [`monitor_subscribe`](Self::monitor_subscribe) still works there
     /// for traffic events.
+    #[allow(deprecated)]
     pub async fn monitor_subscribe_with(
         &self,
         profile: &Arc<ATMProfile>,
         subscription: &MonitorSubscription,
     ) -> Result<monitor::subscribe::v0_2::Response, ATMError> {
         let (profile_did, mediator_did) = profile.dids()?;
+        if subscription.envelopes.is_some() {
+            return Err(ATMError::ConfigError(
+                "the envelopes filter needs monitor/subscribe 0.3: use monitor_subscribe_v0_3"
+                    .into(),
+            ));
+        }
         let p = subscription.payload()?;
         let mut task = TrustTask::for_payload(new_id(), p);
         task.issuer = Some(profile_did.to_string());
         task.recipient = Some(mediator_did.to_string());
 
         let response: TrustTask<monitor::subscribe::v0_2::Response> =
+            self.exchange(profile, task).await?;
+        Ok(response.payload)
+    }
+
+    /// Send a `messaging/monitor/subscribe` 0.3 Trust Task:
+    /// [`monitor_subscribe_with`](Self::monitor_subscribe_with), whose
+    /// batches arrive at `messaging/monitor/event` 0.4. Each traffic event
+    /// the mediator classified says how the message was protected as it
+    /// arrived (`envelope`: hybrid post-quantum, classical or unencrypted;
+    /// `pq_kem` for a hybrid one). [`MonitorSubscription::envelopes`] selects
+    /// events by it.
+    ///
+    /// Read batches with [`decode_monitor_event_v0_4`]. It also reads 0.3
+    /// batches, which a mediator that reads this request by its 0.2 shape
+    /// sends; the response's `filter` then has no `envelopes`.
+    ///
+    /// A mediator that predates 0.3 refuses the request as an unsupported
+    /// type; [`monitor_subscribe_with`](Self::monitor_subscribe_with) still
+    /// works there, without envelope information.
+    pub async fn monitor_subscribe_v0_3(
+        &self,
+        profile: &Arc<ATMProfile>,
+        subscription: &MonitorSubscription,
+    ) -> Result<monitor::subscribe::v0_3::Response, ATMError> {
+        let (profile_did, mediator_did) = profile.dids()?;
+        let p = subscription.payload_v0_3()?;
+        let mut task = TrustTask::for_payload(new_id(), p);
+        task.issuer = Some(profile_did.to_string());
+        task.recipient = Some(mediator_did.to_string());
+
+        let response: TrustTask<monitor::subscribe::v0_3::Response> =
             self.exchange(profile, task).await?;
         Ok(response.payload)
     }
@@ -1671,6 +1748,11 @@ pub struct MonitorSubscription {
     pub max_events_per_second: Option<u32>,
     /// Renew or re-filter this existing subscription instead of opening one.
     pub renew: Option<String>,
+    /// Select traffic events by envelope protection (`monitor/subscribe`
+    /// 0.3 only, [`TrustTasksOps::monitor_subscribe_v0_3`]). An event the
+    /// mediator did not classify never matches. `[Classical, Unencrypted]`
+    /// shows the messages that were not post-quantum protected.
+    pub envelopes: Option<Vec<monitor::subscribe::v0_3::EnvelopeProtection>>,
 }
 
 impl Default for MonitorSubscription {
@@ -1682,6 +1764,7 @@ impl Default for MonitorSubscription {
             lease_seconds: None,
             max_events_per_second: None,
             renew: None,
+            envelopes: None,
         }
     }
 }
@@ -1737,9 +1820,52 @@ impl MonitorSubscription {
         self
     }
 
+    /// Select traffic events by envelope protection (needs
+    /// [`TrustTasksOps::monitor_subscribe_v0_3`]).
+    pub fn envelopes(
+        mut self,
+        envelopes: impl IntoIterator<Item = monitor::subscribe::v0_3::EnvelopeProtection>,
+    ) -> Self {
+        self.envelopes = Some(envelopes.into_iter().collect());
+        self
+    }
+
+    /// The `monitor/subscribe` 0.3 request payload: the 0.2 one (0.3
+    /// extends it), with the `envelopes` filter. The 0.2 filter and
+    /// membership filter are carried over member for member.
+    pub(crate) fn payload_v0_3(&self) -> Result<monitor::subscribe::v0_3::Payload, ATMError> {
+        if !self.traffic && self.envelopes.is_some() {
+            return Err(ATMError::ConfigError(
+                "a monitor subscription with traffic off takes no envelopes filter".into(),
+            ));
+        }
+        let base = Self {
+            envelopes: None,
+            ..self.clone()
+        }
+        .payload()?;
+        let mut doc = serde_json::to_value(&base)
+            .map_err(|e| ATMError::MsgSendError(format!("monitor/subscribe payload: {e}")))?;
+        if let Some(envelopes) = &self.envelopes {
+            let envelopes = serde_json::to_value(envelopes)
+                .map_err(|e| ATMError::MsgSendError(format!("envelopes filter: {e}")))?;
+            let obj = doc.as_object_mut().ok_or_else(|| {
+                ATMError::MsgSendError("monitor/subscribe payload is not an object".into())
+            })?;
+            let filter = obj.entry("filter").or_insert_with(|| json!({}));
+            if filter.is_null() {
+                *filter = json!({});
+            }
+            filter["envelopes"] = envelopes;
+        }
+        serde_json::from_value(doc)
+            .map_err(|e| ATMError::MsgSendError(format!("monitor/subscribe 0.3 payload: {e}")))
+    }
+
     /// The request payload. `traffic` is sent only when off, so a
     /// subscription with traffic on and no membership filter reads exactly
     /// as at 0.1.
+    #[allow(deprecated)]
     pub(crate) fn payload(&self) -> Result<monitor::subscribe::v0_2::Payload, ATMError> {
         if !self.traffic && self.filter.is_some() {
             return Err(ATMError::ConfigError(
@@ -1869,7 +1995,9 @@ impl QueuePurge {
 ///
 /// A 0.3 batch (sent to a `monitor/subscribe` 0.2 subscription) is read
 /// as 0.2 too: its traffic events are kept and its membership events
-/// dropped. Use [`decode_monitor_event_v0_3`] to see them.
+/// dropped. Use [`decode_monitor_event_v0_3`] to see them. A 0.4 batch is
+/// read the same way, without its events' envelope members; use
+/// [`decode_monitor_event_v0_4`] to see them.
 ///
 /// A batch is one document, so one event that does not parse refuses the
 /// whole batch, as it did at 0.1. That is logged at `warn` with the reason,
@@ -1895,6 +2023,11 @@ pub fn decode_monitor_event(message: &Message) -> Option<TrustTask<monitor::even
         let mut doc = message.body.clone();
         monitor_event_v0_3_to_v0_2(&mut doc);
         TrustTask::<monitor::event::v0_2::Payload>::deserialize(doc)
+    } else if ty == MONITOR_EVENT_V0_4 {
+        let mut doc = message.body.clone();
+        monitor_event_v0_4_to_v0_3(&mut doc);
+        monitor_event_v0_3_to_v0_2(&mut doc);
+        TrustTask::<monitor::event::v0_2::Payload>::deserialize(doc)
     } else {
         return None;
     };
@@ -1913,10 +2046,12 @@ const MONITOR_EVENT_V0_1: &str = "https://trusttasks.org/spec/messaging/monitor/
 /// `membership` is empty and `membership_dropped` is `None` on a batch for a
 /// subscription without membership events. A 0.2 or 0.1 batch (from a
 /// `monitor/subscribe` 0.1 subscription, or an older mediator) is converted
-/// and read the same way: it never carries membership events.
+/// and read the same way: it never carries membership events. A 0.4 batch
+/// is read without its events' envelope members.
 ///
 /// Returns `None` for anything else, and for a batch that does not parse
 /// (logged at `warn`), as [`decode_monitor_event`] does.
+#[allow(deprecated)]
 pub fn decode_monitor_event_v0_3(
     message: &Message,
 ) -> Option<TrustTask<monitor::event::v0_3::Payload>> {
@@ -1928,6 +2063,10 @@ pub fn decode_monitor_event_v0_3(
     let ty = message.body.get("type").and_then(Value::as_str)?;
     let parsed = if ty == monitor::event::v0_3::Payload::TYPE_URI {
         TrustTask::<monitor::event::v0_3::Payload>::deserialize(&message.body)
+    } else if ty == MONITOR_EVENT_V0_4 {
+        let mut doc = message.body.clone();
+        monitor_event_v0_4_to_v0_3(&mut doc);
+        TrustTask::<monitor::event::v0_3::Payload>::deserialize(doc)
     } else if ty == MONITOR_EVENT_V0_2 || ty == MONITOR_EVENT_V0_1 {
         // 0.3 extends 0.2 with optional members only.
         let mut doc = message.body.clone();
@@ -1946,6 +2085,68 @@ pub fn decode_monitor_event_v0_3(
 
 /// The `messaging/monitor/event` 0.2 Type URI.
 const MONITOR_EVENT_V0_2: &str = "https://trusttasks.org/spec/messaging/monitor/event/0.2";
+
+/// The `messaging/monitor/event` 0.4 Type URI.
+const MONITOR_EVENT_V0_4: &str = "https://trusttasks.org/spec/messaging/monitor/event/0.4";
+
+/// The `messaging/monitor/event` 0.3 Type URI.
+const MONITOR_EVENT_V0_3: &str = "https://trusttasks.org/spec/messaging/monitor/event/0.3";
+
+/// Recognise a `messaging/monitor/event` batch among live-stream messages,
+/// at 0.4: traffic events with how each message was protected as it arrived
+/// (`envelope`, and `pq_kem` for a hybrid post-quantum one), and mux
+/// membership events. Batches for a [`TrustTasksOps::monitor_subscribe_v0_3`]
+/// subscription arrive at 0.4.
+///
+/// Older batches (0.3, 0.2, 0.1) are converted and read the same way: their
+/// events carry no `envelope`, which means *not classified*, never
+/// classical. A 0.3 subscription can receive 0.3 batches from a mediator
+/// that reads its request by the 0.2 shape.
+///
+/// Returns `None` for anything else, and for a batch that does not parse
+/// (logged at `warn`), as [`decode_monitor_event`] does.
+pub fn decode_monitor_event_v0_4(
+    message: &Message,
+) -> Option<TrustTask<monitor::event::v0_4::Payload>> {
+    use serde::Deserialize as _;
+    use trust_tasks_rs::Payload as _;
+    if message.typ != ENVELOPE_TYPE {
+        return None;
+    }
+    let ty = message.body.get("type").and_then(Value::as_str)?;
+    let parsed = if ty == monitor::event::v0_4::Payload::TYPE_URI {
+        TrustTask::<monitor::event::v0_4::Payload>::deserialize(&message.body)
+    } else if ty == MONITOR_EVENT_V0_3 || ty == MONITOR_EVENT_V0_2 || ty == MONITOR_EVENT_V0_1 {
+        // 0.4 extends 0.3, and 0.3 extends 0.2, with optional members only.
+        let mut doc = message.body.clone();
+        if ty == MONITOR_EVENT_V0_1 {
+            monitor_event_to_v0_2(&mut doc);
+        }
+        doc["type"] = Value::String(monitor::event::v0_4::Payload::TYPE_URI.to_string());
+        TrustTask::<monitor::event::v0_4::Payload>::deserialize(doc)
+    } else {
+        return None;
+    };
+    parsed
+        .inspect_err(|e| warn!(r#type = ty, error = %e, "dropping a monitor/event batch that does not parse"))
+        .ok()
+}
+
+/// Rewrite a 0.4 monitor batch as the 0.3 one, in place: drop the envelope
+/// members 0.4 added to each traffic event. Membership events are the same.
+fn monitor_event_v0_4_to_v0_3(doc: &mut Value) {
+    doc["type"] = Value::String(MONITOR_EVENT_V0_3.to_string());
+    if let Some(events) = doc
+        .get_mut("payload")
+        .and_then(|p| p.get_mut("events"))
+        .and_then(Value::as_array_mut)
+    {
+        for event in events.iter_mut().filter_map(Value::as_object_mut) {
+            event.remove("envelope");
+            event.remove("pqKem");
+        }
+    }
+}
 
 /// Rewrite a 0.3 monitor batch as the 0.2 one, in place: drop the
 /// membership members 0.3 added. Its traffic events are the same.
@@ -3190,6 +3391,99 @@ mod tests {
             monitor_event("occurredAt"),
         );
         assert!(decode_monitor_event(&message).is_none());
+    }
+
+    /// A 0.4 batch: one traffic event that arrived hybrid post-quantum
+    /// with ML-KEM-1024, and the 0.3 membership event.
+    fn v0_4_message() -> Message {
+        let mut event = monitor_event("occurredAt");
+        event["envelope"] = json!("pqHybrid");
+        event["pqKem"] = json!("mlkem1024");
+        let mut message = monitor_message(MONITOR_EVENT_V0_4, event);
+        message.body["payload"]["membership"] = json!([membership_event()]);
+        message
+    }
+
+    #[test]
+    fn a_0_4_batch_carries_how_each_message_was_protected() {
+        let batch = decode_monitor_event_v0_4(&v0_4_message()).expect("a 0.4 batch");
+        let event = &batch.payload.events[0];
+        assert_eq!(
+            event.envelope,
+            Some(monitor::event::v0_4::EnvelopeProtection::PqHybrid)
+        );
+        assert_eq!(event.pq_kem, Some(monitor::event::v0_4::PqKem::Mlkem1024));
+        assert_eq!(
+            batch
+                .payload
+                .membership
+                .as_deref()
+                .unwrap_or_default()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn older_batches_decode_as_0_4_unclassified() {
+        // A 0.3 subscription can be served 0.3 batches by a mediator that reads
+        // its request by the 0.2 shape: no envelope means not classified.
+        let batch = decode_monitor_event_v0_4(&v0_3_message(Some(membership_event())))
+            .expect("a 0.3 batch, as 0.4");
+        assert_eq!(batch.payload.events[0].envelope, None);
+        assert_eq!(
+            batch
+                .payload
+                .membership
+                .as_deref()
+                .unwrap_or_default()
+                .len(),
+            1
+        );
+        let v0_1 = monitor_message(MONITOR_EVENT_V0_1, monitor_event("at"));
+        assert!(
+            decode_monitor_event_v0_4(&v0_1).is_some(),
+            "a 0.1 batch, as 0.4"
+        );
+    }
+
+    #[test]
+    fn older_decoders_read_a_0_4_batch_without_its_envelope_members() {
+        let batch = decode_monitor_event_v0_3(&v0_4_message()).expect("a 0.4 batch, as 0.3");
+        assert_eq!(batch.payload.events.len(), 1);
+        assert_eq!(
+            batch
+                .payload
+                .membership
+                .as_deref()
+                .unwrap_or_default()
+                .len(),
+            1
+        );
+        let batch = decode_monitor_event(&v0_4_message()).expect("a 0.4 batch, as 0.2");
+        assert_eq!(batch.payload.events.len(), 1);
+    }
+
+    #[test]
+    fn the_envelopes_filter_needs_subscribe_0_3() {
+        use monitor::subscribe::v0_3::EnvelopeProtection as E;
+        let watch = MonitorSubscription::new().envelopes([E::Classical, E::Unencrypted]);
+        let p = serde_json::to_value(watch.payload_v0_3().expect("a 0.3 payload")).unwrap();
+        assert_eq!(
+            p["filter"]["envelopes"],
+            json!(["classical", "unencrypted"])
+        );
+        // Without it, a 0.3 payload is the 0.2 one.
+        let plain =
+            serde_json::to_value(MonitorSubscription::new().payload_v0_3().unwrap()).unwrap();
+        let v0_2 = serde_json::to_value(MonitorSubscription::new().payload().unwrap()).unwrap();
+        assert_eq!(plain, v0_2);
+        // A membership-only tap takes no envelopes filter.
+        let refused = MonitorSubscription::new()
+            .traffic(false)
+            .envelopes([E::PqHybrid])
+            .payload_v0_3();
+        assert!(refused.is_err());
     }
 
     fn membership_event() -> Value {

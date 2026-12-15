@@ -102,25 +102,37 @@ digest = "sha256:1893fabb483d24671e95a0916dc00590026d0966eddcb16d7f2a2d9ad73e7d8
 slug = "messaging/monitor/event"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/messaging/monitor/event/0.2"
-digest = "sha256:25f52fd8095f35a56b475831b3a702b2508e12f5c602fc3b8c0f9f9d961f7817"
+digest = "sha256:4c53c5c81e1e9279aebfdeabafebdf2431cd6aeec88dddf6b2660e5baa07609c"
 
 [[task]]
 slug = "messaging/monitor/event"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/messaging/monitor/event/0.3"
-digest = "sha256:087cf8b4d80eff4849b186c958663dc42e0aa7aa0309dd2fee2d8ae40f635e43"
+digest = "sha256:1d01e5e6b83a6d0c7733b2b64ee91292bde2cbeaa8dfa1b5989f0b4a81af4fc2"
+
+[[task]]
+slug = "messaging/monitor/event"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/messaging/monitor/event/0.4"
+digest = "sha256:04917a774339ac032c08ff7de41db99e073a09a9138051d2ea856a29fa89d102"
 
 [[task]]
 slug = "messaging/monitor/subscribe"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/messaging/monitor/subscribe/0.1"
-digest = "sha256:910adeec2e1c529898289516b9cd2e83789c019eff98b15bae3a80dce43b5277"
+digest = "sha256:5994ddbce7aece0fec53f884bb9bc3f1db26608b11dad8def2cdc4aff866f759"
 
 [[task]]
 slug = "messaging/monitor/subscribe"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/messaging/monitor/subscribe/0.2"
-digest = "sha256:536be9624d7c311dc39464cb6f4ee24e5f4c3e6e3f92c238648731ea9302110f"
+digest = "sha256:cb53775b8c47785f687ca71d6d11a1e2e504855b2d92843f1dd273d89434def8"
+
+[[task]]
+slug = "messaging/monitor/subscribe"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/messaging/monitor/subscribe/0.3"
+digest = "sha256:9a461a53a719537ceffa9dc8ae8a836650006c25ad8515c0f168c81d671ac5e9"
 
 [[task]]
 slug = "messaging/monitor/unsubscribe"
@@ -246,7 +258,13 @@ digest = "sha256:baafcda30e527b819ec7807702433394b4619d68f9621c241526ac0a1305a4d
 slug = "messaging/stats/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/messaging/stats/show/0.1"
-digest = "sha256:afb8e7e8a159c5aa546b949b006bf880506e6463812124a964180c2ceb50fddd"
+digest = "sha256:8aad4563575f1b548c739f1136ce5ffdfa095a9d1694cb56168b837b826425ed"
+
+[[task]]
+slug = "messaging/stats/show"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/messaging/stats/show/0.2"
+digest = "sha256:94be25abe594f965d4113aa1e38dc06d3eabb40d88c974a58f2a71af452a37c0"
 
 [[task]]
 slug = "messaging/wake/request"

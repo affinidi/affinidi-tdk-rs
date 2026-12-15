@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.55.3] - 2026-12-15
+
+Post-quantum envelope reporting: monitor events and mediator statistics say how messages were protected
+
+- **`monitor_subscribe_v0_3`** sends `messaging/monitor/subscribe` 0.3. Its batches arrive at `messaging/monitor/event` 0.4, where each traffic event the mediator classified says how the message was protected as it arrived. `envelope` is `PqHybrid`, `Classical` or `Unencrypted`, and `pq_kem` is `Mlkem768` or `Mlkem1024` for a hybrid one. A missing `envelope` means the message was not classified, never classical.
+- **`MonitorSubscription::envelopes`** selects traffic events by envelope protection, for `monitor_subscribe_v0_3` only. For example, `[Classical, Unencrypted]` shows the messages that were not post-quantum protected. `monitor_subscribe_with` refuses a subscription that sets it.
+- **`decode_monitor_event_v0_4`** reads 0.4 batches, and 0.3, 0.2 and 0.1 batches converted to 0.4. A mediator that reads a 0.3 subscribe by its 0.2 shape sends 0.3 batches.
+- **`decode_monitor_event` and `decode_monitor_event_v0_3` now also read a 0.4 batch**, without its events' envelope members. Before, they dropped it as an unknown type.
+- **`stats_show_v0_2`** sends `messaging/stats/show` 0.2: `totals.received_by_envelope`, `totals.received_by_pq_kem` and `post_quantum` (whether the build opens hybrid envelopes, the KEMs it opens and advertises, and its accept profile).
+- A mediator that predates these versions refuses the 0.3 subscribe and the 0.2 stats as unsupported types; `monitor_subscribe_with` and `stats_show` still work there.
+- Pins `messaging/monitor/event` 0.4, `messaging/monitor/subscribe` 0.3 and `messaging/stats/show` 0.2 (trustoverip/dtgwg-trust-tasks-tf#1564, #1566). The older versions' bundles changed only their `deprecation` notes; their generated types are now `#[deprecated]`, which a caller still using them sees as a warning.
+- Additive: nothing changes on the wire for existing calls, and send, receive, ack and reconnect behaviour is unchanged.
+
 ## [0.55.2] - 2026-12-13
 
 Hybrid post-quantum DIDComm with ML-KEM-1024 when the recipient publishes it
