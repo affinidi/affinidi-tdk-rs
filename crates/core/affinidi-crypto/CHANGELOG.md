@@ -1,5 +1,20 @@
 # Affinidi Crypto Changelog
 
+## [0.5.5] - 2026-12-16
+
+The `MLKEM768-X25519` hybrid KEM key of TSP, behind the new `mlkem768-x25519` feature
+
+- **Added: `mlkem768_x25519` module and `KeyType::MlKem768X25519`** (`keys/_shared/0.5` §10).
+  `generate(seed)` mints a key pair from a 32-byte seed (the whole private key) or a fresh
+  random one; `public_key_from_seed` derives the 1216-byte public key;
+  `check_public_key` applies §10.2's check (1216 bytes, the ML-KEM-768 half passes FIPS 203
+  §7.2). `MULTICODEC_PUB` is the provisional `0x300000`.
+  - A key for TSP only. The bytes have the same shape as sealed transfer's X-Wing key, but
+    this key type is never an `XWingKeyAgreementKey2026`.
+  - The seed has no registered multicodec, so it has no exported form (§10.4).
+- **New feature `mlkem768-x25519`** (enables `ml-kem`), included in `post-quantum`. It uses
+  the `hpke` crate the workspace already builds for `affinidi-tsp`'s `pq`, same version.
+
 ## [0.5.4] - 2026-12-13
 
 ML-KEM-1024 key encapsulation and its hybrid JOSE key derivation, behind `ml-kem`

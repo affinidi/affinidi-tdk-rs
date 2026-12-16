@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-crypto"
-version = "0.5.4"
+version = "0.5.5"
 description = "Cryptographic primitives and JWK types for Affinidi TDK"
 edition.workspace = true
 authors.workspace = true
@@ -22,12 +22,15 @@ ed25519 = ["dep:ed25519-dalek"]
 # Post-quantum cryptography (experimental — W3C di-quantum-safe v0.3).
 # `post-quantum` is the umbrella flag; `ml-dsa` and `slh-dsa` can be enabled
 # individually. Off by default.
-post-quantum = ["ml-dsa", "slh-dsa", "ml-kem"]
+post-quantum = ["ml-dsa", "slh-dsa", "ml-kem", "mlkem768-x25519"]
 ml-dsa = ["dep:ml-dsa"]
 # ML-KEM-768 and ML-KEM-1024 (FIPS 203) key encapsulation, for the opt-in hybrid PQ DIDComm
 # envelope. With `jose` it also adds `jose::hybrid`.
 ml-kem = ["dep:ml-kem"]
 slh-dsa = ["dep:slh-dsa"]
+# The `MLKEM768-X25519` hybrid KEM key of TSP (keys/_shared/0.5 §10): minting and
+# checking the key only; affinidi-tsp seals and opens.
+mlkem768-x25519 = ["dep:hpke", "ml-kem"]
 # JOSE primitives (#327): ECDH-ES / ECDH-1PU Concat KDF, A256KW key wrap,
 # A256CBC-HS512 content encryption, EdDSA signing, and ECDH key agreement
 # (`jose::key_agreement`). Pulls in EdDSA via the `ed25519` feature.
@@ -58,6 +61,9 @@ ml-dsa = { version = "0.1.0", features = ["rand_core", "zeroize"], optional = tr
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"], optional = true }
 # Approved 2026-12-07 for PQ DIDComm; already in the workspace lockfile via hpke.
 ml-kem = { version = "0.3.2", features = ["zeroize"], optional = true }
+# Already in the workspace through affinidi-tsp (`pq`), same version and features
+# (hpke needs an AEAD feature to build at all, though only the KEM is used here).
+hpke = { version = "0.14", default-features = false, features = ["alloc", "mlkem", "x25519", "chacha", "hkdfsha2"], optional = true }
 # rand 0.10 / rand_core 0.10 is shared by every primitive here (dalek 3,
 # RustCrypto 0.14 curves, ml-dsa, slh-dsa via `signature` v3).
 rand_10 = { package = "rand", version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng", "thread_rng"] }

@@ -1810,6 +1810,166 @@ pub fn pack_pq(
     })
 }
 
+/// The sender's private signing key, tagged with its signature scheme (§8.1).
+///
+/// Which one a message carries is the sender's choice among the keys its VID
+/// publishes; [`crate::vid::sender_signing_scheme`] gives the rule.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum SigningKey<'a> {
+    /// Ed25519, the 32-byte private key.
+    Ed25519(&'a [u8; 32]),
+    /// ML-DSA-65 from its 32-byte seed, the form a key store holds.
+    #[cfg(feature = "pq")]
+    MlDsa65Seed(&'a [u8; crate::crypto::ml_dsa::SEED_LEN]),
+    /// ML-DSA-65 from its 4032-byte expanded key, the form the specification's
+    /// vectors publish.
+    #[cfg(feature = "pq")]
+    MlDsa65Expanded(&'a [u8; crate::crypto::ml_dsa::SK_LEN]),
+}
+
+impl std::fmt::Debug for SigningKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = match self {
+            SigningKey::Ed25519(_) => "Ed25519",
+            #[cfg(feature = "pq")]
+            SigningKey::MlDsa65Seed(_) => "MlDsa65Seed",
+            #[cfg(feature = "pq")]
+            SigningKey::MlDsa65Expanded(_) => "MlDsa65Expanded",
+        };
+        f.debug_tuple(scheme).field(&"[REDACTED]").finish()
+    }
+}
+
+impl SigningKey<'_> {
+    /// The scheme this key signs under.
+    pub fn scheme(&self) -> SignatureScheme {
+        match self {
+            SigningKey::Ed25519(_) => SignatureScheme::Ed25519,
+            #[cfg(feature = "pq")]
+            SigningKey::MlDsa65Seed(_) | SigningKey::MlDsa65Expanded(_) => SignatureScheme::MlDsa65,
+        }
+    }
+}
+
+/// The receiver's public encryption key, tagged with its KEM (§8.2).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum EncryptionKey<'a> {
+    /// `DHKEM(X25519, HKDF-SHA256)`, KEM `0x0020`: a 32-byte key.
+    X25519(&'a [u8; 32]),
+    /// The `MLKEM768-X25519` hybrid, KEM `0x647a`: a 1216-byte key.
+    #[cfg(feature = "pq")]
+    MlKem768X25519(&'a [u8; crate::crypto::hpke_pq::PK_LEN]),
+}
+
+/// A TSP signature scheme (§8.1), as a message's signature attachment says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignatureScheme {
+    /// Ed25519, under the indexed code `B#`.
+    Ed25519,
+    /// ML-DSA-65, under `1AAQ` (provisional).
+    MlDsa65,
+}
+
+/// Which scheme signed `wire_bytes`, read from its signature attachment
+/// without verifying anything.
+///
+/// For a receiver whose sender publishes keys of both schemes: it picks the
+/// verifying key of the scheme the message names, then verifies with it. That
+/// is safe because both keys belong to the sender's VID; what it must not do
+/// is accept a scheme its policy refuses, which is what `require_pq` on
+/// [`unpack_trying`] is for. A frame that does not parse is an error.
+pub fn signature_scheme(wire_bytes: &[u8]) -> Result<SignatureScheme, TspError> {
+    let decoded = Envelope::decode_full(wire_bytes)?;
+    let mut pos = decoded.content_end;
+    match decode_any_signature_frame(wire_bytes, &mut pos)? {
+        Signature::Ed25519(_) => Ok(SignatureScheme::Ed25519),
+        #[cfg(feature = "pq")]
+        Signature::MlDsa65(_) => Ok(SignatureScheme::MlDsa65),
+    }
+}
+
+/// Pack a direct TSP message with keys of any supported type: an Ed25519 or
+/// ML-DSA-65 signature, sealed under HPKE-Base to an X25519 or
+/// `MLKEM768-X25519` key.
+///
+/// The general form of [`pack`] (Ed25519 and X25519) and [`pack_pq`] (ML-DSA-65
+/// and the hybrid), including the mixed shapes a VID with both kinds of keys
+/// produces. Direct messages only, no hops and no padding, like [`pack_pq`].
+///
+/// Choose the signing key with [`crate::vid::sender_signing_scheme`] and the
+/// encryption key with [`crate::vid::tsp_encryption_key`].
+pub fn pack_with_keys(
+    payload: &[u8],
+    message_type: MessageType,
+    sender_vid: &str,
+    receiver_vid: &str,
+    sender_signing_key: SigningKey<'_>,
+    receiver_encryption_key: EncryptionKey<'_>,
+) -> Result<PackedMessage, TspError> {
+    let envelope = Envelope::new(message_type, sender_vid, receiver_vid);
+    let envelope_fields = envelope.encode_fields()?;
+
+    let (payload_frame, thread_digest) = encode_payload_frame_with(
+        PkaeScheme::HpkeBase,
+        payload,
+        message_type,
+        &[],
+        sender_vid,
+        &envelope_fields,
+        None,
+        &Padding::None,
+        &FixedInputs::FRESH,
+    )?;
+
+    let ciphertext = match receiver_encryption_key {
+        EncryptionKey::X25519(key) => {
+            let sealed = hpke::seal(&payload_frame, &envelope_fields, key, wire::TSP_INFO)?;
+            let mut ciphertext = Vec::with_capacity(ENC_LEN + sealed.ciphertext.len());
+            ciphertext.extend_from_slice(&sealed.enc);
+            ciphertext.extend_from_slice(&sealed.ciphertext);
+            ciphertext
+        }
+        #[cfg(feature = "pq")]
+        EncryptionKey::MlKem768X25519(key) => {
+            use crate::crypto::hpke_pq;
+            let sealed = hpke_pq::seal(&payload_frame, &envelope_fields, key, wire::TSP_INFO)?;
+            let mut ciphertext = Vec::with_capacity(hpke_pq::ENC_LEN + sealed.ciphertext.len());
+            ciphertext.extend_from_slice(sealed.enc.as_slice());
+            ciphertext.extend_from_slice(&sealed.ciphertext);
+            ciphertext
+        }
+    };
+
+    let mut body = Vec::new();
+    wire::encode_variable_data(wire::TSP_HPKE_BASE_CIPHERTEXT, &ciphertext, &mut body);
+
+    let mut wire_bytes = envelope::finalize_frame(&envelope_fields, &body)?;
+    match sender_signing_key {
+        SigningKey::Ed25519(key) => {
+            let signature = signing::sign(&wire_bytes, key)?;
+            encode_signature_frame(&signature, &mut wire_bytes);
+        }
+        #[cfg(feature = "pq")]
+        SigningKey::MlDsa65Seed(seed) => {
+            let signature = crate::crypto::ml_dsa::sign_with_seed(&wire_bytes, seed)?;
+            encode_ml_dsa_signature_frame(&signature, &mut wire_bytes);
+        }
+        #[cfg(feature = "pq")]
+        SigningKey::MlDsa65Expanded(key) => {
+            let signature = crate::crypto::ml_dsa::sign(&wire_bytes, key)?;
+            encode_ml_dsa_signature_frame(&signature, &mut wire_bytes);
+        }
+    }
+
+    Ok(PackedMessage {
+        bytes: wire_bytes,
+        thread_digest,
+    })
+}
+
 /// The receiver's private key, tagged with the KEM it belongs to.
 ///
 /// The tag is not redundant with the key bytes: both KEMs take a 32-byte
@@ -1892,6 +2052,197 @@ pub fn unpack_with(
         }
         _ => Err(source),
     }
+}
+
+/// The KEM that opened a message, and which of the caller's keys it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpenedWith {
+    /// The message was signed only (§3.5): no KEM, no key.
+    SignedOnly,
+    /// `DHKEM(X25519, HKDF-SHA256)`, HPKE-Base or the sealed box, with the key at
+    /// `index` in the slice the caller passed.
+    X25519 {
+        /// Index into the caller's keys.
+        index: usize,
+    },
+    /// The `MLKEM768-X25519` hybrid, with the key at `index` in the caller's slice.
+    MlKem768X25519 {
+        /// Index into the caller's keys.
+        index: usize,
+    },
+}
+
+impl OpenedWith {
+    /// Whether the message was protected by the post-quantum hybrid KEM.
+    pub fn is_post_quantum(self) -> bool {
+        matches!(self, OpenedWith::MlKem768X25519 { .. })
+    }
+}
+
+/// The body of a received message, as far as choosing a decryption key needs it.
+enum BodyKind {
+    SignedOnly,
+    SealedBox,
+    /// HPKE-Base, with the length of `CONCAT(enc, ct)`.
+    HpkeBase(usize),
+}
+
+fn body_kind(wire_bytes: &[u8]) -> Result<BodyKind, TspError> {
+    let decoded = Envelope::decode_full(wire_bytes)?;
+    let mut pos = decoded.header_len;
+    if let Some(range) =
+        wire::decode_variable_data_range(wire::TSP_HPKE_BASE_CIPHERTEXT, wire_bytes, &mut pos)
+    {
+        return Ok(BodyKind::HpkeBase(range.len()));
+    }
+    let mut pos = decoded.header_len;
+    if wire::decode_variable_data_range(wire::TSP_SEALED_BOX_CIPHERTEXT, wire_bytes, &mut pos)
+        .is_some()
+    {
+        return Ok(BodyKind::SealedBox);
+    }
+    Ok(BodyKind::SignedOnly)
+}
+
+/// Unpack a message sealed to one of several keys the receiver holds, when the
+/// message itself does not say which.
+///
+/// TSP Rev 3 §8.2.2 selects the KEM by the receiver's key type and §9.2.10 has
+/// no ciphertext code naming it, so a receiver that publishes both an
+/// `MLKEM768-X25519` key and an X25519 key cannot tell from the bytes which one
+/// a sender used (`keys/_shared/0.5` §10.3). This tries them in the order that
+/// section gives: every hybrid key first, then every X25519 key. HPKE binds the
+/// KEM identifier into the key schedule, so a wrong key fails at the AEAD tag
+/// rather than yielding plaintext, and only that failure moves on to the next
+/// key. Any other failure — a bad signature, a malformed frame — is returned at
+/// once.
+///
+/// - **`decryption_keys`**: the receiver's *active* keys only. A retired or
+///   revoked key must not be passed: §10.3 forbids trying it, and this function
+///   cannot tell.
+/// - **`require_pq`**: the receiver's effective posture is `pq`
+///   (`vta/dids/_shared/0.5` §21.6 item 3). Then no X25519 key is tried, a
+///   signed-only, sealed-box or classically signed message is refused, and so is a ciphertext
+///   too short to be the hybrid's, all with [`TspError::PqRequired`].
+///
+/// A ciphertext shorter than the hybrid's encapsulated key and tag
+/// (`hpke_pq::ENC_LEN + hpke_pq::TAG_LEN`) can only be X25519's, so the hybrid
+/// keys are skipped for it without a decapsulation.
+///
+/// Returns the message and [`OpenedWith`], so the caller can seal its reply
+/// under the same KEM and record which key opened it (§10.3).
+pub fn unpack_trying(
+    wire_bytes: &[u8],
+    decryption_keys: &[DecryptionKey<'_>],
+    sender_signing_key: VerifyingKey<'_>,
+    require_pq: bool,
+) -> Result<(UnpackedMessage, OpenedWith), TspError> {
+    if require_pq && matches!(sender_signing_key, VerifyingKey::Ed25519(_)) {
+        return Err(TspError::PqRequired(
+            "the sender's signature is Ed25519, not ML-DSA-65".into(),
+        ));
+    }
+
+    let x25519 = || {
+        decryption_keys
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| matches!(k, DecryptionKey::X25519(_)))
+    };
+
+    match body_kind(wire_bytes)? {
+        BodyKind::SignedOnly => {
+            // A signed-only message has no confidentiality at all, so a `pq`
+            // receiver refuses it like any other unencrypted message (§21.6).
+            if require_pq {
+                return Err(TspError::PqRequired(
+                    "a signed-only message is not encrypted".into(),
+                ));
+            }
+            // No KEM, so no key is used; any one satisfies the signature.
+            let key = decryption_keys
+                .first()
+                .copied()
+                .ok_or_else(|| TspError::InvalidMessage("no decryption key supplied".into()))?;
+            unpack_with(wire_bytes, key, sender_signing_key).map(|m| (m, OpenedWith::SignedOnly))
+        }
+        BodyKind::SealedBox => {
+            if require_pq {
+                return Err(TspError::PqRequired(
+                    "the libsodium sealed box is X25519 only".into(),
+                ));
+            }
+            try_keys(wire_bytes, x25519(), sender_signing_key, |index| {
+                OpenedWith::X25519 { index }
+            })
+        }
+        BodyKind::HpkeBase(len) => {
+            // The hybrid keys' tag failure, returned when no X25519 key follows.
+            #[allow(unused_mut)]
+            let mut hybrid_failure: Option<TspError> = None;
+            #[cfg(feature = "pq")]
+            {
+                use crate::crypto::hpke_pq;
+                let hybrid_fits = len >= hpke_pq::ENC_LEN + hpke_pq::TAG_LEN;
+                if require_pq && !hybrid_fits {
+                    return Err(TspError::PqRequired(
+                        "the ciphertext is too short to be sealed to the hybrid key".into(),
+                    ));
+                }
+                let hybrid = decryption_keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| matches!(k, DecryptionKey::MlKem768X25519(_)));
+                if hybrid_fits && hybrid.clone().next().is_some() {
+                    match try_keys(wire_bytes, hybrid, sender_signing_key, |index| {
+                        OpenedWith::MlKem768X25519 { index }
+                    }) {
+                        Ok(opened) => return Ok(opened),
+                        Err(e) if require_pq => return Err(e),
+                        Err(e @ TspError::Hpke(_)) => hybrid_failure = Some(e),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            #[cfg(not(feature = "pq"))]
+            let _ = len;
+            if require_pq {
+                return Err(TspError::PqRequired(
+                    "no post-quantum decryption key opens this message".into(),
+                ));
+            }
+            if let Some(e) = hybrid_failure
+                && x25519().next().is_none()
+            {
+                return Err(e);
+            }
+            try_keys(wire_bytes, x25519(), sender_signing_key, |index| {
+                OpenedWith::X25519 { index }
+            })
+        }
+    }
+}
+
+/// Try `keys` in turn; a failure at the AEAD tag moves to the next one, any other
+/// failure is returned. The last tag failure is returned when none opens it.
+fn try_keys<'k, 'a: 'k>(
+    wire_bytes: &[u8],
+    keys: impl Iterator<Item = (usize, &'k DecryptionKey<'a>)>,
+    sender_signing_key: VerifyingKey<'_>,
+    opened: impl Fn(usize) -> OpenedWith,
+) -> Result<(UnpackedMessage, OpenedWith), TspError> {
+    let mut last = None;
+    for (index, key) in keys {
+        match unpack_with(wire_bytes, *key, sender_signing_key) {
+            Ok(message) => return Ok((message, opened(index))),
+            Err(e @ (TspError::Hpke(_) | TspError::SealedBox(_))) => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        TspError::InvalidMessage("no decryption key of the message's KEM was supplied".into())
+    }))
 }
 
 fn unpack_inner(

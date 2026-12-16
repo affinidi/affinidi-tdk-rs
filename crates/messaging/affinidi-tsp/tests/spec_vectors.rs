@@ -1228,3 +1228,226 @@ fn encryption_key_types_reads_each_identifiers_published_key() {
         assert_eq!(encryption_key_types(&doc), [want], "{id}");
     }
 }
+
+/// `unpack_trying`: a receiver holding an X25519 key and an `MLKEM768-X25519`
+/// key cannot tell from the ciphertext which one a sender used
+/// (`keys/_shared/0.5` §10.3), so it tries them, hybrid first, and records which
+/// opened the message. Under a `pq` posture it never falls back to X25519
+/// (`vta/dids/_shared/0.5` §21.6 item 3).
+#[cfg(feature = "pq")]
+mod trial_decryption {
+    use super::*;
+    use affinidi_tsp::TspError;
+    use affinidi_tsp::crypto::{hpke_pq, ml_dsa};
+    use affinidi_tsp::message::direct::{DecryptionKey, OpenedWith, VerifyingKey, unpack_trying};
+
+    fn sized<const N: usize>(v: &Vectors, id: &str, field: &str) -> Box<[u8; N]> {
+        qb64(&v.id(id, field))
+            .into_boxed_slice()
+            .try_into()
+            .unwrap()
+    }
+
+    struct Pq {
+        message: Vec<u8>,
+        bob: Box<[u8; hpke_pq::SK_LEN]>,
+        alice_enc: Box<[u8; hpke_pq::SK_LEN]>,
+        alice_sig: Box<[u8; ml_dsa::PK_LEN]>,
+    }
+
+    fn pq() -> Pq {
+        let v = Vectors::load();
+        Pq {
+            message: qb64(&v.field("direct-hpke-base-pq", "message")),
+            bob: sized(&v, "pq_bob", "skE"),
+            alice_enc: sized(&v, "pq_alice", "skE"),
+            alice_sig: sized(&v, "pq_alice", "pkS"),
+        }
+    }
+
+    /// The classical `direct-hpke-base` vector: its message, its receiver's
+    /// X25519 key and its sender's Ed25519 key.
+    fn classical() -> (Vec<u8>, [u8; 32], [u8; 32]) {
+        let v = Vectors::load();
+        let name = "direct-hpke-base";
+        let sender = v.field(name, "sender");
+        let receiver = v.field(name, "receiver");
+        (
+            qb64(&v.field(name, "message")),
+            key(&v.id(&receiver, "skE")),
+            key(&v.id(&sender, "pkS")),
+        )
+    }
+
+    #[test]
+    fn a_hybrid_message_opens_with_the_hybrid_key_and_says_so() {
+        let p = pq();
+        let x = [9u8; 32];
+        let (msg, opened) = unpack_trying(
+            &p.message,
+            &[
+                DecryptionKey::X25519(&x),
+                DecryptionKey::MlKem768X25519(&p.bob),
+            ],
+            VerifyingKey::MlDsa65(&p.alice_sig),
+            false,
+        )
+        .expect("opens with the hybrid key");
+        assert_eq!(msg.payload, b"hello world");
+        assert_eq!(opened, OpenedWith::MlKem768X25519 { index: 1 });
+        assert!(opened.is_post_quantum());
+    }
+
+    #[test]
+    fn a_wrong_hybrid_key_fails_at_the_tag_and_the_next_one_is_tried() {
+        let p = pq();
+        let (_, opened) = unpack_trying(
+            &p.message,
+            &[
+                DecryptionKey::MlKem768X25519(&p.alice_enc),
+                DecryptionKey::MlKem768X25519(&p.bob),
+            ],
+            VerifyingKey::MlDsa65(&p.alice_sig),
+            true,
+        )
+        .expect("the second hybrid key opens it");
+        assert_eq!(opened, OpenedWith::MlKem768X25519 { index: 1 });
+    }
+
+    #[test]
+    fn no_right_key_is_an_hpke_failure_not_plaintext() {
+        let p = pq();
+        let err = unpack_trying(
+            &p.message,
+            &[DecryptionKey::MlKem768X25519(&p.alice_enc)],
+            VerifyingKey::MlDsa65(&p.alice_sig),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TspError::Hpke(_)), "{err}");
+    }
+
+    #[test]
+    fn a_classical_message_skips_the_hybrid_key_by_length_and_opens_with_x25519() {
+        let (message, x, sig) = classical();
+        let p = pq();
+        let (msg, opened) = unpack_trying(
+            &message,
+            &[
+                DecryptionKey::MlKem768X25519(&p.bob),
+                DecryptionKey::X25519(&x),
+            ],
+            VerifyingKey::Ed25519(&sig),
+            false,
+        )
+        .expect("opens with X25519");
+        assert_eq!(msg.payload, b"hello world");
+        assert_eq!(opened, OpenedWith::X25519 { index: 1 });
+        assert!(!opened.is_post_quantum());
+    }
+
+    #[test]
+    fn under_pq_a_classical_signature_is_refused() {
+        let (message, x, sig) = classical();
+        let err = unpack_trying(
+            &message,
+            &[DecryptionKey::X25519(&x)],
+            VerifyingKey::Ed25519(&sig),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TspError::PqRequired(_)), "{err}");
+    }
+
+    #[test]
+    fn under_pq_x25519_is_never_tried() {
+        // The classical vector's ciphertext is too short to be the hybrid's, so a
+        // `pq` receiver refuses it without decrypting, even holding the X25519
+        // key that would open it. The signature key is ML-DSA here so that the
+        // refusal comes from the KEM, not the signature.
+        let (message, x, _) = classical();
+        let p = pq();
+        let err = unpack_trying(
+            &message,
+            &[
+                DecryptionKey::MlKem768X25519(&p.bob),
+                DecryptionKey::X25519(&x),
+            ],
+            VerifyingKey::MlDsa65(&p.alice_sig),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TspError::PqRequired(_)), "{err}");
+    }
+
+    #[test]
+    fn a_sealed_box_is_refused_under_pq() {
+        let v = Vectors::load();
+        let name = "direct-sealed-box";
+        let receiver = v.field(name, "receiver");
+        let message = qb64(&v.field(name, "message"));
+        let x = key(&v.id(&receiver, "skE"));
+        let p = pq();
+        let err = unpack_trying(
+            &message,
+            &[DecryptionKey::X25519(&x)],
+            VerifyingKey::MlDsa65(&p.alice_sig),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TspError::PqRequired(_)), "{err}");
+    }
+
+    #[test]
+    fn a_classical_sealed_box_opens_and_reports_x25519() {
+        let v = Vectors::load();
+        let name = "direct-sealed-box";
+        let sender = v.field(name, "sender");
+        let receiver = v.field(name, "receiver");
+        let message = qb64(&v.field(name, "message"));
+        let x = key(&v.id(&receiver, "skE"));
+        let sig = key(&v.id(&sender, "pkS"));
+        let (_, opened) = unpack_trying(
+            &message,
+            &[DecryptionKey::X25519(&[3u8; 32]), DecryptionKey::X25519(&x)],
+            VerifyingKey::Ed25519(&sig),
+            false,
+        )
+        .expect("the second X25519 key opens the sealed box");
+        assert_eq!(opened, OpenedWith::X25519 { index: 1 });
+    }
+
+    #[test]
+    fn a_signed_only_message_reports_no_kem() {
+        let v = Vectors::load();
+        let name = "direct-signed-only";
+        let sender = v.field(name, "sender");
+        let message = qb64(&v.field(name, "message"));
+        let sig = key(&v.id(&sender, "pkS"));
+        let (_, opened) = unpack_trying(
+            &message,
+            &[DecryptionKey::X25519(&[3u8; 32])],
+            VerifyingKey::Ed25519(&sig),
+            false,
+        )
+        .expect("a signed-only message needs no key");
+        assert_eq!(opened, OpenedWith::SignedOnly);
+    }
+
+    #[test]
+    fn a_signed_only_message_is_refused_under_pq() {
+        // No confidentiality at all, so `pq` refuses it whatever signs it. The
+        // signature key is ML-DSA so the refusal comes from the body kind.
+        let v = Vectors::load();
+        let message = qb64(&v.field("direct-signed-only", "message"));
+        let p = pq();
+        let err = unpack_trying(
+            &message,
+            &[DecryptionKey::MlKem768X25519(&p.bob)],
+            VerifyingKey::MlDsa65(&p.alice_sig),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TspError::PqRequired(_)), "{err}");
+    }
+}

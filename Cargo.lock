@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -112,6 +112,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hmac 0.13.0",
+ "hpke",
  "k256",
  "ml-dsa",
  "ml-kem",
@@ -183,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -803,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -985,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.7.1"
+version = "0.7.3"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -2402,7 +2403,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.7",
 ]
 
 [[package]]

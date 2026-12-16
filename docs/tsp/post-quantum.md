@@ -76,14 +76,36 @@ and a hybrid encryption key 1216. So:
   document must still publish an Ed25519 key too, because `ResolvedVid`
   requires one; carrying the VID's signature key type in `ResolvedVid` itself
   is a breaking change left for the release that wires the receive path.
-- No resolver produces a hybrid encryption key, and no store holds a
-  post-quantum key.
+- `vid::tsp_encryption_key` (from 0.7.2) gives a sender the key to seal to: the
+  one a `TSPTransport` service names in `encryptionKey`, else the first hybrid
+  key ahead of X25519. A hybrid key that does not decode is an error, never a
+  fallback. With `require_pq` (the receiver's effective posture is `pq`, or the
+  sender's own policy) only a hybrid key is acceptable, so a document whose
+  hybrid key was removed is refused rather than sealed to classically. No store
+  holds a post-quantum key yet.
+- `message::direct::unpack_trying` (from 0.7.2) opens a message sealed to one of
+  several keys the receiver holds, hybrid first, reports which one opened it, and
+  with `require_pq` never falls back to X25519 (`vta/dids/_shared/0.5` §21.6).
   - `DidVidResolver::encryption_key_types` (from 0.7.1) does report that a VID
     publishes one: a `keyAgreement` Multikey under the provisional
     private-use multicodec `0x300000`, as the Appendix A vectors publish it.
   - That is enough to tell which KEM sealed a message, not to seal or open one.
-- The SDK and the mediator cannot send or receive one.
-- `pack_pq` is direct messages only — no hops, no padding, no referral. Those
+- From 0.7.3 a sender and receiver have the rest of what they need:
+  - `vid::vid_keys` / `DidVidResolver::vid_keys` read every TSP key a document
+    publishes, the key to seal to and the effective posture, for any VID,
+    including a `pq` one with no Ed25519 or no X25519 key.
+  - `vid::sender_signing_key` picks ML-DSA-65 when the receiver's effective
+    posture is `hybrid` or `pq` and the sender holds one, else Ed25519
+    (`vta/dids/_shared/0.5` §21.6).
+  - `message::direct::pack_with_keys` packs with any signing key and any
+    encryption key, the seed form of ML-DSA-65 included.
+  - `message::direct::signature_scheme` tells a receiver which of its sender's
+    keys to verify with.
+  - `affinidi-secrets-resolver` 0.7.5 (`mlkem768-x25519`) mints and holds the
+    hybrid encryption key: `Secret::generate_mlkem768_x25519`. Its seed has no
+    registered multicodec, so it is persisted as raw bytes or re-derived.
+- The SDK and the mediator do not call these yet.
+- `pack_pq` and `pack_with_keys` are direct messages only — no hops, no padding, no referral. Those
   live in the payload frame, which is identical across key types, so widening it
   is plumbing rather than protocol.
 

@@ -1,5 +1,57 @@
 # Affinidi TSP Changelog
 
+## [0.7.3] - 2026-12-16
+
+Sign with ML-DSA-65 to hybrid and pq receivers, pack with any key pair, and read the keys of a pq-only VID
+
+- **Added: `message::direct::pack_with_keys(payload, type, sender, receiver, SigningKey,
+  EncryptionKey)`**, with `SigningKey` (Ed25519, ML-DSA-65 from its 32-byte seed, or
+  ML-DSA-65 expanded) and `EncryptionKey` (X25519 or `MLKEM768-X25519`). Every pairing,
+  including the mixed ones a VID with both kinds of keys produces. Direct messages only.
+- **Added: `message::direct::signature_scheme(bytes)` and `SignatureScheme`**: which scheme
+  signed a message, read from its attachment without verifying, so a receiver whose sender
+  publishes both keys picks the verifying key the message names.
+- **Added: `vid::sender_signing_scheme(receiver_posture, has_ed25519, has_ml_dsa_65)` and
+  `vid::sender_signing_key(receiver_posture, ed25519, ml_dsa_65_seed)`**
+  (`vta/dids/_shared/0.5` §21.6). ML-DSA-65 when the receiver's effective posture is
+  `hybrid` or `pq` and the sender holds one; Ed25519 otherwise. A `pq` receiver and a sender
+  without ML-DSA-65 is `TspError::PqRequired`.
+- **Added: `vid::VidKeys`, `vid::vid_keys(did, &Document)` and `DidVidResolver::vid_keys(did)`**:
+  every TSP key a document publishes, the encryption key to seal to and the effective
+  posture, for any VID, including one with no Ed25519 or no X25519 key, which `ResolvedVid`
+  cannot hold. `ResolvedVid` and `resolve_did` are unchanged.
+- **Added: `PublishedEncryptionKey::id`, `as_encryption_key` and `is_post_quantum`.**
+- **Added: `crypto::ml_dsa::sign_with_seed`, `public_key_from_seed` and `SEED_LEN`**: the
+  32-byte seed a key store holds signs the same as the expanded key.
+- Requires `affinidi-did-common` 0.6.6 (for `posture`).
+
+## [0.7.2] - 2026-12-16
+
+Choose the TSP encryption key a document names, and open a message sealed to one of several keys
+
+- **Added: `vid::tsp_encryption_key(&Document, require_pq)`, `DidVidResolver::tsp_encryption_key(did, require_pq)`,
+  `vid::PublishedEncryptionKey` and `vid::TSP_ENCRYPTION_KEY_MEMBER`** (`keys/_shared/0.5`
+  §10.3, `vta/dids/_shared/0.5` §21.6).
+  - The key a `TSPTransport` service names in `encryptionKey` is used, and only it: a name
+    that is not an X25519 or `MLKEM768-X25519` key under `keyAgreement` is an error.
+  - Unnamed, with `pq`, the first hybrid key wins over X25519. A hybrid key that does not
+    decode is an error, never a fallback to X25519.
+  - With `require_pq`, only a hybrid key is acceptable: a named X25519 key, or a document
+    with no hybrid key, is `TspError::PqRequired`. A stripped hybrid key leaves no error to
+    detect, so a sender that must not downgrade says so here.
+- **Added: `message::direct::unpack_trying(bytes, keys, verifying_key, require_pq)` and
+  `OpenedWith`.** A receiver publishing both key types tries every hybrid key, then every
+  X25519 key; only a failure at the AEAD tag moves on. A ciphertext too short to be the
+  hybrid's skips the hybrid keys without a decapsulation. It returns which key opened the
+  message, so a reply can be sealed under the same KEM.
+  - With `require_pq` (the receiver's posture is `pq`) no X25519 key is tried, and a
+    signed-only message, a sealed box, an Ed25519 signature or a ciphertext too short for
+    the hybrid is refused
+    with the new `TspError::PqRequired`.
+- **Added: `TspError::PqRequired`** (`TspError` is `#[non_exhaustive]`).
+- Callers must pass only *active* keys to `unpack_trying`: §10.3 forbids trying a retired
+  or revoked one.
+
 ## [0.7.1] - 2026-12-15
 
 `DidVidResolver` reports which TSP encryption key types a VID publishes, including the `MLKEM768-X25519` hybrid
