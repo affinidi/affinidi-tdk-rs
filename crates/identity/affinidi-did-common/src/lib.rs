@@ -24,6 +24,7 @@ pub mod document;
 pub mod key_negotiation;
 pub mod network;
 pub mod one_or_many;
+pub mod posture;
 pub mod scid;
 pub mod service;
 pub mod verification_method;
@@ -39,6 +40,7 @@ pub use did_method::peer::{
 };
 pub use document::DocumentExt;
 pub use network::NetworkError;
+pub use posture::{CryptoPosture, PostureReport, crypto_posture};
 
 /// This type is `#[non_exhaustive]`: callers must include a wildcard arm when
 /// matching, so future additions do not constitute breaking changes.

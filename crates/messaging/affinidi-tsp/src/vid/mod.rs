@@ -11,7 +11,8 @@ pub mod did_resolver;
 pub use did_resolver::MlDsa65VerifyingKey;
 #[cfg(feature = "did-resolver")]
 pub use did_resolver::{
-    DidVidResolver, EncryptionKeyType, MLKEM768_X25519_PUB, TSP_SERVICE_TYPE, encryption_key_types,
+    DidVidResolver, EncryptionKeyType, MLKEM768_X25519_PUB, PublishedEncryptionKey,
+    TSP_ENCRYPTION_KEY_MEMBER, TSP_SERVICE_TYPE, encryption_key_types, tsp_encryption_key,
 };
 
 use serde::{Deserialize, Serialize};

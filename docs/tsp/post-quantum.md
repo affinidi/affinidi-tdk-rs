@@ -76,8 +76,13 @@ and a hybrid encryption key 1216. So:
   document must still publish an Ed25519 key too, because `ResolvedVid`
   requires one; carrying the VID's signature key type in `ResolvedVid` itself
   is a breaking change left for the release that wires the receive path.
-- No resolver produces a hybrid encryption key, and no store holds a
-  post-quantum key.
+- `vid::tsp_encryption_key` (from 0.7.2) gives a sender the key to seal to: the
+  one a `TSPTransport` service names in `encryptionKey`, else the first hybrid
+  key ahead of X25519. A hybrid key that does not decode is an error, never a
+  fallback. No store holds a post-quantum key yet.
+- `message::direct::unpack_trying` (from 0.7.2) opens a message sealed to one of
+  several keys the receiver holds, hybrid first, reports which one opened it, and
+  with `require_pq` never falls back to X25519 (`vta/dids/_shared/0.5` §21.6).
   - `DidVidResolver::encryption_key_types` (from 0.7.1) does report that a VID
     publishes one: a `keyAgreement` Multikey under the provisional
     private-use multicodec `0x300000`, as the Appendix A vectors publish it.

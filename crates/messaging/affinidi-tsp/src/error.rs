@@ -73,6 +73,12 @@ pub enum TspError {
     #[error("VID error: {0}")]
     Vid(String),
 
+    /// A message refused because its receiver requires post-quantum protection
+    /// (cryptographic posture `pq`, `vta/dids/_shared/0.5` §21.5 and §21.6) and
+    /// the message is not protected that way: sealed or signed classically.
+    #[error("post-quantum protection required: {0}")]
+    PqRequired(String),
+
     #[error("VID not found: {0}")]
     VidNotFound(String),
 
