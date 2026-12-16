@@ -1963,7 +1963,7 @@ fn body_kind(wire_bytes: &[u8]) -> Result<BodyKind, TspError> {
 ///   cannot tell.
 /// - **`require_pq`**: the receiver's effective posture is `pq`
 ///   (`vta/dids/_shared/0.5` §21.6 item 3). Then no X25519 key is tried, a
-///   sealed-box or classically signed message is refused, and so is a ciphertext
+///   signed-only, sealed-box or classically signed message is refused, and so is a ciphertext
 ///   too short to be the hybrid's, all with [`TspError::PqRequired`].
 ///
 /// A ciphertext shorter than the hybrid's encapsulated key and tag
@@ -1993,6 +1993,13 @@ pub fn unpack_trying(
 
     match body_kind(wire_bytes)? {
         BodyKind::SignedOnly => {
+            // A signed-only message has no confidentiality at all, so a `pq`
+            // receiver refuses it like any other unencrypted message (§21.6).
+            if require_pq {
+                return Err(TspError::PqRequired(
+                    "a signed-only message is not encrypted".into(),
+                ));
+            }
             // No KEM, so no key is used; any one satisfies the signature.
             let key = decryption_keys
                 .first()

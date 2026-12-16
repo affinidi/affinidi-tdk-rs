@@ -20,7 +20,8 @@ Choose the TSP encryption key a document names, and open a message sealed to one
   hybrid's skips the hybrid keys without a decapsulation. It returns which key opened the
   message, so a reply can be sealed under the same KEM.
   - With `require_pq` (the receiver's posture is `pq`) no X25519 key is tried, and a
-    sealed box, an Ed25519 signature or a ciphertext too short for the hybrid is refused
+    signed-only message, a sealed box, an Ed25519 signature or a ciphertext too short for
+    the hybrid is refused
     with the new `TspError::PqRequired`.
 - **Added: `TspError::PqRequired`** (`TspError` is `#[non_exhaustive]`).
 - Callers must pass only *active* keys to `unpack_trying`: §10.3 forbids trying a retired

@@ -1433,4 +1433,21 @@ mod trial_decryption {
         .expect("a signed-only message needs no key");
         assert_eq!(opened, OpenedWith::SignedOnly);
     }
+
+    #[test]
+    fn a_signed_only_message_is_refused_under_pq() {
+        // No confidentiality at all, so `pq` refuses it whatever signs it. The
+        // signature key is ML-DSA so the refusal comes from the body kind.
+        let v = Vectors::load();
+        let message = qb64(&v.field("direct-signed-only", "message"));
+        let p = pq();
+        let err = unpack_trying(
+            &message,
+            &[DecryptionKey::MlKem768X25519(&p.bob)],
+            VerifyingKey::MlDsa65(&p.alice_sig),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TspError::PqRequired(_)), "{err}");
+    }
 }
