@@ -9,9 +9,11 @@
   DID URL's, signing key for every service it authenticates to. `None`, the
   default for every profile, logs in unsigned as before. Not signing a
   login that was asked to be signed is an error, never a silent fallback.
-- A signed and an unsigned login of one profile are cached under different
-  keys, so changing the choice never returns a token won the other way; the
-  next `authenticate` runs a new handshake. `invalidate` drops both.
+- An unsigned login and a login signed by each signer are cached under
+  different keys, so changing the choice — including moving to another
+  signing key, an ML-DSA key in place of an Ed25519 one, say — never returns
+  a token won the other way; the next `authenticate` runs a new handshake.
+  `invalidate` drops the unsigned record and the current signer's.
 - A login handled by `CustomAuthHandlers` cannot be signed: with a signer set
   it fails with `DIDAuthError::DIDComm` rather than go unsigned. Only
   `authentication` keys sign a login.

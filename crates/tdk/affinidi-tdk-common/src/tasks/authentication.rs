@@ -609,9 +609,13 @@ impl AuthenticationCacheInner {
                     service = %service_endpoint_did,
                     "invalidating authentication record"
                 );
-                // Both: a record under the other choice is stale too.
-                for signed in [false, true] {
-                    let key = hash(&profile_did, &service_endpoint_did, signed);
+                // The unsigned record and the current signer's: either may
+                // hold this pair's session. A record won under an earlier
+                // signer is never read again and only waits to expire.
+                let (signed, _) = self
+                    .authenticator
+                    .login_key(&profile_did, &service_endpoint_did);
+                for key in [hash(&profile_did, &service_endpoint_did, None), signed] {
                     self.authenticator.cache.invalidate(&key).await;
                 }
                 false
@@ -625,8 +629,8 @@ impl AuthenticationCacheInner {
 }
 
 impl Authenticator {
-    /// The cache key of the pair, and the signer its login uses: a signed and
-    /// an unsigned login of one profile never share an entry.
+    /// The cache key of the pair, and the signer its login uses: an unsigned
+    /// login and logins signed by different keys never share an entry.
     fn login_key(&self, profile_did: &str, service_endpoint_did: &str) -> (u64, Option<String>) {
         let sign_by = self
             .login_signers
@@ -635,7 +639,7 @@ impl Authenticator {
             .get(profile_did)
             .cloned();
         (
-            hash(profile_did, service_endpoint_did, sign_by.is_some()),
+            hash(profile_did, service_endpoint_did, sign_by.as_deref()),
             sign_by,
         )
     }
@@ -789,14 +793,24 @@ async fn check_auth_endpoint(
 /// Hash key for the auth cache. Writes both DIDs through the hasher with a
 /// length-prefix between them, avoiding the "ab|c" vs "a|bc" collision class
 /// without allocating an intermediate string.
-fn hash(profile_did: &str, service_endpoint_did: &str, signed: bool) -> u64 {
+fn hash(profile_did: &str, service_endpoint_did: &str, signer: Option<&str>) -> u64 {
     let mut hasher = AHasher::default();
     hasher.write(profile_did.as_bytes());
     // length-prefix delimiter to disambiguate concatenations
     hasher.write_u64(profile_did.len() as u64);
     hasher.write(service_endpoint_did.as_bytes());
-    // A signed login is a different session from an unsigned one.
-    hasher.write_u8(u8::from(signed));
+    hasher.write_u64(service_endpoint_did.len() as u64);
+    // A login signed by one key is a different session from an unsigned one
+    // and from one signed by another key: moving a profile to a new signer
+    // (an ML-DSA key in place of an Ed25519 one, say) must not keep serving a
+    // token the old key won.
+    match signer {
+        Some(signer) => {
+            hasher.write_u8(1);
+            hasher.write(signer.as_bytes());
+        }
+        None => hasher.write_u8(0),
+    }
     hasher.finish()
 }
 
@@ -867,9 +881,9 @@ mod tests {
     /// Hash is deterministic and order-sensitive.
     #[test]
     fn hash_is_order_sensitive() {
-        let h1 = hash("did:a", "did:b", false);
-        let h2 = hash("did:b", "did:a", false);
-        let h3 = hash("did:a", "did:b", false);
+        let h1 = hash("did:a", "did:b", None);
+        let h2 = hash("did:b", "did:a", None);
+        let h3 = hash("did:a", "did:b", None);
         assert_eq!(h1, h3);
         assert_ne!(h1, h2);
     }
@@ -878,9 +892,25 @@ mod tests {
     #[test]
     fn hash_avoids_concat_collision() {
         // "ab"+"c" vs "a"+"bc" must not collide.
-        let h_ab_c = hash("ab", "c", false);
-        let h_a_bc = hash("a", "bc", false);
+        let h_ab_c = hash("ab", "c", None);
+        let h_a_bc = hash("a", "bc", None);
         assert_ne!(h_ab_c, h_a_bc);
+    }
+
+    /// An unsigned login and logins signed by different keys of one profile
+    /// are cached apart, and the endpoint and signer cannot run together.
+    #[test]
+    fn hash_keys_on_the_signer() {
+        let unsigned = hash("did:a", "did:m", None);
+        let ed25519 = hash("did:a", "did:m", Some("did:a#ed25519"));
+        let ml_dsa = hash("did:a", "did:m", Some("did:a#ml-dsa-87"));
+        assert_ne!(unsigned, ed25519);
+        assert_ne!(ed25519, ml_dsa);
+        assert_eq!(ed25519, hash("did:a", "did:m", Some("did:a#ed25519")));
+        assert_ne!(
+            hash("did:a", "did:mx", Some("y")),
+            hash("did:a", "did:m", Some("xy"))
+        );
     }
 
     /// The task side of the cache, driven by a custom authentication handler
