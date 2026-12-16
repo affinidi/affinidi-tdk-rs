@@ -23,7 +23,7 @@ tsp = ["affinidi-messaging-sdk/tsp", "dep:affinidi-tsp"]
 # did:scid sender comparison (`scid` module, 0.4.4), and DID generation for
 # the `echo_server` example.
 affinidi-did-common = { version = "0.6.0", path = "../../identity/affinidi-did-common" }
-affinidi-tdk-common = { version = "0.10.0", path = "../../tdk/affinidi-tdk-common" }
+affinidi-tdk-common = { version = "0.11.0", path = "../../tdk/affinidi-tdk-common" }
 # Path + version, like every other crate in this family. It was a bare
 # registry requirement, so this crate compiled against the *published* SDK
 # rather than the workspace one — which is how a third `trust-tasks-rs` node

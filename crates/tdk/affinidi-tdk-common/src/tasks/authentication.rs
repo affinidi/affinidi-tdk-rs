@@ -30,7 +30,7 @@ use reqwest::Client;
 use std::{
     collections::HashMap,
     hash::Hasher,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -68,7 +68,13 @@ pub struct AuthenticationCache {
     /// Inner state — moved into the spawned task at [`start`](Self::start)
     /// time. After `start`, this field is `None`.
     state: Arc<Mutex<Option<AuthenticationCacheInner>>>,
+    /// Profiles whose logins are signed, shared with the authenticator so a
+    /// choice made before or after [`start`](Self::start) is honoured.
+    login_signers: LoginSigners,
 }
+
+/// Profile DID to the DID (or DID URL) that signs its login.
+type LoginSigners = Arc<RwLock<HashMap<String, String>>>;
 
 /// Inner state owned by the background task.
 struct AuthenticationCacheInner {
@@ -85,6 +91,7 @@ struct Authenticator {
     client: Client,
     custom_handlers: Option<CustomAuthHandlers>,
     allow_insecure_http_endpoints: bool,
+    login_signers: LoginSigners,
 }
 
 type AuthResponder = oneshot::Sender<Result<AuthorizationTokens, DIDAuthError>>;
@@ -214,6 +221,7 @@ impl AuthenticationCache {
             .expire_after(expiry_template)
             .build_with_hasher(ahash::RandomState::default());
 
+        let login_signers = LoginSigners::default();
         let inner = AuthenticationCacheInner {
             channel_rx: rx,
             authenticator: Arc::new(Authenticator {
@@ -223,6 +231,7 @@ impl AuthenticationCache {
                 client: client.clone(),
                 custom_handlers,
                 allow_insecure_http_endpoints,
+                login_signers: login_signers.clone(),
             }),
         };
 
@@ -230,6 +239,40 @@ impl AuthenticationCache {
             tx,
             handle: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(Some(inner))),
+            login_signers,
+        }
+    }
+
+    /// Choose whether `profile_did` signs its login (a DIDComm signed
+    /// message, JWS) before encrypting it, for every service it
+    /// authenticates to.
+    ///
+    /// `Some(sign_by)` is a DID, which signs with its first `authentication`
+    /// key this agent holds a secret for (`assertionMethod` keys do not sign
+    /// a login), or a DID
+    /// URL, which signs with exactly that key; it must be `profile_did`'s own.
+    /// A profile with no usable signing secret then fails to authenticate
+    /// rather than log in unsigned. `None` (the default for every profile)
+    /// logs in unsigned, as before.
+    ///
+    /// A signed and an unsigned login are cached apart, so changing the
+    /// choice never serves a token won the other way: the next
+    /// [`authenticate`](Self::authenticate) runs a new handshake. A login a
+    /// [`CustomAuthHandlers`] handles cannot be signed by this crate, so with a
+    /// signer set and a custom handler the login fails with
+    /// [`DIDAuthError::DIDComm`] rather than go unsigned.
+    pub fn set_login_signer(&self, profile_did: &str, sign_by: Option<&str>) {
+        let mut signers = self
+            .login_signers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sign_by {
+            Some(sign_by) => {
+                signers.insert(profile_did.to_string(), sign_by.to_string());
+            }
+            None => {
+                signers.remove(profile_did);
+            }
         }
     }
 
@@ -471,7 +514,9 @@ impl AuthenticationCacheInner {
                 service_endpoint_did,
                 tx,
             }) => {
-                let key = hash(&profile_did, &service_endpoint_did);
+                let (key, _) = self
+                    .authenticator
+                    .login_key(&profile_did, &service_endpoint_did);
                 let result = self.authenticator.cache.get(&key).await.map(|r| r.tokens);
                 debug!(
                     profile = %profile_did,
@@ -490,7 +535,11 @@ impl AuthenticationCacheInner {
                 timeout,
                 force_refresh,
             }) => {
-                let key = hash(&profile_did, &service_endpoint_did);
+                // The signing choice is fixed here, for the whole handshake, so
+                // the cache entry it fills is the one keyed by it.
+                let (key, sign_by) = self
+                    .authenticator
+                    .login_key(&profile_did, &service_endpoint_did);
                 let flight = (key, force_refresh);
                 {
                     let Ok(mut waiting) = inflight.lock() else {
@@ -522,6 +571,7 @@ impl AuthenticationCacheInner {
                             &service_endpoint_did,
                             retry_limit,
                             force_refresh,
+                            sign_by,
                         ),
                     )
                     .await
@@ -554,14 +604,16 @@ impl AuthenticationCacheInner {
                 profile_did,
                 service_endpoint_did,
             }) => {
-                let key = hash(&profile_did, &service_endpoint_did);
                 debug!(
                     profile = %profile_did,
                     service = %service_endpoint_did,
-                    %key,
                     "invalidating authentication record"
                 );
-                self.authenticator.cache.invalidate(&key).await;
+                // Both: a record under the other choice is stale too.
+                for signed in [false, true] {
+                    let key = hash(&profile_did, &service_endpoint_did, signed);
+                    self.authenticator.cache.invalidate(&key).await;
+                }
                 false
             }
             None => {
@@ -573,6 +625,21 @@ impl AuthenticationCacheInner {
 }
 
 impl Authenticator {
+    /// The cache key of the pair, and the signer its login uses: a signed and
+    /// an unsigned login of one profile never share an entry.
+    fn login_key(&self, profile_did: &str, service_endpoint_did: &str) -> (u64, Option<String>) {
+        let sign_by = self
+            .login_signers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(profile_did)
+            .cloned();
+        (
+            hash(profile_did, service_endpoint_did, sign_by.is_some()),
+            sign_by,
+        )
+    }
+
     /// Authenticate the pair: the cached tokens when still good, else a
     /// refresh or a full handshake, whose tokens are cached.
     async fn authenticate(
@@ -582,6 +649,7 @@ impl Authenticator {
         service_endpoint_did: &str,
         retry_limit: u8,
         force_refresh: bool,
+        sign_by: Option<String>,
     ) -> Result<AuthorizationTokens, DIDAuthError> {
         debug!(
             profile = %profile_did,
@@ -614,15 +682,20 @@ impl Authenticator {
                         tokens: Some(record.tokens.clone()),
                         authenticated: true,
                         custom_handlers: self.custom_handlers.clone(),
+                        sign_by: sign_by.clone(),
                     }
                 }
                 RefreshCheck::Expired => {
                     debug!("Tokens expired; running fresh authentication");
-                    DIDAuthentication::new().with_custom_handlers(self.custom_handlers.clone())
+                    DIDAuthentication::new()
+                        .with_custom_handlers(self.custom_handlers.clone())
+                        .with_sign_by(sign_by)
                 }
             }
         } else {
-            DIDAuthentication::new().with_custom_handlers(self.custom_handlers.clone())
+            DIDAuthentication::new()
+                .with_custom_handlers(self.custom_handlers.clone())
+                .with_sign_by(sign_by)
         };
 
         check_auth_endpoint(
@@ -716,12 +789,14 @@ async fn check_auth_endpoint(
 /// Hash key for the auth cache. Writes both DIDs through the hasher with a
 /// length-prefix between them, avoiding the "ab|c" vs "a|bc" collision class
 /// without allocating an intermediate string.
-fn hash(profile_did: &str, service_endpoint_did: &str) -> u64 {
+fn hash(profile_did: &str, service_endpoint_did: &str, signed: bool) -> u64 {
     let mut hasher = AHasher::default();
     hasher.write(profile_did.as_bytes());
     // length-prefix delimiter to disambiguate concatenations
     hasher.write_u64(profile_did.len() as u64);
     hasher.write(service_endpoint_did.as_bytes());
+    // A signed login is a different session from an unsigned one.
+    hasher.write_u8(u8::from(signed));
     hasher.finish()
 }
 
@@ -792,9 +867,9 @@ mod tests {
     /// Hash is deterministic and order-sensitive.
     #[test]
     fn hash_is_order_sensitive() {
-        let h1 = hash("did:a", "did:b");
-        let h2 = hash("did:b", "did:a");
-        let h3 = hash("did:a", "did:b");
+        let h1 = hash("did:a", "did:b", false);
+        let h2 = hash("did:b", "did:a", false);
+        let h3 = hash("did:a", "did:b", false);
         assert_eq!(h1, h3);
         assert_ne!(h1, h2);
     }
@@ -803,8 +878,8 @@ mod tests {
     #[test]
     fn hash_avoids_concat_collision() {
         // "ab"+"c" vs "a"+"bc" must not collide.
-        let h_ab_c = hash("ab", "c");
-        let h_a_bc = hash("a", "bc");
+        let h_ab_c = hash("ab", "c", false);
+        let h_a_bc = hash("a", "bc", false);
         assert_ne!(h_ab_c, h_a_bc);
     }
 
@@ -889,6 +964,24 @@ mod tests {
             );
             cache.start();
             cache
+        }
+
+        async fn cache_and_authenticator() -> (AuthenticationCache, Arc<Authenticator>) {
+            let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            let (secrets, _task) = ThreadedSecretsResolver::new(None).await;
+            let cache = AuthenticationCache::new(100, &resolver, secrets, &Client::new(), None);
+            let authenticator = cache
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("not started yet")
+                .authenticator
+                .clone();
+            cache.start();
+            (cache, authenticator)
         }
 
         /// One slow service no longer holds up authentication to the others,
@@ -992,6 +1085,152 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        }
+
+        /// A signed and an unsigned login of one profile are cached apart: the
+        /// choice never serves a token won the other way, and it is per profile.
+        #[tokio::test]
+        async fn a_signed_and_an_unsigned_login_do_not_share_a_token() {
+            // The authenticator is shared with the running task, so records can
+            // be placed under the keys it uses.
+            let (cache, authenticator) = cache_and_authenticator().await;
+            let (alice, bob, service) = ("did:example:alice", "did:example:bob", "https://fast");
+            let tagged = |tag: &str| AuthenticationRecord {
+                tokens: AuthorizationTokens {
+                    access_token: tag.into(),
+                    ..tokens()
+                },
+                type_: AuthenticationType::AffinidiMessaging,
+            };
+            let seen = |profile: &'static str| {
+                let cache = cache.clone();
+                async move {
+                    cache
+                        .authenticated(profile.into(), service.into())
+                        .await
+                        .map(|t| t.access_token)
+                }
+            };
+            let place = |profile: &str, tag: &str| {
+                let authenticator = authenticator.clone();
+                let (key, _) = authenticator.login_key(profile, service);
+                let record = tagged(tag);
+                async move { authenticator.cache.insert(key, record).await }
+            };
+
+            place(alice, "unsigned").await;
+            place(bob, "bob").await;
+            assert_eq!(seen(alice).await.as_deref(), Some("unsigned"));
+
+            cache.set_login_signer(alice, Some(alice));
+            assert_eq!(
+                seen(alice).await,
+                None,
+                "the unsigned token is not the signed one"
+            );
+            place(alice, "signed").await;
+            assert_eq!(seen(alice).await.as_deref(), Some("signed"));
+            // Per profile: bob is untouched by alice's choice.
+            assert_eq!(seen(bob).await.as_deref(), Some("bob"));
+
+            // Back to unsigned: the unsigned token is still there.
+            cache.set_login_signer(alice, None);
+            assert_eq!(seen(alice).await.as_deref(), Some("unsigned"));
+
+            // Invalidating forgets both, whichever choice is current.
+            cache.set_login_signer(alice, Some(alice));
+            cache.invalidate(alice.into(), service.into()).await;
+            assert_eq!(seen(alice).await, None, "the signed record is gone");
+            cache.set_login_signer(alice, None);
+            assert_eq!(seen(alice).await, None, "the unsigned record is gone");
+            assert_eq!(seen(bob).await.as_deref(), Some("bob"));
+        }
+
+        /// A custom handler cannot sign, so a signer set for the profile fails
+        /// the login before the handler runs, and nothing is cached.
+        #[tokio::test]
+        async fn a_custom_handler_with_a_login_signer_errors() {
+            let handler = Arc::new(Handler::default());
+            let cache = cache(handler.clone()).await;
+            let alice = "did:example:alice";
+            cache.set_login_signer(alice, Some(alice));
+            let err = cache
+                .authenticate_default(alice.into(), "https://fast".into())
+                .await
+                .expect_err("cannot be signed");
+            assert!(matches!(err, DIDAuthError::DIDComm(_)), "{err:?}");
+            assert_eq!(handler.calls.load(Ordering::SeqCst), 0);
+            assert!(
+                cache
+                    .authenticated(alice.into(), "https://fast".into())
+                    .await
+                    .is_none()
+            );
+        }
+
+        /// The choice reaches `DIDAuthentication`: a login that must be signed
+        /// fails at signing for want of a signing secret, where the same
+        /// profile's unsigned login gets past that point.
+        #[tokio::test]
+        async fn a_requested_login_signer_reaches_did_authentication() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = [0u8; 8192];
+                    let _ = socket.read(&mut request).await;
+                    let body = r#"{"sessionId":"s-1","data":{"challenge":"c-1"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+
+            let alice = "did:example:alice";
+            let signing = affinidi_secrets_resolver::secrets::Secret::generate_ed25519(None, None);
+            let doc: affinidi_did_common::Document = serde_json::from_value(serde_json::json!({
+                "id": alice,
+                "verificationMethod": [{
+                    "id": format!("{alice}#key-1"),
+                    "type": "Multikey",
+                    "controller": alice,
+                    "publicKeyMultibase": signing.get_public_keymultibase().unwrap(),
+                }],
+                "authentication": [format!("{alice}#key-1")],
+            }))
+            .unwrap();
+            let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            resolver.add_did_document(alice, doc).await;
+            let (secrets, _task) = ThreadedSecretsResolver::new(None).await;
+            let cache = AuthenticationCache::new(10, &resolver, secrets, &Client::new(), None);
+            cache.start();
+
+            let unsigned = cache
+                .authenticate(alice.into(), url.clone(), 1, Some(Duration::from_secs(5)))
+                .await
+                .expect_err("no keys at all");
+            assert!(
+                !unsigned.to_string().contains("signing the message"),
+                "{unsigned}"
+            );
+
+            cache.set_login_signer(alice, Some(alice));
+            let signed = cache
+                .authenticate(alice.into(), url, 1, Some(Duration::from_secs(5)))
+                .await
+                .expect_err("no signing secret");
+            assert!(matches!(signed, DIDAuthError::DIDComm(_)), "{signed:?}");
+            assert!(
+                signed.to_string().contains("signing the message"),
+                "{signed}"
+            );
         }
 
         /// After `terminate`, a request is told the task is gone.

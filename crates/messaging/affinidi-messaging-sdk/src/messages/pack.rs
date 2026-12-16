@@ -1,14 +1,14 @@
 use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
+use affinidi_did_authentication::signing::sign_jws;
 use affinidi_did_common::{
     document::DocumentExt,
     key_negotiation::{DEFAULT_CURVE_PREFERENCE, negotiate_authcrypt, select_anoncrypt_key},
 };
 use affinidi_messaging_didcomm::{
     jwe::encrypt,
-    jws::sign,
     message::{Message, pack},
 };
-use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
+use affinidi_secrets_resolver::SecretsResolver;
 use tracing::{Instrument, Level, debug, span};
 
 use crate::{ATM, SharedState, errors::ATMError};
@@ -360,31 +360,6 @@ fn plaintext(message: &Message, signed: Option<&str>) -> Result<Vec<u8>, ATMErro
     }
 }
 
-/// A JWS over `payload` with `secret`, its `alg` fixed by the key type, or
-/// `None` when the key type cannot sign DIDComm messages.
-fn sign_jws(
-    payload: &[u8],
-    kid: &str,
-    secret: &Secret,
-) -> Option<Result<String, affinidi_messaging_didcomm::error::DIDCommError>> {
-    use affinidi_crypto::KeyType;
-    // Borrowed, not copied, so no unzeroized copy of the key is left behind.
-    let private: &[u8; 32] = secret.get_private_bytes().try_into().ok()?;
-    let signer = match secret.get_key_type() {
-        KeyType::Ed25519 => sign::JwsSigner::Ed25519 { kid, private },
-        KeyType::P256 => sign::JwsSigner::P256 { kid, private },
-        KeyType::Secp256k1 => sign::JwsSigner::Secp256k1 { kid, private },
-        #[cfg(feature = "post-quantum")]
-        KeyType::MlDsa44 => return Some(sign::sign_ml_dsa_44(payload, kid, private)),
-        #[cfg(feature = "post-quantum")]
-        KeyType::MlDsa65 => return Some(sign::sign_ml_dsa_65(payload, kid, private)),
-        #[cfg(feature = "post-quantum")]
-        KeyType::MlDsa87 => return Some(sign::sign_ml_dsa_87(payload, kid, private)),
-        _ => return None,
-    };
-    Some(sign::sign_multi(payload, &[signer]))
-}
-
 /// The strongest ML-KEM key (1024, then 768) a DID document opts in to hybrid
 /// post-quantum DIDComm with, or `None` when it does not (no ML-KEM key in
 /// `keyAgreement`, or no `didcomm/v2;env=pq-hybrid` accept profile).
@@ -410,6 +385,7 @@ mod tests {
         config::{ATMConfig, UnpackPolicy},
         messages::wrapping::MessageWrappingType,
     };
+    use affinidi_secrets_resolver::secrets::Secret;
 
     /// A did:peer:2 with an Ed25519 signing key (`#key-1`, in
     /// `authentication`) and an X25519 key (`#key-2`, in `keyAgreement`).

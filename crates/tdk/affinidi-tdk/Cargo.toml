@@ -74,16 +74,16 @@ affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/a
 affinidi-did-common = { version = "0.6.0", path = "../../identity/affinidi-did-common" }
 affinidi-messaging-sdk = { version = "0.56.0", path = "../../messaging/affinidi-messaging-sdk", optional = true }
 affinidi-messaging-didcomm = { path = "../../messaging/affinidi-messaging-didcomm", version = "0.17.0" }
-affinidi-did-authentication = { version = "0.6.0", path = "../../identity/affinidi-did-authentication" }
+affinidi-did-authentication = { version = "0.7.0", path = "../../identity/affinidi-did-authentication" }
 # Foundations are re-exported by the facade. Kept at major.minor (caret), NOT
 # exact-pinned: these crates ship frequent patch releases (see ADR 0003 / the
 # June-2026 semver wave), so an exact pin would break the facade build on every
 # patch. Caret already prevents incompatible within-minor skew; consumers should
 # use the facade OR direct sub-crate deps, not both.
-affinidi-tdk-common = { version = "0.10.0", path = "../affinidi-tdk-common" }
+affinidi-tdk-common = { version = "0.11.0", path = "../affinidi-tdk-common" }
 affinidi-secrets-resolver = { version = "0.7.0", path = "../../core/affinidi-secrets-resolver" }
 affinidi-crypto = { version = "0.5.0", path = "../../core/affinidi-crypto" }
-affinidi-meeting-place = { version = "0.8.0", path = "../../applications/affinidi-meeting-place", optional = true }
+affinidi-meeting-place = { version = "0.9.0", path = "../../applications/affinidi-meeting-place", optional = true }
 affinidi-data-integrity = { version = "0.11.0", path = "../../credentials/affinidi-data-integrity", optional = true }
 
 # Credentials

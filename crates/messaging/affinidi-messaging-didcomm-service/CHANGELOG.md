@@ -2,7 +2,7 @@
 
 ## [0.44.0] - 2026-12-13
 
-**Breaking (behaviour): moves to affinidi-messaging-sdk 0.56, whose `pack_encrypted` now signs when `sign_by` is set.** Responses sent with `send_response` and the other transport helpers pass the profile DID as `sign_by`, so they are now signed (`authcrypt(sign(plaintext))`) with the profile's signing key, and fail if the profile holds no secret for an `authentication` or `assertionMethod` key. No change to this crate's code.
+**Breaking (behaviour): moves to affinidi-messaging-sdk 0.56, whose `pack_encrypted` now signs when `sign_by` is set.** Responses sent with `send_response` and the other transport helpers pass the profile DID as `sign_by`, so they are now signed (`authcrypt(sign(plaintext))`) with the profile's signing key, and fail if the profile holds no secret for an `authentication` or `assertionMethod` key. No change to this crate's code. Also moves to affinidi-tdk-common 0.11.
 
 ## [0.43.0] - 2026-12-13
 

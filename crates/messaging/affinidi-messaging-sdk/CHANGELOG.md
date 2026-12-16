@@ -25,6 +25,17 @@
   verified a signed inner message and bound its signer to the authcrypt
   sender and the message `from`.
 - A mediator that unpacks a message signed with ML-DSA needs ML-DSA support.
+- **New `ATM::profile_sign_login(&profile, Some(did_or_did_url))`** signs that
+  profile's mediator login (sign, then encrypt) with its signing key, so the
+  mediator authenticates the profile by it and not only by its key-agreement
+  key. Call it before `profile_add` with `live_stream`. Off by default: with
+  nothing set the login is packed as before. No usable signing secret fails
+  the login rather than sending it unsigned. A mediator older than 0.62
+  cannot verify an ML-DSA signature, so enable it only against one that can.
+  `profile_remove` forgets the choice.
+- Moves to affinidi-did-authentication 0.7 and affinidi-tdk-common 0.11. The
+  JWS signer (`sign_jws`) now lives in affinidi-did-authentication
+  (`signing::sign_jws`) and `pack_encrypted` calls it.
 
 ## [0.55.4] - 2026-12-15
 
