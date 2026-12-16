@@ -1,5 +1,20 @@
 # Affinidi Secrets Manager
 
+## [0.7.5] - 2026-12-16
+
+`MLKEM768-X25519` TSP encryption-key secrets, behind the new `mlkem768-x25519` feature
+
+- **Added: `Secret::generate_mlkem768_x25519(kid, seed)` and
+  `Secret::from_mlkem768_x25519_seed(kid, seed)`** (`keys/_shared/0.5` §10).
+  `get_private_bytes` is the 32-byte seed `affinidi-tsp`'s `DecryptionKey::MlKem768X25519`
+  takes; `get_public_keymultibase` / `get_public_multikey` give the `Multikey` under the
+  provisional multicodec `0x300000`.
+  - Memory-only as a multibase string: no multicodec is registered for the seed (§10.4), so
+    `get_private_keymultibase` is an error. Persist the seed, or the derivation that made
+    it, and reload with `from_mlkem768_x25519_seed`.
+- **New feature `mlkem768-x25519`**, included in `post-quantum`.
+- Requires `affinidi-crypto` 0.5.5.
+
 ## [0.7.4] - 2026-12-13
 
 ML-KEM-1024 key-agreement secrets, behind `ml-kem`

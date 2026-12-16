@@ -55,6 +55,13 @@ pub enum KeyType {
     /// [`KeyType::MlKem768`].
     #[cfg(feature = "ml-kem")]
     MlKem1024,
+    /// The `MLKEM768-X25519` hybrid KEM key of the Trust Spanning Protocol
+    /// (`keys/_shared/0.5` §10): a 32-byte seed and a 1216-byte public key.
+    /// For TSP only, and never an `XWingKeyAgreementKey2026` sealed-transfer
+    /// key, though the bytes have the same shape. See
+    /// [`crate::mlkem768_x25519`].
+    #[cfg(feature = "mlkem768-x25519")]
+    MlKem768X25519,
 }
 
 impl TryFrom<&str> for KeyType {
@@ -81,6 +88,8 @@ impl TryFrom<&str> for KeyType {
             "ML-KEM-768" => Ok(KeyType::MlKem768),
             #[cfg(feature = "ml-kem")]
             "ML-KEM-1024" => Ok(KeyType::MlKem1024),
+            #[cfg(feature = "mlkem768-x25519")]
+            "MLKEM768-X25519" => Ok(KeyType::MlKem768X25519),
             _ => Err(CryptoError::UnsupportedKeyType(value.to_string())),
         }
     }
@@ -108,6 +117,8 @@ impl fmt::Display for KeyType {
             KeyType::MlKem768 => write!(f, "ML-KEM-768"),
             #[cfg(feature = "ml-kem")]
             KeyType::MlKem1024 => write!(f, "ML-KEM-1024"),
+            #[cfg(feature = "mlkem768-x25519")]
+            KeyType::MlKem768X25519 => write!(f, "MLKEM768-X25519"),
             KeyType::Unknown => write!(f, "Unknown"),
         }
     }
@@ -152,6 +163,9 @@ impl KeyType {
             // A KEM, not an ECDH curve: only the hybrid envelope uses it.
             #[cfg(feature = "ml-kem")]
             KeyType::MlKem768 | KeyType::MlKem1024 => None,
+            // TSP's hybrid KEM: HPKE, not JOSE ECDH.
+            #[cfg(feature = "mlkem768-x25519")]
+            KeyType::MlKem768X25519 => None,
         }
     }
 }

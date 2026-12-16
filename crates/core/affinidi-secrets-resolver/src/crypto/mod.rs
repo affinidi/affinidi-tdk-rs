@@ -26,3 +26,6 @@ pub mod slh_dsa;
 
 #[cfg(feature = "ml-kem")]
 pub mod ml_kem;
+
+#[cfg(feature = "mlkem768-x25519")]
+pub mod mlkem768_x25519;

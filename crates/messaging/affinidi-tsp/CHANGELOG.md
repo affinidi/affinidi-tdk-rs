@@ -1,5 +1,30 @@
 # Affinidi TSP Changelog
 
+## [0.7.3] - 2026-12-16
+
+Sign with ML-DSA-65 to hybrid and pq receivers, pack with any key pair, and read the keys of a pq-only VID
+
+- **Added: `message::direct::pack_with_keys(payload, type, sender, receiver, SigningKey,
+  EncryptionKey)`**, with `SigningKey` (Ed25519, ML-DSA-65 from its 32-byte seed, or
+  ML-DSA-65 expanded) and `EncryptionKey` (X25519 or `MLKEM768-X25519`). Every pairing,
+  including the mixed ones a VID with both kinds of keys produces. Direct messages only.
+- **Added: `message::direct::signature_scheme(bytes)` and `SignatureScheme`**: which scheme
+  signed a message, read from its attachment without verifying, so a receiver whose sender
+  publishes both keys picks the verifying key the message names.
+- **Added: `vid::sender_signing_scheme(receiver_posture, has_ed25519, has_ml_dsa_65)` and
+  `vid::sender_signing_key(receiver_posture, ed25519, ml_dsa_65_seed)`**
+  (`vta/dids/_shared/0.5` §21.6). ML-DSA-65 when the receiver's effective posture is
+  `hybrid` or `pq` and the sender holds one; Ed25519 otherwise. A `pq` receiver and a sender
+  without ML-DSA-65 is `TspError::PqRequired`.
+- **Added: `vid::VidKeys`, `vid::vid_keys(did, &Document)` and `DidVidResolver::vid_keys(did)`**:
+  every TSP key a document publishes, the encryption key to seal to and the effective
+  posture, for any VID, including one with no Ed25519 or no X25519 key, which `ResolvedVid`
+  cannot hold. `ResolvedVid` and `resolve_did` are unchanged.
+- **Added: `PublishedEncryptionKey::id`, `as_encryption_key` and `is_post_quantum`.**
+- **Added: `crypto::ml_dsa::sign_with_seed`, `public_key_from_seed` and `SEED_LEN`**: the
+  32-byte seed a key store holds signs the same as the expanded key.
+- Requires `affinidi-did-common` 0.6.6 (for `posture`).
+
 ## [0.7.2] - 2026-12-16
 
 Choose the TSP encryption key a document names, and open a message sealed to one of several keys

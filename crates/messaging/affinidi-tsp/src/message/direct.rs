@@ -1810,6 +1810,166 @@ pub fn pack_pq(
     })
 }
 
+/// The sender's private signing key, tagged with its signature scheme (§8.1).
+///
+/// Which one a message carries is the sender's choice among the keys its VID
+/// publishes; [`crate::vid::sender_signing_scheme`] gives the rule.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub enum SigningKey<'a> {
+    /// Ed25519, the 32-byte private key.
+    Ed25519(&'a [u8; 32]),
+    /// ML-DSA-65 from its 32-byte seed, the form a key store holds.
+    #[cfg(feature = "pq")]
+    MlDsa65Seed(&'a [u8; crate::crypto::ml_dsa::SEED_LEN]),
+    /// ML-DSA-65 from its 4032-byte expanded key, the form the specification's
+    /// vectors publish.
+    #[cfg(feature = "pq")]
+    MlDsa65Expanded(&'a [u8; crate::crypto::ml_dsa::SK_LEN]),
+}
+
+impl std::fmt::Debug for SigningKey<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = match self {
+            SigningKey::Ed25519(_) => "Ed25519",
+            #[cfg(feature = "pq")]
+            SigningKey::MlDsa65Seed(_) => "MlDsa65Seed",
+            #[cfg(feature = "pq")]
+            SigningKey::MlDsa65Expanded(_) => "MlDsa65Expanded",
+        };
+        f.debug_tuple(scheme).field(&"[REDACTED]").finish()
+    }
+}
+
+impl SigningKey<'_> {
+    /// The scheme this key signs under.
+    pub fn scheme(&self) -> SignatureScheme {
+        match self {
+            SigningKey::Ed25519(_) => SignatureScheme::Ed25519,
+            #[cfg(feature = "pq")]
+            SigningKey::MlDsa65Seed(_) | SigningKey::MlDsa65Expanded(_) => SignatureScheme::MlDsa65,
+        }
+    }
+}
+
+/// The receiver's public encryption key, tagged with its KEM (§8.2).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum EncryptionKey<'a> {
+    /// `DHKEM(X25519, HKDF-SHA256)`, KEM `0x0020`: a 32-byte key.
+    X25519(&'a [u8; 32]),
+    /// The `MLKEM768-X25519` hybrid, KEM `0x647a`: a 1216-byte key.
+    #[cfg(feature = "pq")]
+    MlKem768X25519(&'a [u8; crate::crypto::hpke_pq::PK_LEN]),
+}
+
+/// A TSP signature scheme (§8.1), as a message's signature attachment says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignatureScheme {
+    /// Ed25519, under the indexed code `B#`.
+    Ed25519,
+    /// ML-DSA-65, under `1AAQ` (provisional).
+    MlDsa65,
+}
+
+/// Which scheme signed `wire_bytes`, read from its signature attachment
+/// without verifying anything.
+///
+/// For a receiver whose sender publishes keys of both schemes: it picks the
+/// verifying key of the scheme the message names, then verifies with it. That
+/// is safe because both keys belong to the sender's VID; what it must not do
+/// is accept a scheme its policy refuses, which is what `require_pq` on
+/// [`unpack_trying`] is for. A frame that does not parse is an error.
+pub fn signature_scheme(wire_bytes: &[u8]) -> Result<SignatureScheme, TspError> {
+    let decoded = Envelope::decode_full(wire_bytes)?;
+    let mut pos = decoded.content_end;
+    match decode_any_signature_frame(wire_bytes, &mut pos)? {
+        Signature::Ed25519(_) => Ok(SignatureScheme::Ed25519),
+        #[cfg(feature = "pq")]
+        Signature::MlDsa65(_) => Ok(SignatureScheme::MlDsa65),
+    }
+}
+
+/// Pack a direct TSP message with keys of any supported type: an Ed25519 or
+/// ML-DSA-65 signature, sealed under HPKE-Base to an X25519 or
+/// `MLKEM768-X25519` key.
+///
+/// The general form of [`pack`] (Ed25519 and X25519) and [`pack_pq`] (ML-DSA-65
+/// and the hybrid), including the mixed shapes a VID with both kinds of keys
+/// produces. Direct messages only, no hops and no padding, like [`pack_pq`].
+///
+/// Choose the signing key with [`crate::vid::sender_signing_scheme`] and the
+/// encryption key with [`crate::vid::tsp_encryption_key`].
+pub fn pack_with_keys(
+    payload: &[u8],
+    message_type: MessageType,
+    sender_vid: &str,
+    receiver_vid: &str,
+    sender_signing_key: SigningKey<'_>,
+    receiver_encryption_key: EncryptionKey<'_>,
+) -> Result<PackedMessage, TspError> {
+    let envelope = Envelope::new(message_type, sender_vid, receiver_vid);
+    let envelope_fields = envelope.encode_fields()?;
+
+    let (payload_frame, thread_digest) = encode_payload_frame_with(
+        PkaeScheme::HpkeBase,
+        payload,
+        message_type,
+        &[],
+        sender_vid,
+        &envelope_fields,
+        None,
+        &Padding::None,
+        &FixedInputs::FRESH,
+    )?;
+
+    let ciphertext = match receiver_encryption_key {
+        EncryptionKey::X25519(key) => {
+            let sealed = hpke::seal(&payload_frame, &envelope_fields, key, wire::TSP_INFO)?;
+            let mut ciphertext = Vec::with_capacity(ENC_LEN + sealed.ciphertext.len());
+            ciphertext.extend_from_slice(&sealed.enc);
+            ciphertext.extend_from_slice(&sealed.ciphertext);
+            ciphertext
+        }
+        #[cfg(feature = "pq")]
+        EncryptionKey::MlKem768X25519(key) => {
+            use crate::crypto::hpke_pq;
+            let sealed = hpke_pq::seal(&payload_frame, &envelope_fields, key, wire::TSP_INFO)?;
+            let mut ciphertext = Vec::with_capacity(hpke_pq::ENC_LEN + sealed.ciphertext.len());
+            ciphertext.extend_from_slice(sealed.enc.as_slice());
+            ciphertext.extend_from_slice(&sealed.ciphertext);
+            ciphertext
+        }
+    };
+
+    let mut body = Vec::new();
+    wire::encode_variable_data(wire::TSP_HPKE_BASE_CIPHERTEXT, &ciphertext, &mut body);
+
+    let mut wire_bytes = envelope::finalize_frame(&envelope_fields, &body)?;
+    match sender_signing_key {
+        SigningKey::Ed25519(key) => {
+            let signature = signing::sign(&wire_bytes, key)?;
+            encode_signature_frame(&signature, &mut wire_bytes);
+        }
+        #[cfg(feature = "pq")]
+        SigningKey::MlDsa65Seed(seed) => {
+            let signature = crate::crypto::ml_dsa::sign_with_seed(&wire_bytes, seed)?;
+            encode_ml_dsa_signature_frame(&signature, &mut wire_bytes);
+        }
+        #[cfg(feature = "pq")]
+        SigningKey::MlDsa65Expanded(key) => {
+            let signature = crate::crypto::ml_dsa::sign(&wire_bytes, key)?;
+            encode_ml_dsa_signature_frame(&signature, &mut wire_bytes);
+        }
+    }
+
+    Ok(PackedMessage {
+        bytes: wire_bytes,
+        thread_digest,
+    })
+}
+
 /// The receiver's private key, tagged with the KEM it belongs to.
 ///
 /// The tag is not redundant with the key bytes: both KEMs take a 32-byte
