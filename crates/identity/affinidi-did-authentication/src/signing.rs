@@ -45,13 +45,18 @@ pub fn sign_jws(
 /// The signer must be `sender_did`: the service accepts a signature only from
 /// the message's sender. No usable signing secret is an error, never an
 /// unsigned fallback.
-pub(crate) async fn sign_as<S>(
+///
+/// Returns the JWS and the kid it names. The messaging SDK signs with this
+/// too, so a login and a message follow one key-selection rule (DIDComm v2.1
+/// "Message Signing": a verifier rejects a signature by a key that is not in
+/// the `authentication` section of the sender's document).
+pub async fn sign_as<S>(
     payload: &[u8],
     sign_by: &str,
     sender_did: &str,
     doc: &Document,
     secrets_resolver: &S,
-) -> Result<String>
+) -> Result<(String, String)>
 where
     S: SecretsResolver,
 {
@@ -82,7 +87,10 @@ where
             None => kid.to_string(),
         };
         match sign_jws(payload, &jws_kid, &secret) {
-            Some(jws) => return jws.map_err(|e| err(e.to_string())),
+            Some(jws) => {
+                let jws = jws.map_err(|e| err(e.to_string()))?;
+                return Ok((jws, jws_kid));
+            }
             None => debug!("skipping signing key {kid}: unsupported key type"),
         }
     }

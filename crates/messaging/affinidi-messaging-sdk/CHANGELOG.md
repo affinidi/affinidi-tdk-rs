@@ -6,8 +6,11 @@
 
 - **Breaking (behaviour):** `ATM::pack_encrypted(message, to, from, sign_by)`
   no longer ignores `sign_by`. With `Some(did)` it signs the message as a
-  DIDComm v2 signed message (JWS) with the first `authentication`, then
-  `assertionMethod`, key of that DID this agent holds a secret for; with
+  DIDComm v2 signed message (JWS) with the first `authentication` key of that
+  DID this agent holds a secret for (DIDComm v2.1 "Message Signing": a verifier
+  rejects a signature by a key outside the sender's `authentication` section,
+  so `assertionMethod` keys do not sign, and neither does a key listed under
+  another DID's id); with
   `Some(did_url)` it signs with exactly that key. The JWS is then encrypted:
   authcrypt (`authcrypt(sign(plaintext))`), anoncrypt
   (`anoncrypt(sign(plaintext))`), or the hybrid post-quantum envelope when
@@ -20,6 +23,10 @@
   `sign_by` names no key with a usable signing secret, or names a DID other
   than the message `from` (and `from`, when set). A recipient refuses such a
   message on unpack anyway.
+- A signed message is non-repudiable: any recipient can show the inner JWS to
+  a third party as proof that the sender signed that content. DIDComm v2.1
+  notes that sign-then-encrypt puts the sender "on the record", which is not
+  desirable by default, so set `sign_by` only where that is wanted.
 - `PackEncryptedMetadata::sign_by_kid` is the kid of the signing key.
 - Unchanged: `sign_by: None` packs exactly as before, and unpack already
   verified a signed inner message and bound its signer to the authcrypt

@@ -17,8 +17,10 @@
 - **Default unchanged:** `sign_by: None` packs the message exactly as before.
   Turn it on only against a service that verifies the signature: a mediator
   older than 0.62 cannot verify an ML-DSA one.
-- **New `signing::sign_jws`**, the key type to JWS `alg` mapping the messaging
-  SDK's `pack_encrypted` now uses too, so there is one signer.
+- **New `signing::sign_jws`** (key type to JWS `alg`) and `signing::sign_as`
+  (selects the signer's own `authentication` key and signs), which the messaging
+  SDK's `pack_encrypted` now uses too, so messages and logins share one signer
+  and one key-selection rule.
 - `sign_by` with `CustomAuthHandlers` fails with `DIDAuthError::DIDComm` before
   the handler runs: a custom handler cannot sign, and an unsigned login is never
   cached as signed.

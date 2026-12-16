@@ -961,7 +961,8 @@ where
                     &sender_doc.doc,
                     secrets_resolver,
                 )
-                .await?,
+                .await?
+                .0,
             )
         }
         None => None,

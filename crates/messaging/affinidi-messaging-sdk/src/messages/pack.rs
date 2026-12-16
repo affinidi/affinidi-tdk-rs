@@ -1,5 +1,5 @@
 use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
-use affinidi_did_authentication::signing::sign_jws;
+use affinidi_did_authentication::{errors::DIDAuthError, signing::sign_as};
 use affinidi_did_common::{
     document::DocumentExt,
     key_negotiation::{DEFAULT_CURVE_PREFERENCE, negotiate_authcrypt, select_anoncrypt_key},
@@ -19,13 +19,21 @@ impl ATM {
     /// Pack a message for sending to a recipient
     /// from: if None, then will use anonymous encryption
     /// sign_by: if set, the message is signed (JWS) before it is encrypted.
-    /// A DID signs with its first `authentication` (then `assertionMethod`)
-    /// key this agent holds a secret for; a DID URL signs with exactly that
-    /// key. The signer must be the message `from` and, if set, `from`. The JWS
+    /// A DID signs with its first `authentication` key this agent holds a
+    /// secret for (DIDComm v2.1: a verifier rejects a signature by a key that
+    /// is not in the sender's `authentication` section, so `assertionMethod`
+    /// keys do not sign); a DID URL signs with exactly that key. The signer
+    /// must be the message `from` and, if set, `from`. The JWS
     /// `alg` follows the key: `EdDSA` (Ed25519), `ES256` (P-256), `ES256K`
     /// (secp256k1), or `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` with the
     /// `post-quantum` feature. No usable signing key is an error; the message
     /// is never sent unsigned instead.
+    ///
+    /// A signed message is non-repudiable: any recipient can show the inner
+    /// JWS to a third party as proof that the sender signed that content.
+    /// DIDComm v2.1 notes that sign-then-encrypt puts the sender "on the
+    /// record", which is not desirable by default, so set `sign_by` only where
+    /// that is wanted.
     /// NOTE: If the recipient DID contains a service endpoint,
     /// the message could be auto-forwarded which default to anonymous
     pub async fn pack_encrypted(
@@ -283,10 +291,7 @@ impl SharedState {
         sign_by: &str,
     ) -> Result<(String, String), ATMError> {
         let err = |reason: String| ATMError::DidcommError("pack_encrypted".into(), reason);
-        let (signer_did, fragment) = match sign_by.split_once('#') {
-            Some((did, _)) => (did, Some(sign_by)),
-            None => (sign_by, None),
-        };
+        let signer_did = sign_by.split_once('#').map_or(sign_by, |(did, _)| did);
         let signer = affinidi_did_common::scid::strip_scid_src(signer_did);
         // A recipient accepts a signature only from the message's sender, so
         // a mismatch would be refused on unpack; fail here instead.
@@ -314,37 +319,23 @@ impl SharedState {
             .resolve(signer_did)
             .await
             .map_err(|e| err(format!("Failed to resolve signer DID: {e}")))?;
-        let mut kids = doc.doc.find_authentication(None);
-        kids.extend(doc.doc.find_assertion_method(None));
-        if let Some(fragment) = fragment {
-            kids.retain(|kid| affinidi_did_common::scid::same_reference(kid, fragment));
-        }
-
         let payload = message
             .to_json()
             .map_err(|e| ATMError::DidcommError("SDK".to_string(), e.to_string()))?;
-        for kid in kids {
-            let Some(secret) = self.tdk_common.secrets_resolver().get_secret(kid).await else {
-                continue;
-            };
-            // As for `skid`: a did:scid signer kid carries the `src` the
-            // recipient needs to resolve it.
-            let jws_kid = match affinidi_did_common::scid::scid_src(signer_did) {
-                Some(src) => affinidi_did_common::scid::with_scid_src(kid, src),
-                None => kid.to_string(),
-            };
-            match sign_jws(&payload, &jws_kid, &secret) {
-                Some(jws) => {
-                    let jws = jws.map_err(|e| err(format!("signing failed: {e}")))?;
-                    return Ok((jws, jws_kid));
-                }
-                None => debug!("skipping signing key {kid}: unsupported key type"),
-            }
-        }
-        Err(err(format!(
-            "sign_by ({sign_by}) has no authentication or assertionMethod key with a usable \
-             signing secret"
-        )))
+        // One key-selection rule for messages and the mediator login:
+        // the signer's own `authentication` keys only.
+        sign_as(
+            &payload,
+            sign_by,
+            signer_did,
+            &doc.doc,
+            self.tdk_common.secrets_resolver(),
+        )
+        .await
+        .map_err(|e| match e {
+            DIDAuthError::DIDComm(reason) => err(reason),
+            other => err(other.to_string()),
+        })
     }
 }
 
@@ -601,6 +592,118 @@ mod tests {
                 .await,
         );
         assert!(err.contains("is not the sender"), "{err}");
+    }
+
+    /// Cache a hand-written document for `did`, with the given verification
+    /// methods and relationships.
+    async fn with_document(
+        atm: &ATM,
+        did: &str,
+        methods: &[(&str, &Secret)],
+        authentication: &[&str],
+        assertion_method: &[&str],
+    ) {
+        let methods: Vec<_> = methods
+            .iter()
+            .map(|(id, secret)| {
+                json!({
+                    "id": id,
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": secret.get_public_multikey().unwrap(),
+                })
+            })
+            .collect();
+        let doc = serde_json::from_value(json!({
+            "id": did,
+            "verificationMethod": methods,
+            "authentication": authentication,
+            "assertionMethod": assertion_method,
+        }))
+        .unwrap();
+        atm.inner
+            .tdk_common
+            .did_resolver()
+            .clone()
+            .add_did_document(did, doc)
+            .await;
+    }
+
+    fn secret_for(id: &str) -> Secret {
+        let mut secret = Secret::generate_ed25519(None, None);
+        secret.id = id.to_string();
+        secret
+    }
+
+    /// DIDComm v2.1: a verifier rejects a signature by a key outside the
+    /// sender's `authentication` section, so an `assertionMethod` key is not
+    /// used to sign, and nothing is packed.
+    #[tokio::test]
+    async fn test_sign_by_assertion_method_only_key_errors() {
+        let (alice, bob) = ("did:example:alice", peer());
+        let key = secret_for(&format!("{alice}#a1"));
+        let sender = atm(&[&key], UnpackPolicy::default()).await;
+        with_document(&sender, alice, &[(&key.id, &key)], &[], &[&key.id]).await;
+        for sign_by in [alice, key.id.as_str()] {
+            let err = pack_error(
+                sender
+                    .pack_encrypted(&message(alice, &bob.did), &bob.did, None, Some(sign_by))
+                    .await,
+            );
+            assert!(
+                err.contains("no authentication key with a usable signing secret"),
+                "{err}"
+            );
+        }
+    }
+
+    /// A key listed under another DID's id in `authentication` is not the
+    /// sender's own, and is not used.
+    #[tokio::test]
+    async fn test_sign_by_key_of_another_did_in_authentication_is_not_used() {
+        let (alice, bob) = ("did:example:alice", peer());
+        let foreign = secret_for("did:example:mallory#k");
+        let sender = atm(&[&foreign], UnpackPolicy::default()).await;
+        with_document(
+            &sender,
+            alice,
+            &[(&foreign.id, &foreign)],
+            &[&foreign.id],
+            &[],
+        )
+        .await;
+        let err = pack_error(
+            sender
+                .pack_encrypted(&message(alice, &bob.did), &bob.did, None, Some(alice))
+                .await,
+        );
+        assert!(
+            err.contains("no authentication key with a usable signing secret"),
+            "{err}"
+        );
+    }
+
+    /// A bare DID signs with an `authentication` key even when an
+    /// `assertionMethod` key it also holds a secret for comes first.
+    #[tokio::test]
+    async fn test_sign_by_bare_did_picks_an_authentication_key() {
+        let (alice, bob) = ("did:example:alice", peer());
+        let assertion = secret_for(&format!("{alice}#a1"));
+        let auth = secret_for(&format!("{alice}#a2"));
+        let sender = atm(&[&assertion, &auth], UnpackPolicy::default()).await;
+        with_document(
+            &sender,
+            alice,
+            &[(&assertion.id, &assertion), (&auth.id, &auth)],
+            &[&auth.id],
+            &[&assertion.id, &auth.id],
+        )
+        .await;
+        let (_, meta) = sender
+            .pack_encrypted(&message(alice, &bob.did), &bob.did, None, Some(alice))
+            .await
+            .expect("packs");
+        assert_eq!(meta.sign_by_kid, Some(auth.id.clone()));
     }
 
     /// A message signed by one DID inside authcrypt from another is refused,
