@@ -96,6 +96,16 @@ impl std::fmt::Display for CryptoPosture {
 pub struct PqCapabilities {
     /// The hybrid DIDComm envelope: an ML-KEM key under `keyAgreement` and a
     /// DIDComm service accepting [`PQ_HYBRID_ACCEPT`] (`keys/_shared/0.5` §8).
+    ///
+    /// **Either parameter set counts here, on purpose.** This answers a
+    /// *sender's* question, "can I seal a hybrid envelope to this DID?", and an
+    /// ML-KEM-768 key is a valid hybrid recipient (`keys/_shared/0.5` §8, still
+    /// carried while senders move to 1024): refusing it would push the sender to
+    /// the classical envelope, a downgrade. The *posture* question is stricter:
+    /// the 2026 suite requires ML-KEM-1024 (`vta/dids/_shared/0.5` §21.3), so a
+    /// document whose only ML-KEM key is 768 has a hybrid DIDComm capability
+    /// and still reports [`PostureGap::MissingDidcommMlKem`] against a declared
+    /// `hybrid` or `pq`.
     pub didcomm: bool,
     /// TSP's hybrid HPKE: the TSP encryption key ([`PostureReport::tsp_encryption_key`])
     /// is an `MLKEM768-X25519` key.

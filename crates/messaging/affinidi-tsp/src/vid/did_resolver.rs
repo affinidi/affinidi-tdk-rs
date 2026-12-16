@@ -141,7 +141,17 @@ pub enum PublishedEncryptionKey {
 /// document altered so that the key fails would otherwise downgrade every
 /// message to it unseen. `Ok(None)` means the document publishes no TSP
 /// encryption key.
-pub fn tsp_encryption_key(doc: &Document) -> Result<Option<PublishedEncryptionKey>, TspError> {
+///
+/// With `require_pq` (the sender's policy, or the receiver's effective posture
+/// is `pq`), only an `MLKEM768-X25519` key is acceptable: a document that
+/// names an X25519 key, or publishes no hybrid key at all, is refused with
+/// [`TspError::PqRequired`] rather than sealed to classically. A hybrid key
+/// removed from a document leaves no failure to detect, so a caller that must
+/// not downgrade has to say so here (§21.4).
+pub fn tsp_encryption_key(
+    doc: &Document,
+    require_pq: bool,
+) -> Result<Option<PublishedEncryptionKey>, TspError> {
     let listed: Vec<(String, u64, Vec<u8>)> = doc
         .key_agreement
         .iter()
@@ -179,6 +189,10 @@ pub fn tsp_encryption_key(doc: &Document) -> Result<Option<PublishedEncryptionKe
             )));
         };
         return match *codec {
+            X25519_PUB if require_pq => Err(TspError::PqRequired(format!(
+                "{}: the TSP service names X25519 key {name}, and a post-quantum key is required",
+                doc.id
+            ))),
             X25519_PUB => x25519_key(&doc.id, id, bytes).map(Some),
             MLKEM768_X25519_PUB => hybrid_key(&doc.id, id, bytes).map(Some),
             _ => Err(TspError::DidResolution(format!(
@@ -191,6 +205,12 @@ pub fn tsp_encryption_key(doc: &Document) -> Result<Option<PublishedEncryptionKe
     #[cfg(feature = "pq")]
     if let Some((id, _, bytes)) = listed.iter().find(|(_, c, _)| *c == MLKEM768_X25519_PUB) {
         return hybrid_key(&doc.id, id, bytes).map(Some);
+    }
+    if require_pq {
+        return Err(TspError::PqRequired(format!(
+            "{}: the document publishes no MLKEM768-X25519 key, and a post-quantum key is required",
+            doc.id
+        )));
     }
     listed
         .iter()
@@ -395,13 +415,14 @@ impl DidVidResolver {
     pub async fn tsp_encryption_key(
         &self,
         did: &str,
+        require_pq: bool,
     ) -> Result<Option<PublishedEncryptionKey>, TspError> {
         let response = self
             .client
             .resolve(did)
             .await
             .map_err(|e| TspError::DidResolution(format!("could not resolve {did}: {e}")))?;
-        tsp_encryption_key(&response.doc)
+        tsp_encryption_key(&response.doc, require_pq)
     }
 }
 
@@ -705,7 +726,7 @@ mod tests {
     fn the_named_tsp_encryption_key_is_used() {
         let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], Some("#k0"));
         assert_eq!(
-            tsp_encryption_key(&doc).unwrap(),
+            tsp_encryption_key(&doc, false).unwrap(),
             Some(PublishedEncryptionKey::X25519 {
                 id: "did:web:kem.example#k0".into(),
                 key: [1; 32]
@@ -717,14 +738,37 @@ mod tests {
     fn a_named_key_missing_from_key_agreement_is_an_error_not_a_fallback() {
         let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], Some("#nope"));
         assert!(matches!(
-            tsp_encryption_key(&doc),
+            tsp_encryption_key(&doc, false),
             Err(TspError::DidResolution(_))
         ));
     }
 
     #[test]
     fn no_tsp_key_is_none() {
-        assert_eq!(tsp_encryption_key(&tsp_doc(&[], None)).unwrap(), None);
+        assert_eq!(
+            tsp_encryption_key(&tsp_doc(&[], None), false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn require_pq_refuses_a_document_with_only_x25519() {
+        // A stripped hybrid key leaves nothing to detect, so the caller's
+        // requirement is what stops the downgrade (§21.4).
+        let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], None);
+        assert!(matches!(
+            tsp_encryption_key(&doc, true),
+            Err(TspError::PqRequired(_))
+        ));
+    }
+
+    #[test]
+    fn require_pq_refuses_a_named_x25519_key() {
+        let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], Some("#k0"));
+        assert!(matches!(
+            tsp_encryption_key(&doc, true),
+            Err(TspError::PqRequired(_))
+        ));
     }
 
     #[cfg(feature = "pq")]
@@ -744,7 +788,7 @@ mod tests {
                 None,
             );
             assert!(matches!(
-                tsp_encryption_key(&doc).unwrap(),
+                tsp_encryption_key(&doc, false).unwrap(),
                 Some(PublishedEncryptionKey::MlKem768X25519 { ref id, .. }) if id == "did:web:kem.example#k1"
             ));
         }
@@ -756,8 +800,20 @@ mod tests {
                 Some("did:web:kem.example#k0"),
             );
             assert!(matches!(
-                tsp_encryption_key(&doc).unwrap(),
+                tsp_encryption_key(&doc, false).unwrap(),
                 Some(PublishedEncryptionKey::X25519 { .. })
+            ));
+        }
+
+        #[test]
+        fn require_pq_takes_the_hybrid_key() {
+            let doc = tsp_doc(
+                &[(X25519_PUB, vec![1; 32]), (MLKEM768_X25519_PUB, hybrid())],
+                None,
+            );
+            assert!(matches!(
+                tsp_encryption_key(&doc, true).unwrap(),
+                Some(PublishedEncryptionKey::MlKem768X25519 { .. })
             ));
         }
 
@@ -772,7 +828,7 @@ mod tests {
                 None,
             );
             assert!(matches!(
-                tsp_encryption_key(&doc),
+                tsp_encryption_key(&doc, false),
                 Err(TspError::DidResolution(_))
             ));
         }

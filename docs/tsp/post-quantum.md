@@ -79,7 +79,10 @@ and a hybrid encryption key 1216. So:
 - `vid::tsp_encryption_key` (from 0.7.2) gives a sender the key to seal to: the
   one a `TSPTransport` service names in `encryptionKey`, else the first hybrid
   key ahead of X25519. A hybrid key that does not decode is an error, never a
-  fallback. No store holds a post-quantum key yet.
+  fallback. With `require_pq` (the receiver's effective posture is `pq`, or the
+  sender's own policy) only a hybrid key is acceptable, so a document whose
+  hybrid key was removed is refused rather than sealed to classically. No store
+  holds a post-quantum key yet.
 - `message::direct::unpack_trying` (from 0.7.2) opens a message sealed to one of
   several keys the receiver holds, hybrid first, reports which one opened it, and
   with `require_pq` never falls back to X25519 (`vta/dids/_shared/0.5` §21.6).
