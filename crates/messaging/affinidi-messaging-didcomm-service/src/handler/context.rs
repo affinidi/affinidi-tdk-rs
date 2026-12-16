@@ -18,6 +18,10 @@ pub struct HandlerContext {
     pub message_id: String,
     pub thread_id: String,
     pub parent_thread_id: Option<String>,
+    /// Whether replies sent with this context are signed before they are
+    /// encrypted: the listener's
+    /// [`ListenerConfig::sign_messages`](crate::ListenerConfig::sign_messages).
+    pub sign_messages: bool,
 }
 
 #[cfg(test)]
@@ -46,6 +50,7 @@ pub(crate) async fn test_context() -> HandlerContext {
         message_id: "msg-1".into(),
         thread_id: "msg-1".into(),
         parent_thread_id: None,
+        sign_messages: false,
     }
 }
 

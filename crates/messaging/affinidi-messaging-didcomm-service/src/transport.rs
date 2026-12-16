@@ -68,14 +68,11 @@ pub async fn send_response(
         .as_deref()
         .ok_or(TransportError::MissingSenderDid)?;
 
+    // Signed only when the listener asks (`ListenerConfig::sign_messages`).
+    let sign_by = ctx.sign_messages.then_some(ctx.profile.inner.did.as_str());
     let (packed_msg, _) = ctx
         .atm
-        .pack_encrypted(
-            &message,
-            recipient,
-            Some(&ctx.profile.inner.did),
-            Some(&ctx.profile.inner.did),
-        )
+        .pack_encrypted(&message, recipient, Some(&ctx.profile.inner.did), sign_by)
         .await?;
 
     let mediator_did = ctx
@@ -135,6 +132,7 @@ pub(crate) async fn send_message(
     profile: &Arc<ATMProfile>,
     message: Message,
     recipient_did: &str,
+    sign_messages: bool,
 ) -> Result<(), DIDCommServiceError> {
     let sender_did = &profile.inner.did;
     let message_id = message.id.clone();
@@ -153,7 +151,12 @@ pub(crate) async fn send_message(
     }
 
     let (packed_msg, _) = atm
-        .pack_encrypted(&message, recipient_did, Some(sender_did), Some(sender_did))
+        .pack_encrypted(
+            &message,
+            recipient_did,
+            Some(sender_did),
+            sign_messages.then_some(sender_did.as_str()),
+        )
         .await?;
 
     let mediator_did = profile
@@ -203,5 +206,81 @@ mod tests {
         assert!(!is_problem_report_type(
             "https://didcomm.org/trust-ping/2.0/ping"
         ));
+    }
+
+    /// `sign_messages` decides whether a reply is signed: off (the default),
+    /// the reply is authcrypted only, so a profile with no signing secret
+    /// packs it and fails later only for want of a mediator; on, the same
+    /// profile fails at signing, before anything is sent.
+    #[tokio::test]
+    async fn sign_messages_decides_whether_a_reply_is_signed() {
+        use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+        use affinidi_messaging_sdk::config::ATMConfig;
+        use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
+        use affinidi_tdk_common::{TDKSharedState, config::TDKConfig};
+
+        // A did:peer with an Ed25519 signing key and an X25519 key-agreement
+        // key; returns the DID and its key-agreement secret only.
+        fn peer() -> (String, Secret) {
+            let ed25519 = Secret::generate_ed25519(None, None);
+            let mut x25519 = Secret::generate_x25519(None, None).unwrap();
+            let keys = [
+                PeerCreateKey::from_multibase(
+                    PeerKeyPurpose::Verification,
+                    ed25519.get_public_keymultibase().unwrap(),
+                ),
+                PeerCreateKey::from_multibase(
+                    PeerKeyPurpose::Encryption,
+                    x25519.get_public_keymultibase().unwrap(),
+                ),
+            ];
+            let did = DID::generate_peer(&keys, None).unwrap().0.to_string();
+            x25519.id = format!("{did}#key-2");
+            (did, x25519)
+        }
+
+        let (service, service_x25519) = peer();
+        let (requester, _) = peer();
+        let tdk = TDKSharedState::new(TDKConfig::headless().unwrap())
+            .await
+            .unwrap();
+        tdk.secrets_resolver().insert(service_x25519).await;
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), Arc::new(tdk))
+            .await
+            .unwrap();
+        let profile = Arc::new(
+            ATMProfile::new(&atm, None, service.clone(), None)
+                .await
+                .unwrap(),
+        );
+        let ctx = |sign_messages| HandlerContext {
+            listener_id: "l".into(),
+            atm: atm.clone(),
+            profile: profile.clone(),
+            sender_did: Some(requester.clone()),
+            message_id: "m-1".into(),
+            thread_id: "m-1".into(),
+            parent_thread_id: None,
+            sign_messages,
+        };
+        let reply = || {
+            Message::build("r-1", "example/v1", serde_json::json!({}))
+                .from(service.clone())
+                .to(requester.clone())
+                .finalize()
+        };
+
+        let unsigned = send_response(&ctx(false), reply()).await.unwrap_err();
+        assert!(
+            matches!(unsigned, DIDCommServiceError::MissingMediator(_)),
+            "{unsigned:?}"
+        );
+
+        let signed = send_response(&ctx(true), reply()).await.unwrap_err();
+        assert!(
+            !matches!(signed, DIDCommServiceError::MissingMediator(_))
+                && signed.to_string().contains("signing"),
+            "{signed:?}"
+        );
     }
 }

@@ -55,6 +55,8 @@ const ATM_OPERATION_TIMEOUT_SECS: u64 = 10;
 pub(crate) struct ConnectionHandle {
     pub atm: ATM,
     pub profile: Arc<ATMProfile>,
+    /// The listener's [`ListenerConfig::sign_messages`], for outbound sends.
+    pub sign_messages: bool,
 }
 
 pub(crate) struct Listener {
@@ -221,6 +223,7 @@ impl Listener {
         let conn_handle = ConnectionHandle {
             atm: atm.clone(),
             profile: profile_arc.clone(),
+            sign_messages: self.config.sign_messages,
         };
 
         self.atm = Some(atm);
@@ -246,6 +249,7 @@ impl Listener {
         let handle = ConnectionHandle {
             atm: atm.clone(),
             profile: profile.clone(),
+            sign_messages: self.config.sign_messages,
         };
 
         // R6.2: follow the transport's own connection state for as long as this
@@ -285,6 +289,7 @@ impl Listener {
             #[cfg(feature = "tsp")]
             protocols: self.config.protocols,
             guard: self.guard.clone(),
+            sign_messages: self.config.sign_messages,
         };
         let sync_token = listen_token.clone();
         tasks.spawn(async move { sync.run(&sync_token).await });
@@ -414,9 +419,19 @@ impl Listener {
             let handler = self.handler.clone();
             let conn = self.ack_conn(atm, profile);
             let (atm, profile) = (atm.clone(), profile.clone());
+            let sign_messages = self.config.sign_messages;
             Self::spawn_then_ack(tasks, permit, claim, conn, async move {
-                Self::dispatch_message(&listener_id, &atm, &profile, &handler, message, meta, None)
-                    .await;
+                Self::dispatch_message(
+                    &listener_id,
+                    &atm,
+                    &profile,
+                    &handler,
+                    message,
+                    meta,
+                    None,
+                    sign_messages,
+                )
+                .await;
                 true
             });
         }
@@ -489,6 +504,7 @@ impl Listener {
                 let atm = atm.clone();
                 let profile = profile.clone();
                 let handler = self.handler.clone();
+                let sign_messages = self.config.sign_messages;
                 Self::spawn_then_ack(tasks, permit, claim, ack_on.clone(), async move {
                     Self::dispatch_message(
                         &listener_id,
@@ -498,6 +514,7 @@ impl Listener {
                         *message,
                         meta,
                         None,
+                        sign_messages,
                     )
                     .await;
                     true
@@ -566,6 +583,7 @@ impl Listener {
                 let listener_id = self.config.id.clone();
                 let atm = atm.clone();
                 let profile = profile.clone();
+                let sign_messages = self.config.sign_messages;
                 Self::spawn_then_ack(tasks, permit, claim, ack_on.clone(), async move {
                     let (prev, done) = match slot {
                         Some((prev, done)) => (prev, Some(done)),
@@ -582,8 +600,16 @@ impl Listener {
                              unpacked out of order"
                         );
                     }
-                    Self::dispatch_tsp_bytes(&listener_id, &atm, &profile, &tsp_handler, &qb2, done)
-                        .await
+                    Self::dispatch_tsp_bytes(
+                        &listener_id,
+                        &atm,
+                        &profile,
+                        &tsp_handler,
+                        &qb2,
+                        done,
+                        sign_messages,
+                    )
+                    .await
                 });
             }
             // `InboundFrame` is `#[non_exhaustive]`; tolerate a future frame
@@ -693,6 +719,7 @@ impl Listener {
         handler: &Arc<dyn TspHandler>,
         message_id: &str,
         packed: String,
+        sign_messages: bool,
     ) -> bool {
         // The pickup socket surfaces the frame as the **qb64** stored string
         // (`base64url(qb2)`, i.e. `-E…` text) — NOT raw qb2. Use `unpack`, which
@@ -720,7 +747,16 @@ impl Listener {
                 return true;
             }
         };
-        Self::dispatch_tsp_bytes(listener_id, atm, profile, handler, &qb2, None).await
+        Self::dispatch_tsp_bytes(
+            listener_id,
+            atm,
+            profile,
+            handler,
+            &qb2,
+            None,
+            sign_messages,
+        )
+        .await
     }
 
     /// [`dispatch_tsp`](Self::dispatch_tsp) on an already-decoded frame.
@@ -744,6 +780,7 @@ impl Listener {
         handler: &Arc<dyn TspHandler>,
         qb2: &[u8],
         order: Option<OrderSlot>,
+        sign_messages: bool,
     ) -> bool {
         let inbound = match atm.tsp().unpack_message(profile, qb2).await {
             Ok(v) => v,
@@ -845,6 +882,7 @@ impl Listener {
                                     message_id: control_message_id(&thread_digest),
                                     thread_id: control_message_id(&thread_digest),
                                     parent_thread_id: None,
+                                    sign_messages,
                                 },
                                 *control,
                                 sender,
@@ -898,6 +936,7 @@ impl Listener {
             message_id: new_message_id(),
             thread_id: String::new(),
             parent_thread_id: None,
+            sign_messages,
         };
 
         let profile_alias = profile.inner.alias.clone();
@@ -960,6 +999,7 @@ impl Listener {
 
     /// Hand `message` to the handler, send its reply, then ack `ack_id` if
     /// given. Returns whether the ack was made.
+    #[allow(clippy::too_many_arguments)] // internal; each is a distinct per-message input
     pub(crate) async fn dispatch_message(
         listener_id: &str,
         atm: &ATM,
@@ -971,6 +1011,8 @@ impl Listener {
         // caller acks elsewhere (the TSP-multiplexed path) or `auto_delete` is
         // off.
         ack_id: Option<String>,
+        // The listener's `ListenerConfig::sign_messages`.
+        sign_messages: bool,
     ) -> bool {
         let sender_did = crate::handler::authenticated_sender_did(&meta);
         let thread_id = get_thread_id(&message);
@@ -984,6 +1026,7 @@ impl Listener {
             message_id: message.id.clone(),
             thread_id,
             parent_thread_id,
+            sign_messages,
         };
 
         let profile_alias = ctx.profile.inner.alias.clone();
@@ -1347,6 +1390,7 @@ mod connection_and_dispatch_tests {
         ConnectionHandle {
             atm: ctx.atm,
             profile: ctx.profile,
+            sign_messages: false,
         }
     }
 
@@ -1435,9 +1479,17 @@ mod connection_and_dispatch_tests {
             ..Default::default()
         };
 
-        let acked =
-            Listener::dispatch_message("l1", &ctx.atm, &ctx.profile, &handler, request, meta, None)
-                .await;
+        let acked = Listener::dispatch_message(
+            "l1",
+            &ctx.atm,
+            &ctx.profile,
+            &handler,
+            request,
+            meta,
+            None,
+            false,
+        )
+        .await;
         assert!(!acked, "the offline drain acks the batch itself");
 
         let seen = capture.0.lock().await.take().expect("handler ran");
@@ -1741,6 +1793,7 @@ mod multiplexed_path_tests {
             #[cfg(feature = "tsp")]
             protocols: l.config.protocols,
             guard: l.guard.clone(),
+            sign_messages: l.config.sign_messages,
         }
     }
 
@@ -1969,6 +2022,7 @@ mod multiplexed_path_tests {
         let handle = ConnectionHandle {
             atm: l.atm.clone().unwrap(),
             profile: l.profile.clone().unwrap(),
+            sign_messages: false,
         };
         let (conn_tx, conn_rx) = watch::channel(Some(handle.clone()));
         let (events_tx, _events) = broadcast::channel(16);

@@ -392,7 +392,14 @@ impl AffinidiMessageService {
 
         drop(listeners);
 
-        crate::transport::send_message(&conn.atm, &conn.profile, message, recipient_did).await
+        crate::transport::send_message(
+            &conn.atm,
+            &conn.profile,
+            message,
+            recipient_did,
+            conn.sign_messages,
+        )
+        .await
     }
 
     /// Send a **TSP** message over the listener's shared mediator websocket —

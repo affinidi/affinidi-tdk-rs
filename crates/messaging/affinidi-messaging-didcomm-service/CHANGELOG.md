@@ -2,7 +2,10 @@
 
 ## [0.44.0] - 2026-12-13
 
-**Breaking (behaviour): moves to affinidi-messaging-sdk 0.56, whose `pack_encrypted` now signs when `sign_by` is set.** Responses sent with `send_response` and the other transport helpers pass the profile DID as `sign_by`, so they are now signed (`authcrypt(sign(plaintext))`) with the profile's signing key, and fail if the profile holds no secret for an `authentication` key. A signed response is non-repudiable: the recipient can show it to a third party. No change to this crate's code. Also moves to affinidi-tdk-common 0.11.
+**Breaking: moves to affinidi-messaging-sdk 0.56, whose `pack_encrypted` now signs when `sign_by` is set.** Also moves to affinidi-tdk-common 0.11.
+
+- **New `ListenerConfig::sign_messages`, default `false`.** With it on, every message the listener sends — replies through `send_response` / `send_problem_report` and proactive messages through `DIDCommService::send_message` — is signed with the profile DID's `authentication` key before it is encrypted (`authcrypt(sign(plaintext))`), and a profile that holds no secret for one fails the send rather than send unsigned. A signed message is non-repudiable (the recipient can show it to a third party) and an ML-DSA signature adds several kilobytes, so turn it on only where recipients need that proof of origin. Off, messages are authcrypted only, as before. These helpers always passed the profile DID as `sign_by`, which the SDK ignored until 0.56; they now pass it only when `sign_messages` is on.
+- **Breaking (API):** `HandlerContext` gains a public `sign_messages` field (the listener's setting, read by `send_response`); code that builds a `HandlerContext` literal sets it.
 
 ## [0.43.0] - 2026-12-13
 
