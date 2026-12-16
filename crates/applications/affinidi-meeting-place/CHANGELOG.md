@@ -1,5 +1,9 @@
 # Meeting Place Changelog
 
+## [0.9.0] - 2026-12-16
+
+**Breaking: moves to affinidi-tdk-common 0.11 and affinidi-did-authentication 0.7**, whose types appear in this crate's public API. No change to this crate's code.
+
 ## [0.8.0] - 2026-12-13
 
 **Breaking (R3.6): moves to affinidi-tdk-common 0.10, affinidi-did-authentication 0.6 and affinidi-did-resolver-cache-sdk 0.11**, whose types appear in this crate's public API. Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176).

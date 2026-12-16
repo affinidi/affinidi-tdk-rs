@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 pub mod custom_auth;
 pub mod errors;
+pub mod signing;
 
 pub use custom_auth::{CustomAuthHandler, CustomAuthHandlers, CustomRefreshHandler};
 
@@ -203,6 +204,12 @@ pub struct DIDAuthentication {
 
     /// Custom authentication handlers
     pub custom_handlers: Option<CustomAuthHandlers>,
+
+    /// When set, the challenge response and the refresh request are signed
+    /// (a DIDComm signed message, JWS) with this DID's, or this DID URL's,
+    /// signing key before they are encrypted. See [`Self::with_sign_by`].
+    /// `None`: not signed.
+    pub sign_by: Option<String>,
 }
 
 impl std::fmt::Debug for DIDAuthentication {
@@ -212,6 +219,7 @@ impl std::fmt::Debug for DIDAuthentication {
             .field("tokens", &self.tokens)
             .field("authenticated", &self.authenticated)
             .field("custom_handlers", &self.custom_handlers.is_some())
+            .field("sign_by", &self.sign_by)
             .finish()
     }
 }
@@ -223,6 +231,7 @@ impl Default for DIDAuthentication {
             tokens: None,
             authenticated: false,
             custom_handlers: None,
+            sign_by: None,
         }
     }
 }
@@ -236,6 +245,44 @@ impl DIDAuthentication {
     pub fn with_custom_handlers(mut self, handlers: Option<CustomAuthHandlers>) -> Self {
         self.custom_handlers = handlers;
         self
+    }
+
+    /// Sign the challenge response and the refresh request before they are
+    /// encrypted (sign, then encrypt), so the service authenticates the client
+    /// by its signing key as well as by its key-agreement key.
+    ///
+    /// `Some(did)` signs with the first `authentication` key of that DID this
+    /// agent holds a secret for (an `assertionMethod`-only key is not used:
+    /// the service verifies a login against `authentication` only);
+    /// `Some(did_url)` signs with exactly that key. The DID must be the one
+    /// authenticating. The JWS `alg` follows the key: `EdDSA`, `ES256`,
+    /// `ES256K`, or with the `post-quantum` feature `ML-DSA-44` / `ML-DSA-65`
+    /// / `ML-DSA-87`. A DID with no usable signing secret is an error; the
+    /// login is never sent unsigned instead.
+    ///
+    /// Not supported with [`CustomAuthHandlers`]: a custom authentication or
+    /// refresh handler does its own login, which this crate cannot sign, so
+    /// with `sign_by` set it fails with [`DIDAuthError::DIDComm`] before the
+    /// handler runs rather than produce an unsigned login.
+    ///
+    /// Default: `None`. Opt in only against a service that verifies the
+    /// signature: an affinidi-messaging-mediator older than 0.62 cannot
+    /// verify an ML-DSA one.
+    pub fn with_sign_by(mut self, sign_by: Option<String>) -> Self {
+        self.sign_by = sign_by;
+        self
+    }
+
+    /// A custom handler logs in by its own means, so a requested signature
+    /// cannot be applied: refuse rather than cache an unsigned login as signed.
+    fn refuse_unsignable_custom_handler(&self, what: &str) -> Result<()> {
+        match &self.sign_by {
+            Some(sign_by) => Err(DIDAuthError::DIDComm(format!(
+                "sign_by ({sign_by}) is set, but a custom {what} handler logs in without this \
+                 crate and cannot sign it"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Find the [serviceEndpoint](https://www.w3.org/TR/did-1.0/#services) with type `Authentication` from a DID Document
@@ -344,6 +391,7 @@ impl DIDAuthentication {
         if let Some(handlers) = &self.custom_handlers
             && let Some(auth_handler) = &handlers.auth_handler
         {
+            self.refuse_unsignable_custom_handler("authentication")?;
             debug!("Using custom authentication handler");
             let tokens = auth_handler
                 .authenticate(profile_did, endpoint_did, did_resolver, client)
@@ -515,6 +563,7 @@ impl DIDAuthentication {
                 endpoint_did,
                 did_resolver,
                 secrets_resolver,
+                self.sign_by.as_deref(),
             )
             .await?;
 
@@ -610,6 +659,7 @@ impl DIDAuthentication {
             endpoint_did,
             did_resolver,
             secrets_resolver,
+            self.sign_by.as_deref(),
         )
         .await
         .map_err(|err| {
@@ -697,6 +747,7 @@ impl DIDAuthentication {
                 if let Some(handlers) = &self.custom_handlers
                     && let Some(refresh_handler) = &handlers.refresh_handler
                 {
+                    self.refuse_unsignable_custom_handler("refresh")?;
                     debug!("Using custom refresh handler");
                     let new_tokens = refresh_handler
                         .refresh(profile_did, endpoint_did, tokens, did_resolver, client)
@@ -868,12 +919,18 @@ where
 /// `keyAgreement` plus the `didcomm/v2;env=pq-hybrid` accept profile), with
 /// the recipient's strongest ML-KEM key (1024, then 768); standard DIDComm
 /// v2.1 otherwise, as in the messaging SDK.
+///
+/// With `sign_by`, the message is signed first (a JWS, see
+/// [`signing::sign_as`]) and the JWS is what gets encrypted, in both the
+/// classical and the hybrid envelope. Without it the bytes packed are the
+/// message itself.
 async fn _pack_encrypted_for_did<S>(
     msg: &Message,
     sender_did: &str,
     recipient_did: &str,
     did_resolver: &DIDCacheClient,
     secrets_resolver: &S,
+    sign_by: Option<&str>,
 ) -> Result<String>
 where
     S: SecretsResolver,
@@ -888,6 +945,28 @@ where
         .await
         .map_err(DIDAuthError::from)?;
     let sender_ka_kids = sender_doc.doc.find_key_agreement(None);
+
+    // Sign before encrypting, and fail before anything is sent when the
+    // signer cannot sign: a requested signature is never silently dropped.
+    let signed = match sign_by {
+        Some(sign_by) => {
+            let payload = msg
+                .to_json()
+                .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")))?;
+            Some(
+                signing::sign_as(
+                    &payload,
+                    sign_by,
+                    sender_did,
+                    &sender_doc.doc,
+                    secrets_resolver,
+                )
+                .await?
+                .0,
+            )
+        }
+        None => None,
+    };
 
     let mut sender_keys: Vec<(&str, PrivateKeyAgreement, Curve)> = Vec::new();
     for &kid in &sender_ka_kids {
@@ -948,9 +1027,12 @@ where
             .is_some()
     }) {
         debug!("hybrid post-quantum authcrypt to {pq_kid}");
-        let plaintext = msg
-            .to_json()
-            .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")))?;
+        let plaintext = match &signed {
+            Some(jws) => jws.as_bytes().to_vec(),
+            None => msg
+                .to_json()
+                .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")))?,
+        };
         return affinidi_messaging_didcomm::jwe::encrypt::authcrypt_pq_for(
             &plaintext,
             sender_kid,
@@ -965,12 +1047,20 @@ where
         .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")));
     }
 
-    pack::pack_encrypted_authcrypt(
-        msg,
-        sender_kid,
-        sender_private,
-        &[(pairing.recipient_kid, &pairing.recipient_pub)],
-    )
+    match &signed {
+        Some(jws) => affinidi_messaging_didcomm::jwe::encrypt::authcrypt(
+            jws.as_bytes(),
+            sender_kid,
+            sender_private,
+            &[(pairing.recipient_kid, &pairing.recipient_pub)],
+        ),
+        None => pack::pack_encrypted_authcrypt(
+            msg,
+            sender_kid,
+            sender_private,
+            &[(pairing.recipient_kid, &pairing.recipient_pub)],
+        ),
+    }
     .map_err(|e| DIDAuthError::DIDComm(format!("pack failed: {e}")))
 }
 
@@ -1837,6 +1927,7 @@ mod tests {
                 .unwrap();
         let service_ka = PrivateKeyAgreement::generate(Curve::X25519);
         let service_pq = MlKem1024PrivateKey::generate();
+        let alice_pq_signing = Secret::generate_ed25519(Some(&format!("{alice_pq}#sign")), None);
         let doc = |did: &str, ka: &PrivateKeyAgreement, pq: Option<&MlKem1024PrivateKey>| {
             let mut methods = vec![serde_json::json!({
                 "id": format!("{did}#x"),
@@ -1845,6 +1936,16 @@ mod tests {
                 "publicKeyJwk": ka.public_key().to_jwk(),
             })];
             let mut key_agreement = vec![format!("{did}#x")];
+            let mut authentication: Vec<String> = Vec::new();
+            if did == alice_pq {
+                methods.push(serde_json::json!({
+                    "id": format!("{did}#sign"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": alice_pq_signing.get_public_multikey().unwrap(),
+                }));
+                authentication.push(format!("{did}#sign"));
+            }
             let mut accept = vec!["didcomm/v2"];
             if let Some(pq) = pq {
                 methods.push(serde_json::json!({
@@ -1863,6 +1964,7 @@ mod tests {
                 "id": did,
                 "verificationMethod": methods,
                 "keyAgreement": key_agreement,
+                "authentication": authentication,
                 "service": [{
                     "id": format!("{did}#didcomm"),
                     "type": "DIDCommMessaging",
@@ -1887,7 +1989,9 @@ mod tests {
         resolver
             .add_did_document(classical_service, doc(classical_service, &service_ka, None))
             .await;
-        let secrets = SimpleSecretsResolver::new(&[alice_secret, alice_pq_secret]).await;
+        let secrets =
+            SimpleSecretsResolver::new(&[alice_secret, alice_pq_secret, alice_pq_signing.clone()])
+                .await;
 
         let msg = Message::build(
             "m-1",
@@ -1905,12 +2009,12 @@ mod tests {
         };
 
         // A sender that never opted in stays classical, even to a PQ service.
-        let unopted = _pack_encrypted_for_did(&msg, alice, pq_service, &resolver, &secrets)
+        let unopted = _pack_encrypted_for_did(&msg, alice, pq_service, &resolver, &secrets, None)
             .await
             .unwrap();
         assert_eq!(alg(&unopted), "ECDH-1PU+A256KW");
 
-        let hybrid = _pack_encrypted_for_did(&msg, alice_pq, pq_service, &resolver, &secrets)
+        let hybrid = _pack_encrypted_for_did(&msg, alice_pq, pq_service, &resolver, &secrets, None)
             .await
             .unwrap();
         assert_eq!(alg(&hybrid), ALG_AUTHCRYPT_PQ_1024);
@@ -1925,9 +2029,39 @@ mod tests {
         )
         .unwrap();
         assert!(out.is_post_quantum() && out.authenticated);
+        // Unsigned: the plaintext is the message itself.
+        assert!(Message::from_json(&out.plaintext).is_ok());
+
+        // Signed: the hybrid envelope carries the JWS, not the bare message.
+        let signed = _pack_encrypted_for_did(
+            &msg,
+            alice_pq,
+            pq_service,
+            &resolver,
+            &secrets,
+            Some(alice_pq),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alg(&signed), ALG_AUTHCRYPT_PQ_1024);
+        let out = decrypt_bound_pq_for(
+            &signed,
+            &format!("{pq_service}#x"),
+            &service_ka,
+            &service_pq,
+            Some(SenderKey::new(&sender_kid, &alice_pub)),
+        )
+        .unwrap();
+        assert!(out.is_post_quantum() && out.authenticated);
+        let jws = String::from_utf8(out.plaintext).unwrap();
+        let parsed = affinidi_messaging_didcomm::jws::verify::parse_jws(&jws).unwrap();
+        assert_eq!(
+            parsed.signatures.first().map(|s| s.alg.as_str()),
+            Some("EdDSA")
+        );
 
         let classical =
-            _pack_encrypted_for_did(&msg, alice_pq, classical_service, &resolver, &secrets)
+            _pack_encrypted_for_did(&msg, alice_pq, classical_service, &resolver, &secrets, None)
                 .await
                 .unwrap();
         assert_eq!(alg(&classical), "ECDH-1PU+A256KW");

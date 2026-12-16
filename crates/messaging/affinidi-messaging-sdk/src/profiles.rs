@@ -530,14 +530,70 @@ impl ATM {
         Ok(_profile)
     }
 
+    /// Sign `profile`'s mediator login (a DIDComm signed message, JWS)
+    /// before it is encrypted, so the mediator authenticates the profile by
+    /// its signing key as well as by its key-agreement key. Call it before
+    /// [`profile_add`](Self::profile_add) with `live_stream`, which logs in.
+    ///
+    /// `Some(did)` signs with the first `authentication` key of `did` this
+    /// agent holds a secret for (not `assertionMethod`: the mediator verifies
+    /// a login against `authentication` only), with
+    /// the `alg` its key type fixes (`EdDSA`, `ES256`, `ES256K`, or with the
+    /// `post-quantum` feature `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87`);
+    /// `Some(did_url)` signs with exactly that key. It must be the profile's
+    /// own DID. With no usable signing secret the login fails; it is never
+    /// sent unsigned instead. `None` returns the profile to unsigned logins.
+    ///
+    /// Default: off, for every profile. A mediator older than 0.62 cannot
+    /// verify an ML-DSA signature, so turn it on only against one that can.
+    /// The next login after a change is a new handshake: a signed login and an
+    /// unsigned one are not interchangeable.
+    pub fn profile_sign_login(
+        &self,
+        profile: &ATMProfile,
+        sign_by: Option<&str>,
+    ) -> Result<(), ATMError> {
+        if let Some(sign_by) = sign_by {
+            let did = |did: &str| {
+                affinidi_did_common::scid::strip_scid_src(did.split('#').next().unwrap_or(did))
+                    .into_owned()
+            };
+            if did(sign_by) != did(&profile.inner.did) {
+                return Err(ATMError::ConfigError(format!(
+                    "sign_by ({sign_by}) is not the DID of profile {}",
+                    profile.inner.alias
+                )));
+            }
+        }
+        self.inner
+            .tdk_common
+            .authentication()
+            .set_login_signer(&profile.inner.did, sign_by);
+        Ok(())
+    }
+
     /// Removes a profile from the ATM instance
     /// Will shutdown any websockets and related tasks if they exist
     /// profile: &str - The alias of the profile to remove
     ///
     /// Returns true if the profile was removed
     pub async fn profile_remove(&self, profile: &str) -> Result<bool, ATMError> {
-        match self.inner.profiles.write().await.0.remove(profile) {
+        let mut profiles = self.inner.profiles.write().await;
+        match profiles.0.remove(profile) {
             Some(profile) => {
+                // Forget its login signer too, unless another alias still
+                // uses the same DID.
+                if !profiles
+                    .0
+                    .values()
+                    .any(|p| p.inner.did == profile.inner.did)
+                {
+                    self.inner
+                        .tdk_common
+                        .authentication()
+                        .set_login_signer(&profile.inner.did, None);
+                }
+                drop(profiles);
                 let _ = profile.stop_websocket().await;
 
                 debug!("Profile({}): Removed from profiles", &profile.inner.alias);
@@ -819,6 +875,90 @@ mod tests {
                 mediator: Arc::new(Some(mediator)),
             }),
         })
+    }
+
+    /// `profile_sign_login` reaches the login: a profile asked to sign, with
+    /// no signing secret, fails at signing where its unsigned login does not;
+    /// a signer that is not the profile's DID is refused at once.
+    #[tokio::test]
+    async fn test_profile_sign_login_reaches_the_login() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tdk = Arc::new(
+            TDKSharedState::new(TDKConfig::headless().unwrap())
+                .await
+                .unwrap(),
+        );
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), tdk.clone())
+            .await
+            .unwrap();
+
+        let did = "did:example:alice";
+        let signing = affinidi_secrets_resolver::secrets::Secret::generate_ed25519(None, None);
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#key-1"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": signing.get_public_multikey().unwrap(),
+            }],
+            "authentication": [format!("{did}#key-1")],
+        }))
+        .unwrap();
+        tdk.did_resolver().clone().add_did_document(did, doc).await;
+        let profile = ATMProfile::new(&atm, None, did.to_string(), None)
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 8192];
+                let _ = socket.read(&mut request).await;
+                let body = r#"{"sessionId":"s-1","data":{"challenge":"c-1"}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let login = || async {
+            tdk.authentication()
+                .authenticate(
+                    did.to_string(),
+                    url.clone(),
+                    1,
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+                .expect_err("the profile has no keys")
+                .to_string()
+        };
+
+        assert!(!login().await.contains("signing the message"));
+
+        assert!(matches!(
+            atm.profile_sign_login(&profile, Some("did:example:mallory")),
+            Err(ATMError::ConfigError(_))
+        ));
+        assert!(!login().await.contains("signing the message"));
+
+        atm.profile_sign_login(&profile, Some(did)).unwrap();
+        assert!(login().await.contains("signing the message"));
+
+        atm.profile_sign_login(&profile, None).unwrap();
+        assert!(!login().await.contains("signing the message"));
+
+        // Removing the profile forgets the choice.
+        atm.profile_sign_login(&profile, Some(did)).unwrap();
+        assert!(login().await.contains("signing the message"));
+        atm.profile_add(&profile, false).await.unwrap();
+        assert!(atm.profile_remove(&profile.inner.alias).await.unwrap());
+        assert!(!login().await.contains("signing the message"));
     }
 
     fn mediator_of(profile: &Arc<ATMProfile>) -> &Mediator {

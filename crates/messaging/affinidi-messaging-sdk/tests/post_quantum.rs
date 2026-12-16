@@ -431,3 +431,92 @@ async fn an_ml_dsa_signature_of_another_parameter_set_than_the_key_is_refused() 
         );
     }
 }
+
+/// `pack_encrypted` with `sign_by` signs with the sender's ML-DSA-87 key
+/// before encrypting; the recipient verifies it against the sender's document.
+async fn send_signed_ml_dsa_87(from: &Party, to: &Party) -> (String, bool) {
+    let kid = format!("{}#key-sig-87", from.did);
+    let mut signing = from.signing_87.clone();
+    signing.id = kid.clone();
+    from.atm.get_tdk().secrets_resolver().insert(signing).await;
+
+    let message = Message::build("m-5", "example/v1", json!({"k": 5}))
+        .from(from.did.clone())
+        .to(to.did.clone())
+        .finalize();
+    let (packed, pack_meta) = from
+        .atm
+        .pack_encrypted(&message, &to.did, Some(&from.did), Some(&from.did))
+        .await
+        .expect("packs");
+    // The only signing secret held is the ML-DSA-87 key.
+    assert_eq!(pack_meta.sign_by_kid.as_deref(), Some(kid.as_str()));
+
+    let (received, meta) = to.atm.unpack(&packed).await.expect("unpacks");
+    assert_eq!(received.body, json!({"k": 5}));
+    assert_eq!(meta.wrapping, MessageWrappingType::AuthcryptSignPlaintext);
+    assert!(meta.authenticated);
+    assert!(meta.non_repudiation);
+    assert_eq!(meta.signers, vec![kid.clone()]);
+    assert_eq!(meta.sign_from, Some(kid));
+    (alg(&packed), meta.post_quantum)
+}
+
+#[tokio::test]
+async fn ml_dsa_87_sign_then_classical_authcrypt_round_trips() {
+    let (alice, bob) = (party(OptIn::None).await, party(OptIn::None).await);
+    let (alg, pq) = send_signed_ml_dsa_87(&alice, &bob).await;
+    assert_eq!(alg, "ECDH-1PU+A256KW");
+    assert!(!pq);
+}
+
+#[tokio::test]
+async fn ml_dsa_87_sign_then_hybrid_authcrypt_round_trips() {
+    let (alice, bob) = (party(OptIn::Full).await, party(OptIn::Full).await);
+    let (alg, pq) = send_signed_ml_dsa_87(&alice, &bob).await;
+    assert_eq!(alg, ALG_AUTHCRYPT_PQ);
+    assert!(pq);
+}
+
+/// The JWS inside the envelope carries `alg: ML-DSA-87`.
+#[tokio::test]
+async fn ml_dsa_87_signed_jws_names_its_alg() {
+    use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
+    use affinidi_messaging_didcomm::jwe::decrypt::decrypt_bound;
+    let (alice, bob) = (party(OptIn::None).await, party(OptIn::None).await);
+    let kid = format!("{}#key-sig-87", alice.did);
+    let mut signing = alice.signing_87.clone();
+    signing.id = kid.clone();
+    alice.atm.get_tdk().secrets_resolver().insert(signing).await;
+    let message = Message::build("m-6", "example/v1", json!({"k": 6}))
+        .from(alice.did.clone())
+        .to(bob.did.clone())
+        .finalize();
+    // Anoncrypt, so the recipient key alone opens it.
+    let (packed, _) = alice
+        .atm
+        .pack_encrypted(&message, &bob.did, None, Some(&kid))
+        .await
+        .expect("packs");
+    let bob_kid = format!("{}#key-1", bob.did);
+    let bob_x25519 = bob
+        .atm
+        .get_tdk()
+        .secrets_resolver()
+        .get_secret(&bob_kid)
+        .await
+        .unwrap();
+    let private =
+        PrivateKeyAgreement::from_raw_bytes(Curve::X25519, bob_x25519.get_private_bytes()).unwrap();
+    let jws = decrypt_bound(&packed, &bob_kid, &private, None)
+        .unwrap()
+        .plaintext;
+    let jws: serde_json::Value = serde_json::from_slice(&jws).unwrap();
+    let protected = jws["signatures"][0]["protected"].as_str().unwrap();
+    let header: serde_json::Value = serde_json::from_slice(
+        &base64::Engine::decode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, protected).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["alg"], sign::ALG_ML_DSA_87);
+    assert_eq!(header["kid"], kid);
+}

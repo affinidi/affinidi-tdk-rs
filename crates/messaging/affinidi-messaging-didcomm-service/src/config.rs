@@ -115,6 +115,20 @@ pub struct ListenerConfig {
     /// error. Counted per mediator message id across the live stream and the
     /// offline drain. Default [`DEFAULT_MAX_HANDLER_FAILURES`]; 0 is read as 1.
     pub max_handler_failures: u32,
+    /// Sign each message this listener sends (replies through
+    /// [`send_response`](crate::transport::send_response) and proactive
+    /// messages through
+    /// [`DIDCommService::send_message`](crate::DIDCommService::send_message))
+    /// before encrypting it: `authcrypt(sign(plaintext))`, a DIDComm signed
+    /// message (JWS) under the profile DID's signing key.
+    ///
+    /// Default `false`: messages are authcrypted only, as before. A signed
+    /// message is **non-repudiable** — the recipient can show any third party
+    /// that this service sent that content — and an ML-DSA signature adds
+    /// several kilobytes to every message. With `true`, a profile that holds
+    /// no secret for one of its own `authentication` keys fails every send
+    /// rather than send unsigned.
+    pub sign_messages: bool,
 }
 
 /// Default for [`ListenerConfig::max_concurrent_handlers`].
@@ -143,6 +157,7 @@ impl std::fmt::Debug for ListenerConfig {
             .field("shutdown_drain_timeout", &self.shutdown_drain_timeout)
             .field("handler_timeout", &self.handler_timeout)
             .field("max_handler_failures", &self.max_handler_failures)
+            .field("sign_messages", &self.sign_messages)
             .finish()
     }
 }
@@ -190,6 +205,7 @@ impl Default for ListenerConfig {
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
             handler_timeout: DEFAULT_HANDLER_TIMEOUT,
             max_handler_failures: DEFAULT_MAX_HANDLER_FAILURES,
+            sign_messages: false,
         }
     }
 }

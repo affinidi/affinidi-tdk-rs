@@ -1,5 +1,32 @@
 # Affinidi DID Authentication
 
+## [0.7.0] - 2026-12-16
+
+**Breaking:** the client can sign its login, so `DIDAuthentication` gains a public field.
+
+- **New `DIDAuthentication::with_sign_by(Option<String>)`** (and the `sign_by` field).
+  With `Some(did)`, the challenge response and the refresh request are signed
+  (a DIDComm signed message, JWS) with that DID's first `authentication` key
+  this agent holds a secret for (never `assertionMethod`: the mediator verifies
+  a login against `authentication` only), and the JWS is then encrypted; `Some(did_url)` signs with exactly that key. The `alg` follows
+  the key: `EdDSA`, `ES256`, `ES256K`, or with `post-quantum` `ML-DSA-44` /
+  `ML-DSA-65` / `ML-DSA-87`. Both the classical authcrypt and the hybrid
+  post-quantum envelope carry the JWS. The signer must be the authenticating
+  DID. With no usable signing secret the login fails with
+  `DIDAuthError::DIDComm` (not retried); it is never sent unsigned instead.
+- **Default unchanged:** `sign_by: None` packs the message exactly as before.
+  Turn it on only against a service that verifies the signature: a mediator
+  older than 0.62 cannot verify an ML-DSA one.
+- **New `signing::sign_jws`** (key type to JWS `alg`) and `signing::sign_as`
+  (selects the signer's own `authentication` key and signs), which the messaging
+  SDK's `pack_encrypted` now uses too, so messages and logins share one signer
+  and one key-selection rule.
+- `sign_by` with `CustomAuthHandlers` fails with `DIDAuthError::DIDComm` before
+  the handler runs: a custom handler cannot sign, and an unsigned login is never
+  cached as signed.
+- Struct literals of `DIDAuthentication` must set `sign_by`.
+- The `post-quantum` feature also enables `affinidi-secrets-resolver/ml-dsa`.
+
 ## [0.6.1] - 2026-12-13
 
 Hybrid post-quantum authcrypt for the authentication exchange, behind a new `post-quantum` feature

@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.56.0] - 2026-12-16
+
+`pack_encrypted` signs the message before encrypting it when `sign_by` is set.
+
+- **Breaking (behaviour):** `ATM::pack_encrypted(message, to, from, sign_by)`
+  no longer ignores `sign_by`. With `Some(did)` it signs the message as a
+  DIDComm v2 signed message (JWS) with the first `authentication` key of that
+  DID this agent holds a secret for (DIDComm v2.1 "Message Signing": a verifier
+  rejects a signature by a key outside the sender's `authentication` section,
+  so `assertionMethod` keys do not sign, and neither does a key listed under
+  another DID's id); with
+  `Some(did_url)` it signs with exactly that key. The JWS is then encrypted:
+  authcrypt (`authcrypt(sign(plaintext))`), anoncrypt
+  (`anoncrypt(sign(plaintext))`), or the hybrid post-quantum envelope when
+  both documents opt in, as before. Callers that already pass
+  `Some(from)` as `sign_by` now send signed messages.
+- The JWS `alg` follows the key: `EdDSA` (Ed25519), `ES256` (P-256),
+  `ES256K` (secp256k1), and with the `post-quantum` feature `ML-DSA-44`,
+  `ML-DSA-65` or `ML-DSA-87`.
+- `pack_encrypted` errors, and never sends the message unsigned instead, when
+  `sign_by` names no key with a usable signing secret, or names a DID other
+  than the message `from` (and `from`, when set). A recipient refuses such a
+  message on unpack anyway.
+- A signed message is non-repudiable: any recipient can show the inner JWS to
+  a third party as proof that the sender signed that content. DIDComm v2.1
+  notes that sign-then-encrypt puts the sender "on the record", which is not
+  desirable by default, so set `sign_by` only where that is wanted.
+- `PackEncryptedMetadata::sign_by_kid` is the kid of the signing key.
+- Unchanged: `sign_by: None` packs exactly as before, and unpack already
+  verified a signed inner message and bound its signer to the authcrypt
+  sender and the message `from`.
+- A mediator that unpacks a message signed with ML-DSA needs ML-DSA support.
+- **New `ATM::profile_sign_login(&profile, Some(did_or_did_url))`** signs that
+  profile's mediator login (sign, then encrypt) with its signing key, so the
+  mediator authenticates the profile by it and not only by its key-agreement
+  key. Call it before `profile_add` with `live_stream`. Off by default: with
+  nothing set the login is packed as before. No usable signing secret fails
+  the login rather than sending it unsigned. A mediator older than 0.62
+  cannot verify an ML-DSA signature, so enable it only against one that can.
+  `profile_remove` forgets the choice.
+- Moves to affinidi-did-authentication 0.7 and affinidi-tdk-common 0.11. The
+  JWS signer (`sign_jws`) now lives in affinidi-did-authentication
+  (`signing::sign_jws`) and `pack_encrypted` calls it.
+
 ## [0.55.4] - 2026-12-15
 
 Test-only: the did:scid sender tests use didwebvh-rs 0.11 (a dev-dependency). No change to the library.

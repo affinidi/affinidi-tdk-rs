@@ -1,7 +1,7 @@
 [package]
 name = "affinidi-did-authentication"
 description = "Using proof of DID ownership to authenticate to services"
-version = "0.6.1"
+version = "0.7.0"
 edition.workspace = true
 authors.workspace = true
 readme = "README.md"
@@ -15,10 +15,12 @@ rust-version.workspace = true
 [features]
 ## Hybrid post-quantum authcrypt (ECDH + ML-KEM) for the authentication
 ## exchange when the service's DID document opts in; standard DIDComm v2.1
-## otherwise.
+## otherwise. Also signs the login with an ML-DSA key.
 post-quantum = [
   "affinidi-messaging-didcomm/post-quantum",
   "affinidi-did-common/post-quantum",
+  # ML-DSA keys sign the login when `with_sign_by` asks.
+  "affinidi-secrets-resolver/ml-dsa",
 ]
 
 [dependencies]

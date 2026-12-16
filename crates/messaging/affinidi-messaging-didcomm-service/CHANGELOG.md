@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.0] - 2026-12-13
+
+**Breaking: moves to affinidi-messaging-sdk 0.56, whose `pack_encrypted` now signs when `sign_by` is set.** Also moves to affinidi-tdk-common 0.11.
+
+- **New `ListenerConfig::sign_messages`, default `false`.** With it on, every message the listener sends — replies through `send_response` / `send_problem_report` and proactive messages through `DIDCommService::send_message` — is signed with the profile DID's `authentication` key before it is encrypted (`authcrypt(sign(plaintext))`), and a profile that holds no secret for one fails the send rather than send unsigned. A signed message is non-repudiable (the recipient can show it to a third party) and an ML-DSA signature adds several kilobytes, so turn it on only where recipients need that proof of origin. Off, messages are authcrypted only, as before. These helpers always passed the profile DID as `sign_by`, which the SDK ignored until 0.56; they now pass it only when `sign_messages` is on.
+- **Breaking (API):** `HandlerContext` gains a public `sign_messages` field (the listener's setting, read by `send_response`); code that builds a `HandlerContext` literal sets it.
+
 ## [0.43.0] - 2026-12-13
 
 **Breaking (R3.6): moves to affinidi-messaging-sdk 0.55, affinidi-tdk-common 0.10 and affinidi-tsp 0.7**, whose types (`ATM`, `ATMProfile`, `TDKError`, the TSP types) appear in this crate's public API, so it moves a minor although its own code is unchanged. No change to listener, delivery or ack behaviour (R1.7 and R6.2 are untouched). Part of the coordinated removal of `chrono` from the Affinidi public APIs (#1176): affinidi-data-integrity 0.11, affinidi-vc 0.4, affinidi-trust-lists 0.3, affinidi-task-utils 0.2, affinidi-did-resolver-cache-sdk 0.11, affinidi-did-authentication 0.6, affinidi-tsp 0.7, did-scid 0.7, affinidi-tdk-common 0.10, affinidi-messaging-sdk 0.55, affinidi-messaging-didcomm-service 0.43, affinidi-meeting-place 0.8, affinidi-did-resolver-cache-server 0.15 and affinidi-tdk 0.55 move together.

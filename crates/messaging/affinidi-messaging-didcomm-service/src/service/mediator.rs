@@ -97,6 +97,8 @@ pub(crate) struct OfflineSync {
     /// The listener's handler guard (timeout, poison-frame dead-lettering),
     /// shared so a frame's failures count across both paths.
     pub guard: Arc<HandlerGuard>,
+    /// The listener's `ListenerConfig::sign_messages`, for replies.
+    pub sign_messages: bool,
 }
 
 /// Handler tasks of one batch, each yielding its message's claim and what to
@@ -184,6 +186,7 @@ impl OfflineSync {
         let profile = self.profile.clone();
         let handler = self.handler.clone();
         let guard = self.guard.clone();
+        let sign_messages = self.sign_messages;
         set.spawn(async move {
             let _permit = permit;
             // The batch is acked below, once every handler has returned.
@@ -197,6 +200,7 @@ impl OfflineSync {
                         message,
                         meta,
                         None,
+                        sign_messages,
                     )
                     .await;
                     true
@@ -386,6 +390,7 @@ impl OfflineSync {
                             // TSP frames are handled in order, one at a time: a
                             // peer's invite must be recorded before its payload.
                             let _permit = self.acquire().await?;
+                            let sign_messages = self.sign_messages;
                             let (listener_id, atm, profile, h, message_id) = (
                                 self.listener_id.clone(),
                                 self.atm.clone(),
@@ -406,6 +411,7 @@ impl OfflineSync {
                                         &h,
                                         &message_id,
                                         *packed,
+                                        sign_messages,
                                     )
                                     .await
                                 })
