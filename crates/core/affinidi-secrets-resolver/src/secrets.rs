@@ -645,6 +645,11 @@ impl Secret {
             KeyType::MlKem1024 => {
                 MultiEncodedBuf::encode_bytes(ML_KEM_1024_PUB, &self.public_bytes)
             }
+            #[cfg(feature = "mlkem768-x25519")]
+            KeyType::MlKem768X25519 => MultiEncodedBuf::encode_bytes(
+                affinidi_crypto::mlkem768_x25519::MULTICODEC_PUB,
+                &self.public_bytes,
+            ),
             _ => {
                 return Err(SecretsResolverError::KeyError(
                     "Unsupported key type".into(),
@@ -720,6 +725,13 @@ impl Secret {
             #[cfg(feature = "ml-kem")]
             KeyType::MlKem1024 => {
                 MultiEncodedBuf::encode_bytes(ML_KEM_1024_PRIV, &self.private_bytes)
+            }
+            #[cfg(feature = "mlkem768-x25519")]
+            KeyType::MlKem768X25519 => {
+                return Err(SecretsResolverError::KeyError(
+                    "MLKEM768-X25519 has no private-key multicodec (keys/_shared/0.5 §10.4);                      persist the 32-byte seed from get_private_bytes and reload it with                      Secret::from_mlkem768_x25519_seed"
+                        .into(),
+                ));
             }
             _ => {
                 return Err(SecretsResolverError::KeyError(

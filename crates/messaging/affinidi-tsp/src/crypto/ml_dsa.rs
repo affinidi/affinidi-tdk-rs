@@ -22,8 +22,8 @@
 
 use ml_dsa::signature::{Signer, Verifier};
 use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, MlDsa65,
-    Signature, VerifyingKey,
+    B32, EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes,
+    MlDsa65, Signature, SigningKey, VerifyingKey,
 };
 
 use crate::error::TspError;
@@ -57,6 +57,40 @@ pub fn sign(data: &[u8], private_key: &[u8; SK_LEN]) -> Result<Box<[u8; SIG_LEN]
         .try_into()
         .map_err(|_| TspError::Signing("ML-DSA-65 signature is not 3309 bytes".into()))?;
     Ok(signature)
+}
+
+/// An ML-DSA-65 seed is 32 bytes: FIPS 204's `ξ`, the form a key store holds
+/// (the `mldsa-65-priv-seed` multicodec, and `affinidi-secrets-resolver`'s
+/// ML-DSA-65 `Secret`).
+pub const SEED_LEN: usize = 32;
+
+/// Sign data with the ML-DSA-65 key that a 32-byte seed expands to.
+///
+/// The same signature scheme as [`sign`] (pure ML-DSA, empty context); only
+/// the form of the private key differs. A key store holds the seed, the
+/// specification's vectors the expanded key.
+pub fn sign_with_seed(data: &[u8], seed: &[u8; SEED_LEN]) -> Result<Box<[u8; SIG_LEN]>, TspError> {
+    let key = SigningKey::<MlDsa65>::from_seed(&B32::from(*seed));
+    let signature = key.sign(data).encode();
+    signature
+        .as_slice()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| TspError::Signing("ML-DSA-65 signature is not 3309 bytes".into()))
+}
+
+/// The ML-DSA-65 verifying key a 32-byte seed expands to.
+pub fn public_key_from_seed(seed: &[u8; SEED_LEN]) -> Box<[u8; PK_LEN]> {
+    use ml_dsa::signature::Keypair;
+    let key = SigningKey::<MlDsa65>::from_seed(&B32::from(*seed));
+    key.verifying_key()
+        .encode()
+        .as_slice()
+        .to_vec()
+        .into_boxed_slice()
+        .try_into()
+        .expect("an ML-DSA-65 verifying key is 1952 bytes")
 }
 
 /// Verify an ML-DSA-65 signature.
