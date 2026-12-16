@@ -1,5 +1,32 @@
 # Affinidi TSP Changelog
 
+## [0.7.2] - 2026-12-16
+
+Choose the TSP encryption key a document names, and open a message sealed to one of several keys
+
+- **Added: `vid::tsp_encryption_key(&Document, require_pq)`, `DidVidResolver::tsp_encryption_key(did, require_pq)`,
+  `vid::PublishedEncryptionKey` and `vid::TSP_ENCRYPTION_KEY_MEMBER`** (`keys/_shared/0.5`
+  §10.3, `vta/dids/_shared/0.5` §21.6).
+  - The key a `TSPTransport` service names in `encryptionKey` is used, and only it: a name
+    that is not an X25519 or `MLKEM768-X25519` key under `keyAgreement` is an error.
+  - Unnamed, with `pq`, the first hybrid key wins over X25519. A hybrid key that does not
+    decode is an error, never a fallback to X25519.
+  - With `require_pq`, only a hybrid key is acceptable: a named X25519 key, or a document
+    with no hybrid key, is `TspError::PqRequired`. A stripped hybrid key leaves no error to
+    detect, so a sender that must not downgrade says so here.
+- **Added: `message::direct::unpack_trying(bytes, keys, verifying_key, require_pq)` and
+  `OpenedWith`.** A receiver publishing both key types tries every hybrid key, then every
+  X25519 key; only a failure at the AEAD tag moves on. A ciphertext too short to be the
+  hybrid's skips the hybrid keys without a decapsulation. It returns which key opened the
+  message, so a reply can be sealed under the same KEM.
+  - With `require_pq` (the receiver's posture is `pq`) no X25519 key is tried, and a
+    signed-only message, a sealed box, an Ed25519 signature or a ciphertext too short for
+    the hybrid is refused
+    with the new `TspError::PqRequired`.
+- **Added: `TspError::PqRequired`** (`TspError` is `#[non_exhaustive]`).
+- Callers must pass only *active* keys to `unpack_trying`: §10.3 forbids trying a retired
+  or revoked one.
+
 ## [0.7.1] - 2026-12-15
 
 `DidVidResolver` reports which TSP encryption key types a VID publishes, including the `MLKEM768-X25519` hybrid

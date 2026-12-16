@@ -101,6 +101,167 @@ pub fn encryption_key_types(doc: &Document) -> Vec<EncryptionKeyType> {
     types
 }
 
+/// The member of a `TSPTransport` service that names the key TSP encrypts to
+/// (`vta/dids/_shared/0.5` §21.6 item 2): a verification method id, absolute
+/// or relative to the document.
+pub const TSP_ENCRYPTION_KEY_MEMBER: &str = "encryptionKey";
+
+/// The key a sender seals a TSP message to, with its verification method id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PublishedEncryptionKey {
+    /// An X25519 key, for `DHKEM(X25519, HKDF-SHA256)`.
+    X25519 {
+        /// The verification method's id.
+        id: String,
+        /// The public key.
+        key: [u8; 32],
+    },
+    /// An `MLKEM768-X25519` hybrid key (KEM `0x647a`), for [`crate::message::direct::pack_pq`].
+    #[cfg(feature = "pq")]
+    MlKem768X25519 {
+        /// The verification method's id.
+        id: String,
+        /// The 1216-byte public key.
+        key: Box<[u8; crate::crypto::hpke_pq::PK_LEN]>,
+    },
+}
+
+/// The key a sender seals a TSP message to the document's VID under
+/// (`keys/_shared/0.5` §10.3).
+///
+/// - Where a `TSPTransport` service names its key in [`TSP_ENCRYPTION_KEY_MEMBER`],
+///   that key, and only that key: it must be an X25519 or `MLKEM768-X25519` key
+///   under `keyAgreement`, or this is an error.
+/// - Otherwise, with `pq`, the first `MLKEM768-X25519` key under `keyAgreement`
+///   in document order, ahead of any X25519 key; then the first X25519 key.
+///
+/// A hybrid key that fails its checks (§10.2) is an error, never a reason to
+/// fall back to X25519: the receiver asked for the post-quantum KEM, and a
+/// document altered so that the key fails would otherwise downgrade every
+/// message to it unseen. `Ok(None)` means the document publishes no TSP
+/// encryption key.
+///
+/// With `require_pq` (the sender's policy, or the receiver's effective posture
+/// is `pq`), only an `MLKEM768-X25519` key is acceptable: a document that
+/// names an X25519 key, or publishes no hybrid key at all, is refused with
+/// [`TspError::PqRequired`] rather than sealed to classically. A hybrid key
+/// removed from a document leaves no failure to detect, so a caller that must
+/// not downgrade has to say so here (§21.4).
+pub fn tsp_encryption_key(
+    doc: &Document,
+    require_pq: bool,
+) -> Result<Option<PublishedEncryptionKey>, TspError> {
+    let listed: Vec<(String, u64, Vec<u8>)> = doc
+        .key_agreement
+        .iter()
+        .filter_map(|rel| {
+            let vm = match rel {
+                VerificationRelationship::VerificationMethod(vm) => vm.as_ref(),
+                VerificationRelationship::Reference(id) => doc.get_verification_method(id)?,
+                _ => return None,
+            };
+            let (codec, bytes) = vm.decode_public_key().ok()?;
+            Some((vm.id.to_string(), codec, bytes))
+        })
+        .collect();
+
+    let named = doc
+        .service
+        .iter()
+        .filter(|s| s.type_.iter().any(|t| t == TSP_SERVICE_TYPE))
+        .find_map(|s| {
+            s.property_set
+                .get(TSP_ENCRYPTION_KEY_MEMBER)
+                .and_then(serde_json::Value::as_str)
+        });
+
+    if let Some(name) = named {
+        let wanted = if name.starts_with('#') {
+            format!("{}{name}", doc.id)
+        } else {
+            name.to_string()
+        };
+        let Some((id, codec, bytes)) = listed.iter().find(|(id, ..)| *id == wanted) else {
+            return Err(TspError::DidResolution(format!(
+                "{}: the TSP service names encryption key {name}, which is not under keyAgreement",
+                doc.id
+            )));
+        };
+        return match *codec {
+            X25519_PUB if require_pq => Err(TspError::PqRequired(format!(
+                "{}: the TSP service names X25519 key {name}, and a post-quantum key is required",
+                doc.id
+            ))),
+            X25519_PUB => x25519_key(&doc.id, id, bytes).map(Some),
+            MLKEM768_X25519_PUB => hybrid_key(&doc.id, id, bytes).map(Some),
+            _ => Err(TspError::DidResolution(format!(
+                "{}: the TSP service names encryption key {name}, which is neither X25519 nor MLKEM768-X25519",
+                doc.id
+            ))),
+        };
+    }
+
+    #[cfg(feature = "pq")]
+    if let Some((id, _, bytes)) = listed.iter().find(|(_, c, _)| *c == MLKEM768_X25519_PUB) {
+        return hybrid_key(&doc.id, id, bytes).map(Some);
+    }
+    if require_pq {
+        return Err(TspError::PqRequired(format!(
+            "{}: the document publishes no MLKEM768-X25519 key, and a post-quantum key is required",
+            doc.id
+        )));
+    }
+    listed
+        .iter()
+        .find(|(_, c, _)| *c == X25519_PUB)
+        .map(|(id, _, bytes)| x25519_key(&doc.id, id, bytes))
+        .transpose()
+}
+
+fn x25519_key(did: &Url, id: &str, bytes: &[u8]) -> Result<PublishedEncryptionKey, TspError> {
+    let key = <[u8; 32]>::try_from(bytes).map_err(|_| {
+        TspError::DidResolution(format!(
+            "{did}: X25519 key {id} is {} bytes, not 32",
+            bytes.len()
+        ))
+    })?;
+    Ok(PublishedEncryptionKey::X25519 {
+        id: id.to_string(),
+        key,
+    })
+}
+
+#[cfg(feature = "pq")]
+fn hybrid_key(did: &Url, id: &str, bytes: &[u8]) -> Result<PublishedEncryptionKey, TspError> {
+    use crate::crypto::hpke_pq::PK_LEN;
+    use hpke::{Deserializable, kem::XWing};
+    let key: Box<[u8; PK_LEN]> = bytes.to_vec().into_boxed_slice().try_into().map_err(|_| {
+        TspError::DidResolution(format!(
+            "{did}: MLKEM768-X25519 key {id} is {} bytes, not {PK_LEN}",
+            bytes.len()
+        ))
+    })?;
+    // §10.2 item 3: a key that does not decode is refused here, before
+    // anything is sealed to it, rather than skipped.
+    <XWing as hpke::Kem>::PublicKey::from_bytes(key.as_slice()).map_err(|e| {
+        TspError::DidResolution(format!(
+            "{did}: MLKEM768-X25519 key {id} is not a valid encapsulation key: {e:?}"
+        ))
+    })?;
+    Ok(PublishedEncryptionKey::MlKem768X25519 {
+        id: id.to_string(),
+        key,
+    })
+}
+
+#[cfg(not(feature = "pq"))]
+fn hybrid_key(did: &Url, id: &str, _bytes: &[u8]) -> Result<PublishedEncryptionKey, TspError> {
+    Err(TspError::DidResolution(format!(
+        "{did}: the TSP encryption key {id} is MLKEM768-X25519, and this build has no `pq` feature"
+    )))
+}
+
 /// An ML-DSA-65 verifying key (FIPS 204, 1952 bytes).
 #[cfg(feature = "pq")]
 pub type MlDsa65VerifyingKey = Box<[u8; crate::crypto::ml_dsa::PK_LEN]>;
@@ -245,6 +406,23 @@ impl DidVidResolver {
             .await
             .map_err(|e| TspError::DidResolution(format!("could not resolve {did}: {e}")))?;
         Ok(encryption_key_types(&response.doc))
+    }
+
+    /// The key a sender seals to `did` under ([`tsp_encryption_key`]), resolved
+    /// through the DID cache client. Like [`Self::encryption_key_types`], it
+    /// answers for a VID that publishes only the hybrid key, and neither reads
+    /// nor fills the VID cache.
+    pub async fn tsp_encryption_key(
+        &self,
+        did: &str,
+        require_pq: bool,
+    ) -> Result<Option<PublishedEncryptionKey>, TspError> {
+        let response = self
+            .client
+            .resolve(did)
+            .await
+            .map_err(|e| TspError::DidResolution(format!("could not resolve {did}: {e}")))?;
+        tsp_encryption_key(&response.doc, require_pq)
     }
 }
 
@@ -527,6 +705,133 @@ mod tests {
             refs.join(",")
         ))
         .expect("doc parses")
+    }
+
+    /// `key_agreement_doc` plus a TSP service, naming `named` if given.
+    fn tsp_doc(keys: &[(u64, Vec<u8>)], named: Option<&str>) -> Document {
+        let mut doc = serde_json::to_value(key_agreement_doc(keys)).unwrap();
+        let mut service = serde_json::json!({
+            "id": "did:web:kem.example#tsp",
+            "type": TSP_SERVICE_TYPE,
+            "serviceEndpoint": "https://kem.example/tsp",
+        });
+        if let Some(n) = named {
+            service[TSP_ENCRYPTION_KEY_MEMBER] = serde_json::json!(n);
+        }
+        doc["service"] = serde_json::json!([service]);
+        serde_json::from_value(doc).unwrap()
+    }
+
+    #[test]
+    fn the_named_tsp_encryption_key_is_used() {
+        let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], Some("#k0"));
+        assert_eq!(
+            tsp_encryption_key(&doc, false).unwrap(),
+            Some(PublishedEncryptionKey::X25519 {
+                id: "did:web:kem.example#k0".into(),
+                key: [1; 32]
+            })
+        );
+    }
+
+    #[test]
+    fn a_named_key_missing_from_key_agreement_is_an_error_not_a_fallback() {
+        let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], Some("#nope"));
+        assert!(matches!(
+            tsp_encryption_key(&doc, false),
+            Err(TspError::DidResolution(_))
+        ));
+    }
+
+    #[test]
+    fn no_tsp_key_is_none() {
+        assert_eq!(
+            tsp_encryption_key(&tsp_doc(&[], None), false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn require_pq_refuses_a_document_with_only_x25519() {
+        // A stripped hybrid key leaves nothing to detect, so the caller's
+        // requirement is what stops the downgrade (§21.4).
+        let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], None);
+        assert!(matches!(
+            tsp_encryption_key(&doc, true),
+            Err(TspError::PqRequired(_))
+        ));
+    }
+
+    #[test]
+    fn require_pq_refuses_a_named_x25519_key() {
+        let doc = tsp_doc(&[(X25519_PUB, vec![1; 32])], Some("#k0"));
+        assert!(matches!(
+            tsp_encryption_key(&doc, true),
+            Err(TspError::PqRequired(_))
+        ));
+    }
+
+    #[cfg(feature = "pq")]
+    mod pq_encryption_key {
+        use super::*;
+
+        fn hybrid() -> Vec<u8> {
+            crate::crypto::hpke_pq::public_key_from_private(&[5; 32])
+                .unwrap()
+                .to_vec()
+        }
+
+        #[test]
+        fn unnamed_prefers_the_first_hybrid_key_over_x25519() {
+            let doc = tsp_doc(
+                &[(X25519_PUB, vec![1; 32]), (MLKEM768_X25519_PUB, hybrid())],
+                None,
+            );
+            assert!(matches!(
+                tsp_encryption_key(&doc, false).unwrap(),
+                Some(PublishedEncryptionKey::MlKem768X25519 { ref id, .. }) if id == "did:web:kem.example#k1"
+            ));
+        }
+
+        #[test]
+        fn a_named_x25519_key_wins_over_a_published_hybrid() {
+            let doc = tsp_doc(
+                &[(X25519_PUB, vec![1; 32]), (MLKEM768_X25519_PUB, hybrid())],
+                Some("did:web:kem.example#k0"),
+            );
+            assert!(matches!(
+                tsp_encryption_key(&doc, false).unwrap(),
+                Some(PublishedEncryptionKey::X25519 { .. })
+            ));
+        }
+
+        #[test]
+        fn require_pq_takes_the_hybrid_key() {
+            let doc = tsp_doc(
+                &[(X25519_PUB, vec![1; 32]), (MLKEM768_X25519_PUB, hybrid())],
+                None,
+            );
+            assert!(matches!(
+                tsp_encryption_key(&doc, true).unwrap(),
+                Some(PublishedEncryptionKey::MlKem768X25519 { .. })
+            ));
+        }
+
+        #[test]
+        fn a_malformed_hybrid_key_is_an_error_not_a_downgrade() {
+            // §10.2: never fall back to the X25519 key the document also lists.
+            let doc = tsp_doc(
+                &[
+                    (MLKEM768_X25519_PUB, vec![2; MLKEM768_X25519_PUB_LEN - 1]),
+                    (X25519_PUB, vec![1; 32]),
+                ],
+                None,
+            );
+            assert!(matches!(
+                tsp_encryption_key(&doc, false),
+                Err(TspError::DidResolution(_))
+            ));
+        }
     }
 
     #[test]

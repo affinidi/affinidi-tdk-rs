@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.6.6] - 2026-12-16
+
+`crypto_posture(&Document)`: one reading of a DID document's cryptographic posture (classical, hybrid or pq)
+
+- **Added: `posture::crypto_posture`, `CryptoPosture`, `PostureReport`, `PqCapabilities`,
+  `PostureGap`, `TspEncryptionKey`** and the constants `CRYPTO_POSTURE_MEMBER`,
+  `PQ_HYBRID_ACCEPT`, `DIDCOMM_SERVICE_TYPE`, `TSP_SERVICE_TYPE`,
+  `TSP_ENCRYPTION_KEY_MEMBER` and `MLKEM768_X25519_PUB`, per `vta/dids/_shared/0.5` §21
+  (trustoverip/dtgwg-trust-tasks-tf#1581).
+  - `declared` is the top-level `cryptoPosture` member; `effective` caps it at what the
+    document publishes (§21.1 item 3); `gaps` says why it is capped.
+  - `capabilities` says what a sender can use per channel (DIDComm, TSP, signing,
+    attestation), whatever is declared: an ML-KEM key with `didcomm/v2;env=pq-hybrid`
+    keeps working for DIDComm on a document that declares nothing.
+  - `tsp_encryption_key` is the key a TSP service names in `encryptionKey`, or the only
+    TSP key type the document publishes; a document listing both and naming neither is a
+    gap, not a guess.
+  - Always compiled: it reads multicodecs and key lengths only, so it needs no crypto
+    feature.
+
 ## [0.6.5] - 2026-12-14
 
 ML-DSA did:keys use the `u` header and the `#vm` fragment (w3c-ccg/did-key-spec#78)
