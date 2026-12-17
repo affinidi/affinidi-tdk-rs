@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.58.0] - 2026-12-17
+
+trust-tasks-rs 0.48, trust-tasks-proof 0.50 and trust-tasks-build 0.5.
+
+- **Breaking (dependency):** trust-tasks-rs 0.48 and trust-tasks-proof 0.50,
+  whose types the SDK re-exports. trust-tasks-rs no longer depends on
+  serde_with, so chrono (RUSTSEC-2026-0543) leaves consumers' `Cargo.lock`.
+- **Changed (behaviour):** the generated Trust Task payloads (trust-tasks-build
+  0.5) refuse a payload that leaves out a required member whose schema admits
+  null; an explicit `null` is still accepted.
+
 ## [0.57.0] - 2026-12-17
 
 trust-tasks-rs 0.47 / trust-tasks-proof 0.49 (Trust Task proof sets), and the

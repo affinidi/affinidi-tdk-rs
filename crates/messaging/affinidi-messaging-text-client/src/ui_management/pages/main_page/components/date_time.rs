@@ -1,5 +1,5 @@
 use crate::ui_management::components::component::ComponentRender;
-use chrono::Local;
+use jiff::Zoned;
 use ratatui::{Frame, layout::Rect, style::Stylize, widgets::Paragraph};
 
 pub struct DateTime;
@@ -10,7 +10,7 @@ pub struct RenderProps {
 
 impl ComponentRender<RenderProps> for DateTime {
     fn render(&self, frame: &mut Frame, props: RenderProps) {
-        let datetime = Paragraph::new(Local::now().format("%H:%M:%S %Y-%m-%d").to_string())
+        let datetime = Paragraph::new(Zoned::now().strftime("%H:%M:%S %Y-%m-%d").to_string())
             .light_blue()
             .bold()
             .right_aligned();

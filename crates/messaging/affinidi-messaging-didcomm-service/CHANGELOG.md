@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.46.0] - 2026-12-17
+
+- **Changed:** affinidi-messaging-sdk 0.58 (trust-tasks-rs 0.48).
+
 ## [0.45.0] - 2026-12-17
 
 - **Changed:** affinidi-messaging-sdk 0.57 (trust-tasks-rs 0.47).

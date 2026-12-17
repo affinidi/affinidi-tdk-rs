@@ -1,5 +1,9 @@
 # Changelog — `affinidi-tdk`
 
+## [0.60.0] - 2026-12-17
+
+- **Changed:** affinidi-messaging-sdk 0.58 (trust-tasks-rs 0.48), re-exported here.
+
 ## [0.59.0] - 2026-12-17
 
 - **Changed:** affinidi-messaging-sdk 0.57 (trust-tasks-rs 0.47, `messaging/account` 0.3).
