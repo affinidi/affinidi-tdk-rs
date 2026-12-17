@@ -1,5 +1,10 @@
 # Affinidi TSP Changelog
 
+## [0.7.4] - 2026-12-17
+
+- **Changed: `hpke` 0.15** (from 0.14) under the `pq` feature, matching affinidi-crypto 0.5.6
+  and vta-sdk. No public API or wire change.
+
 ## [0.7.3] - 2026-12-16
 
 Sign with ML-DSA-65 to hybrid and pq receivers, pack with any key pair, and read the keys of a pq-only VID

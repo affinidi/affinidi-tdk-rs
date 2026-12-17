@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -1828,6 +1828,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1840,6 +1841,7 @@ dependencies = [
  "chacha20",
  "cipher 0.5.2",
  "poly1305 0.9.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -3396,12 +3398,13 @@ dependencies = [
 
 [[package]]
 name = "hpke"
-version = "0.14.1"
+version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5324110b02044183df000f0bd7d2d7e61f1000631508627e77f63983b6fdffb"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
 dependencies = [
  "aead 0.6.1",
  "chacha20poly1305",
+ "curve25519-dalek",
  "hkdf 0.13.0",
  "hybrid-array",
  "ml-kem",

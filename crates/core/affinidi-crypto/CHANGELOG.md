@@ -1,5 +1,10 @@
 # Affinidi Crypto Changelog
 
+## [0.5.6] - 2026-12-17
+
+- **Changed: `hpke` 0.15** (from 0.14) under the `mlkem768-x25519` feature, the generation
+  vta-sdk already uses, so a workspace that has both resolves one copy. No public API change.
+
 ## [0.5.5] - 2026-12-16
 
 The `MLKEM768-X25519` hybrid KEM key of TSP, behind the new `mlkem768-x25519` feature
