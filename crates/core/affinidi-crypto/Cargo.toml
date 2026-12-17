@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-crypto"
-version = "0.5.5"
+version = "0.5.6"
 description = "Cryptographic primitives and JWK types for Affinidi TDK"
 edition.workspace = true
 authors.workspace = true
@@ -63,7 +63,7 @@ slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"], optional = true }
 ml-kem = { version = "0.3.2", features = ["zeroize"], optional = true }
 # Already in the workspace through affinidi-tsp (`pq`), same version and features
 # (hpke needs an AEAD feature to build at all, though only the KEM is used here).
-hpke = { version = "0.14", default-features = false, features = ["alloc", "mlkem", "x25519", "chacha", "hkdfsha2"], optional = true }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "mlkem", "x25519", "chacha", "hkdfsha2"], optional = true }
 # rand 0.10 / rand_core 0.10 is shared by every primitive here (dalek 3,
 # RustCrypto 0.14 curves, ml-dsa, slh-dsa via `signature` v3).
 rand_10 = { package = "rand", version = "0.10", default-features = false, features = ["std", "std_rng", "sys_rng", "thread_rng"] }
