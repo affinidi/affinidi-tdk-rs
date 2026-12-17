@@ -2405,7 +2405,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.7",
 ]
 
 [[package]]
@@ -7133,9 +7133,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-build"
-version = "0.4.0"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9baa1429904c9ecf0a1120c0f409a67e7edeea509534c2f799c3cada0c1990e3"
+checksum = "8639bba3e345e2311a8affc864c9338c8c4b91d578c8d08b26276081d9f4d6ba"
 dependencies = [
  "anyhow",
  "heck",
@@ -7153,9 +7153,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-proof"
-version = "0.48.0"
+version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78a5e6f6eaa75a6f8ce2124142be55a3ebb8de0101fd688a747025fdda7a0650"
+checksum = "dcc7c4d20a4ed23cfeb9fa75f8bb7f3e5f4a948e070a5a6846df0d637363695b"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -7173,9 +7173,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.46.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d91d2c878a2f5c101a8067a740db781643250a5861d813300d0d6e9ed235ec97"
+checksum = "95d811d834d64a5340df50d8ce746aa8de665272587ed2825fefa3e57623606d"
 dependencies = [
  "affinidi-time",
  "async-trait",
