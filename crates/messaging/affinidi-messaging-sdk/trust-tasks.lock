@@ -45,16 +45,34 @@ type_uri = "https://trusttasks.org/spec/messaging/account/add/0.2"
 digest = "sha256:cfdf56722586c61640fc451de89440f6d772024629357bdf7a8307ca8186836e"
 
 [[task]]
+slug = "messaging/account/add"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/messaging/account/add/0.3"
+digest = "sha256:ccb62aa420018af9f86cddd83a01642c1504db94c53e89f78f92e8dae7f8dac5"
+
+[[task]]
 slug = "messaging/account/get"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/messaging/account/get/0.2"
 digest = "sha256:bd6783a7dd3f817dec403a28af7a2ce120998d2a400cbc4607c187fc998bf6f0"
 
 [[task]]
+slug = "messaging/account/get"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/messaging/account/get/0.3"
+digest = "sha256:3c26233a17df1db9e8459a766c58320579d4e6253c34e028a2b92e4157d935ca"
+
+[[task]]
 slug = "messaging/account/list"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/messaging/account/list/0.2"
 digest = "sha256:77e9a2b9abd01466c8cfdb202b0cbfbc07897f25601b00055e89bba23699c6ca"
+
+[[task]]
+slug = "messaging/account/list"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/messaging/account/list/0.3"
+digest = "sha256:fb48de8c3ea9d9dfd127a146070945f2d5448613d90f681c776f4a10a0249206"
 
 [[task]]
 slug = "messaging/account/remove"
@@ -67,6 +85,12 @@ slug = "messaging/account/update"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/messaging/account/update/0.2"
 digest = "sha256:e2c83dc3938d0f47669e2230bb5ad795840890f51cc7ac32dce5f8a605bcfe98"
+
+[[task]]
+slug = "messaging/account/update"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/messaging/account/update/0.3"
+digest = "sha256:969b2e194c46403e684cdbd80885677b04c3d5adea4bad1d90fc12355a1ac3a0"
 
 [[task]]
 slug = "messaging/acl/get"

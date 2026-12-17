@@ -1,5 +1,9 @@
 # Changelog — `affinidi-tdk`
 
+## [0.59.0] - 2026-12-17
+
+- **Changed:** affinidi-messaging-sdk 0.57 (trust-tasks-rs 0.47, `messaging/account` 0.3).
+
 ## [0.58.0] - 2026-12-16
 
 **Breaking (behaviour): moves to affinidi-messaging-sdk 0.56**, re-exported here, whose `pack_encrypted` now signs the message before encrypting it when `sign_by` is set. See its changelog. It also moves to affinidi-tdk-common 0.11 and affinidi-did-authentication 0.7, both re-exported here: a profile can now sign its mediator login (`ATM::profile_sign_login`, `AuthenticationCache::set_login_signer`), off by default.

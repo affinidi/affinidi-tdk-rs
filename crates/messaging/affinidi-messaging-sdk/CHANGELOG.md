@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.57.0] - 2026-12-17
+
+trust-tasks-rs 0.47 / trust-tasks-proof 0.49 (Trust Task proof sets), and the
+`messaging/account` 0.3 calls with the per-account post-quantum requirement.
+
+- **Breaking (dependency):** trust-tasks-rs 0.47 and trust-tasks-proof 0.49.
+  `TrustTask.proof` is now `Option<ProofOrSet>` (one proof or a proof set,
+  framework 0.7.0 SPEC §4.7.4); the SDK's types re-export it.
+- **Added: `account_get_v0_3`, `account_list_v0_3`, `account_add_v0_3` and
+  `account_set_require_pq`** (`messaging/account/{get,list,add,update}/0.3`).
+  They carry and return `requirePq`. There is no 0.2 fallback: gate on the
+  mediator's version, since a 0.2-only mediator refuses 0.3 over DIDComm and
+  leaves it unanswered over TSP. The 0.2 calls are unchanged.
+
 ## [0.56.0] - 2026-12-16
 
 `pack_encrypted` signs the message before encrypting it when `sign_by` is set.

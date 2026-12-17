@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.56.0"
+version = "0.57.0"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -55,13 +55,13 @@ affinidi-messaging-delivery = { path = "../affinidi-messaging-delivery", version
 ## Trust Tasks runtime. The task types themselves are generated at build time
 ## from the versions pinned in trust-tasks.lock (see build.rs and `crate::tasks`),
 ## so no prebuilt specification module is compiled.
-trust-tasks-rs = { version = "0.46.0", default-features = false }
+trust-tasks-rs = { version = "0.47.0", default-features = false }
 # Signs every outgoing Trust Task (eddsa-jcs-2022 Data Integrity proof) — the
 # sign-side counterpart of the verifier consumers run. 0.48 is the first
 # release that requires the same affinidi-data-integrity and resolver cache
 # SDK generation as this crate (0.47 accepted 0.10 as well, so a lock could
 # keep it there and `CachedDidResolver::new` failed on two `DIDCacheClient`s).
-trust-tasks-proof = { version = "0.48.0", default-features = false, features = ["affinidi"] }
+trust-tasks-proof = { version = "0.49.0", default-features = false, features = ["affinidi"] }
 affinidi-time = { version = "0.1", path = "../../core/affinidi-time" }
 ## Optional: Trust Spanning Protocol (activated by the `tsp` feature)
 affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.0", optional = true }

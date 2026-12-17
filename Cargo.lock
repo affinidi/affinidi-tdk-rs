@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm-service"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.56.0"
+version = "0.57.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -2405,7 +2405,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.7",
+ "syn 1.0.109",
 ]
 
 [[package]]
