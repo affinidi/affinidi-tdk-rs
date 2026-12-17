@@ -241,6 +241,37 @@ mod tests {
     }
 
     #[test]
+    fn issue_with_typ_sets_dc_sd_jwt() {
+        let hasher = Sha256Hasher;
+        let signer = HmacSha256Signer::new(b"test-key-for-hmac-256-signing!!");
+
+        let claims = serde_json::json!({ "vct": "https://example.com/id", "name": "John" });
+        let frame = serde_json::json!({ "_sd": ["name"] });
+
+        let sd_jwt = issuer::issue_with_typ(
+            &claims,
+            &frame,
+            &signer,
+            &hasher,
+            None,
+            issuer::DC_SD_JWT_TYP,
+        )
+        .unwrap();
+        assert_eq!(sd_jwt.header().unwrap()["typ"], "dc+sd-jwt");
+    }
+
+    #[test]
+    fn issue_with_typ_refuses_empty_typ() {
+        let hasher = Sha256Hasher;
+        let signer = HmacSha256Signer::new(b"test-key-for-hmac-256-signing!!");
+        let claims = serde_json::json!({ "sub": "user123" });
+
+        let result =
+            issuer::issue_with_typ(&claims, &serde_json::json!({}), &signer, &hasher, None, "");
+        assert!(matches!(result, Err(SdJwtError::InvalidFrame(_))));
+    }
+
+    #[test]
     fn display_trait_matches_serialize() {
         let hasher = Sha256Hasher;
         let signer = HmacSha256Signer::new(b"test-key-for-hmac-256-signing!!");

@@ -24,6 +24,7 @@ affinidi-sd-jwt = "0.2"
   `iat` checked
 - **Decoy digests**: Add fake hashes to obscure the number of disclosable claims
 - **Pluggable hashing**: SHA-256 (default), SHA-384, SHA-512, or custom hashers
+- **Not checked by verification**: the issuer JWT's `exp`, `nbf` and `iat`, and any `status` claim; check them on the verified claims
 - **Pluggable signing**: `JwtSigner` and `JwtVerifier` traits; the caller supplies the implementation for its algorithm
 
 ## Related Crates

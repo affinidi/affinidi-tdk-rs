@@ -16,7 +16,16 @@ use crate::error::{Result, SdJwtError};
 use crate::hasher::SdHasher;
 use crate::signer::JwtSigner;
 
-/// Issue an SD-JWT from claims and a disclosure frame.
+/// The JWT `typ` of a plain SD-JWT (RFC 9901 §9.8).
+pub const SD_JWT_TYP: &str = "sd+jwt";
+
+/// The JWT `typ` of an SD-JWT VC (draft-ietf-oauth-sd-jwt-vc §3.2.1), which
+/// OpenID4VP's `dc+sd-jwt` credential format expects.
+pub const DC_SD_JWT_TYP: &str = "dc+sd-jwt";
+
+/// Issue an SD-JWT from claims and a disclosure frame, typed [`SD_JWT_TYP`].
+///
+/// For an SD-JWT VC use [`issue_with_typ`] with [`DC_SD_JWT_TYP`].
 ///
 /// # Arguments
 ///
@@ -39,6 +48,35 @@ pub fn issue(
     hasher: &dyn SdHasher,
     holder_jwk: Option<&Value>,
 ) -> Result<SdJwt> {
+    issue_with_typ(
+        claims,
+        disclosure_frame,
+        signer,
+        hasher,
+        holder_jwk,
+        SD_JWT_TYP,
+    )
+}
+
+/// Issue an SD-JWT as [`issue`] does, with `typ` as the JWT header `typ`.
+///
+/// Verifiers of SD-JWT VCs check the header for [`DC_SD_JWT_TYP`], and a
+/// signer cannot change it afterwards without re-signing.
+///
+/// # Errors
+///
+/// As [`issue`], and [`SdJwtError::InvalidFrame`] if `typ` is empty.
+pub fn issue_with_typ(
+    claims: &Value,
+    disclosure_frame: &Value,
+    signer: &dyn JwtSigner,
+    hasher: &dyn SdHasher,
+    holder_jwk: Option<&Value>,
+    typ: &str,
+) -> Result<SdJwt> {
+    if typ.is_empty() {
+        return Err(SdJwtError::InvalidFrame("typ must not be empty".into()));
+    }
     let claims_obj = claims
         .as_object()
         .ok_or_else(|| SdJwtError::InvalidFrame("claims must be a JSON object".into()))?;
@@ -73,7 +111,7 @@ pub fn issue(
     // Build JWT header
     let mut header = serde_json::json!({
         "alg": signer.algorithm(),
-        "typ": "sd+jwt",
+        "typ": typ,
     });
     if let Some(kid) = signer.key_id() {
         header
