@@ -16,7 +16,16 @@ use crate::error::{Result, SdJwtError};
 use crate::hasher::SdHasher;
 use crate::signer::JwtSigner;
 
-/// Issue an SD-JWT from claims and a disclosure frame.
+/// The JWT `typ` of a plain SD-JWT (RFC 9901 §9.8).
+pub const SD_JWT_TYP: &str = "sd+jwt";
+
+/// The JWT `typ` of an SD-JWT VC (draft-ietf-oauth-sd-jwt-vc §3.2.1), which
+/// OpenID4VP's `dc+sd-jwt` credential format expects.
+pub const DC_SD_JWT_TYP: &str = "dc+sd-jwt";
+
+/// Issue an SD-JWT from claims and a disclosure frame, typed [`SD_JWT_TYP`].
+///
+/// For an SD-JWT VC use [`issue_with_typ`] with [`DC_SD_JWT_TYP`].
 ///
 /// # Arguments
 ///
@@ -32,6 +41,7 @@ use crate::signer::JwtSigner;
 /// - `claims` is not a JSON object
 /// - The disclosure frame references reserved claim names (`_sd`, `_sd_alg`, `...`)
 /// - The input claims contain `"..."` as a key (reserved per RFC 9901 §5.2.1)
+/// - `claims` contains `cnf` and `holder_jwk` is also given
 pub fn issue(
     claims: &Value,
     disclosure_frame: &Value,
@@ -39,6 +49,35 @@ pub fn issue(
     hasher: &dyn SdHasher,
     holder_jwk: Option<&Value>,
 ) -> Result<SdJwt> {
+    issue_with_typ(
+        claims,
+        disclosure_frame,
+        signer,
+        hasher,
+        holder_jwk,
+        SD_JWT_TYP,
+    )
+}
+
+/// Issue an SD-JWT as [`issue`] does, with `typ` as the JWT header `typ`.
+///
+/// Verifiers of SD-JWT VCs check the header for [`DC_SD_JWT_TYP`], and a
+/// signer cannot change it afterwards without re-signing.
+///
+/// # Errors
+///
+/// As [`issue`], and [`SdJwtError::InvalidFrame`] if `typ` is empty.
+pub fn issue_with_typ(
+    claims: &Value,
+    disclosure_frame: &Value,
+    signer: &dyn JwtSigner,
+    hasher: &dyn SdHasher,
+    holder_jwk: Option<&Value>,
+    typ: &str,
+) -> Result<SdJwt> {
+    if typ.is_empty() {
+        return Err(SdJwtError::InvalidFrame("typ must not be empty".into()));
+    }
     let claims_obj = claims
         .as_object()
         .ok_or_else(|| SdJwtError::InvalidFrame("claims must be a JSON object".into()))?;
@@ -46,17 +85,24 @@ pub fn issue(
     // Validate no reserved keys in claims (C3)
     validate_no_reserved_keys(claims)?;
 
+    // The key binding comes from `holder_jwk`; a `cnf` in the claims as well
+    // would be silently replaced, so refuse the ambiguity.
+    if holder_jwk.is_some() && claims_obj.contains_key("cnf") {
+        return Err(SdJwtError::InvalidFrame(
+            "claims contain `cnf` and `holder_jwk` is given; pass the holder key in one place only"
+                .into(),
+        ));
+    }
+
     let frame_obj = disclosure_frame.as_object();
 
     let mut disclosures = Vec::new();
-    let payload_obj = process_object(claims_obj, frame_obj, hasher, &mut disclosures)?;
-
-    let mut payload = Value::Object(payload_obj);
+    let mut payload_obj = process_object(claims_obj, frame_obj, hasher, &mut disclosures)?;
 
     // Add _sd_alg when disclosures exist (C2), and always for a hash other
     // than the one a verifier assumes when it is absent
     if !disclosures.is_empty() || hasher.alg_name() != crate::verifier::DEFAULT_SD_ALG {
-        payload.as_object_mut().unwrap().insert(
+        payload_obj.insert(
             "_sd_alg".to_string(),
             Value::String(hasher.alg_name().to_string()),
         );
@@ -64,16 +110,15 @@ pub fn issue(
 
     // Add cnf claim for holder key binding
     if let Some(jwk) = holder_jwk {
-        payload
-            .as_object_mut()
-            .unwrap()
-            .insert("cnf".to_string(), serde_json::json!({ "jwk": jwk }));
+        payload_obj.insert("cnf".to_string(), serde_json::json!({ "jwk": jwk }));
     }
+
+    let payload = Value::Object(payload_obj);
 
     // Build JWT header
     let mut header = serde_json::json!({
         "alg": signer.algorithm(),
-        "typ": "sd+jwt",
+        "typ": typ,
     });
     if let Some(kid) = signer.key_id() {
         header
@@ -384,6 +429,32 @@ mod tests {
         let sd_jwt = issue(&claims, &frame, &signer, &hasher, Some(&holder_jwk)).unwrap();
         let payload = sd_jwt.payload().unwrap();
         assert_eq!(payload["cnf"]["jwk"]["kty"], "EC");
+    }
+
+    #[test]
+    fn issue_refuses_cnf_in_claims_with_holder_jwk() {
+        let hasher = Sha256Hasher;
+        let signer = test_signer();
+
+        let holder_jwk = serde_json::json!({
+            "kty": "EC", "crv": "P-256",
+            "x": "TCAER19Zvu3OHF4j4W4vfSVoHIP1ILilDls7vCeGemc",
+            "y": "ZxjiWWbZMQGHVWKVQ4hbSIirsVfuecCE6t4jT9F2HZQ"
+        });
+        let claims = serde_json::json!({ "sub": "user123", "cnf": { "jwk": { "kty": "EC" } } });
+
+        let err = issue(
+            &claims,
+            &serde_json::json!({}),
+            &signer,
+            &hasher,
+            Some(&holder_jwk),
+        );
+        assert!(matches!(err, Err(SdJwtError::InvalidFrame(_))));
+
+        // Without holder_jwk, a caller-supplied cnf is kept as before.
+        let sd_jwt = issue(&claims, &serde_json::json!({}), &signer, &hasher, None).unwrap();
+        assert_eq!(sd_jwt.payload().unwrap()["cnf"]["jwk"]["kty"], "EC");
     }
 
     #[test]
