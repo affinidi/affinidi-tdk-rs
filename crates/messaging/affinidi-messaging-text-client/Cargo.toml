@@ -24,10 +24,10 @@ ahash = { workspace = true, features = ["serde"] }
 anyhow = '1.0'
 base64.workspace = true
 # Local-time display in the terminal UI, which std cannot do (no time zone
-# database). This crate is not published.
-# `serde` for the saved state's local timestamps. It used to arrive through
-# affinidi-keri-core 0.9, which enabled it for its own use.
-chrono = { version = "0.4", features = ["serde"] }
+# database), and the saved state's message timestamps (`serde`). jiff 0.2 is
+# already in this crate's graph through tui-logger; chrono is unmaintained
+# (RUSTSEC-2026-0543).
+jiff = { version = "0.2", features = ["serde"] }
 circular-queue = { version = "0.2", features = ["serde_support"] }
 # Crossterm must match the version used in ratatui
 crossterm = { version = "0.29", features = ["event-stream"] }
