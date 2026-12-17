@@ -188,8 +188,11 @@ impl VerificationResult {
 /// Verify an SD-JWT presentation.
 ///
 /// This checks signatures, digests and key binding only. It does not read
-/// the issuer JWT's `exp`, `nbf` or `iat`, nor a `status` claim: check those
-/// on the returned claims, as the application's validity rules decide them.
+/// the issuer JWT's header `typ` (so an `sd+jwt` and a `dc+sd-jwt` verify
+/// alike; a verifier that requires explicit typing, RFC 9901 §9.8, checks it
+/// on the SD-JWT's header), nor its `exp`, `nbf` or `iat`, nor a `status`
+/// claim: check those on the returned claims, as the application's validity
+/// rules decide them.
 ///
 /// # Arguments
 ///
