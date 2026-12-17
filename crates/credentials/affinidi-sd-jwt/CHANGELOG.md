@@ -6,6 +6,7 @@
 
 - New `issuer::issue_with_typ`, with `SD_JWT_TYP` and `DC_SD_JWT_TYP`. `issue` is unchanged and still writes `sd+jwt`.
 - `verify` and the README now say it does not check `exp`, `nbf`, `iat` or `status`.
+- `issue` and `issue_with_typ` refuse claims that contain `cnf` when `holder_jwk` is also given (`InvalidFrame`), instead of silently replacing the caller's `cnf`. Callers that pass only one of the two are unaffected.
 
 ## [0.2.3] - 2026-12-02
 
