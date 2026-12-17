@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.45.0] - 2026-12-17
+
+- **Changed:** affinidi-messaging-sdk 0.57 (trust-tasks-rs 0.47).
+
 ## [0.44.0] - 2026-12-13
 
 **Breaking: moves to affinidi-messaging-sdk 0.56, whose `pack_encrypted` now signs when `sign_by` is set.** Also moves to affinidi-tdk-common 0.11.

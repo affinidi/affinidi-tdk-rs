@@ -14,8 +14,8 @@ repository.workspace = true
 
 [dependencies]
 # Affinidi Crates
-affinidi-tdk = { path = "../../tdk/affinidi-tdk", version = "0.58.0" }
-affinidi-messaging-sdk = { path = "../affinidi-messaging-sdk", version = "0.56.0" }
+affinidi-tdk = { path = "../../tdk/affinidi-tdk", version = "0.59.0" }
+affinidi-messaging-sdk = { path = "../affinidi-messaging-sdk", version = "0.57.0" }
 affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version = "0.17.0" }
 affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 

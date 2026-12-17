@@ -432,6 +432,121 @@ impl TrustTasksOps<'_> {
         Ok(response.payload.account)
     }
 
+    /// `messaging/account/get` **0.3**: the account view with its post-quantum
+    /// requirement (`require_pq`). `None` is the caller's own account.
+    ///
+    /// No 0.2 fallback: a mediator that does not serve 0.3 refuses it over
+    /// DIDComm, and over TSP leaves it unanswered until the timeout. Gate on
+    /// the mediator's version. The 0.2 calls ([`account_get`](Self::account_get)
+    /// and the rest) are unchanged.
+    pub async fn account_get_v0_3(
+        &self,
+        profile: &Arc<ATMProfile>,
+        did_hash: Option<String>,
+    ) -> Result<account::get::v0_3::Account, ATMError> {
+        let (profile_did, mediator_did) = profile.dids()?;
+        let target = did_hash.unwrap_or_else(|| digest(&profile.inner.did));
+        let did = account::get::v0_3::Vid::from_str(&target)
+            .map_err(|e| ATMError::MsgSendError(format!("invalid account identifier: {e}")))?;
+        let p: account::get::v0_3::Payload =
+            payload(account::get::v0_3::Payload::builder().did(did))?;
+        let mut task = TrustTask::for_payload(new_id(), p);
+        task.issuer = Some(profile_did.to_string());
+        task.recipient = Some(mediator_did.to_string());
+        let response: TrustTask<account::get::v0_3::Response> =
+            self.exchange(profile, task).await?;
+        Ok(response.payload.account)
+    }
+
+    /// `messaging/account/list` **0.3** (admin only): one page of accounts,
+    /// each with its `require_pq`. The same version caution as
+    /// [`account_get_v0_3`](Self::account_get_v0_3) applies.
+    pub async fn account_list_v0_3(
+        &self,
+        profile: &Arc<ATMProfile>,
+        cursor: Option<String>,
+        limit: Option<u32>,
+        account_type: Option<account::list::v0_3::AccountType>,
+    ) -> Result<account::list::v0_3::Response, ATMError> {
+        let (profile_did, mediator_did) = profile.dids()?;
+        let cursor = cursor
+            .map(|c| account::list::v0_3::PayloadCursor::from_str(&c))
+            .transpose()
+            .map_err(|e| ATMError::MsgSendError(format!("invalid cursor: {e}")))?;
+        let limit = limit.and_then(|l| std::num::NonZeroU64::new(l as u64));
+        let p: account::list::v0_3::Payload = payload(
+            account::list::v0_3::Payload::builder()
+                .account_type(account_type)
+                .cursor(cursor)
+                .limit(limit),
+        )?;
+        let mut task = TrustTask::for_payload(new_id(), p);
+        task.issuer = Some(profile_did.to_string());
+        task.recipient = Some(mediator_did.to_string());
+        let response: TrustTask<account::list::v0_3::Response> =
+            self.exchange(profile, task).await?;
+        Ok(response.payload)
+    }
+
+    /// `messaging/account/update` **0.3**, setting or clearing only the
+    /// account's post-quantum requirement. While it is on, the mediator refuses
+    /// messages for the account that are not protected by a hybrid
+    /// post-quantum key agreement. `None` is the caller's own account, whose
+    /// controller may always set or clear it. The same version caution as
+    /// [`account_get_v0_3`](Self::account_get_v0_3) applies; a 0.2-only
+    /// mediator refuses rather than ignoring the flag.
+    pub async fn account_set_require_pq(
+        &self,
+        profile: &Arc<ATMProfile>,
+        did_hash: Option<String>,
+        require_pq: bool,
+    ) -> Result<account::update::v0_3::Account, ATMError> {
+        let (profile_did, mediator_did) = profile.dids()?;
+        let target = did_hash.unwrap_or_else(|| digest(&profile.inner.did));
+        let did = account::update::v0_3::Vid::from_str(&target)
+            .map_err(|e| ATMError::MsgSendError(format!("invalid account identifier: {e}")))?;
+        let p: account::update::v0_3::Payload = payload(
+            account::update::v0_3::Payload::builder()
+                .did(did)
+                .require_pq(Some(require_pq)),
+        )?;
+        let mut task = TrustTask::for_payload(new_id(), p);
+        task.issuer = Some(profile_did.to_string());
+        task.recipient = Some(mediator_did.to_string());
+        let response: TrustTask<account::update::v0_3::Response> =
+            self.exchange(profile, task).await?;
+        Ok(response.payload.account)
+    }
+
+    /// `messaging/account/add` **0.3**: [`account_add`](Self::account_add)
+    /// with the new account's post-quantum requirement. The same version
+    /// caution as [`account_get_v0_3`](Self::account_get_v0_3) applies.
+    pub async fn account_add_v0_3(
+        &self,
+        profile: &Arc<ATMProfile>,
+        did_hash: String,
+        account_type: account::add::v0_3::AccountType,
+        acl: Option<account::add::v0_3::MediatorAcl>,
+        require_pq: bool,
+    ) -> Result<account::add::v0_3::Account, ATMError> {
+        let (profile_did, mediator_did) = profile.dids()?;
+        let did = account::add::v0_3::Vid::from_str(&did_hash)
+            .map_err(|e| ATMError::MsgSendError(format!("invalid account identifier: {e}")))?;
+        let p: account::add::v0_3::Payload = payload(
+            account::add::v0_3::Payload::builder()
+                .account_type(account_type)
+                .acl(acl)
+                .did(did)
+                .require_pq(require_pq.then_some(true)),
+        )?;
+        let mut task = TrustTask::for_payload(new_id(), p);
+        task.issuer = Some(profile_did.to_string());
+        task.recipient = Some(mediator_did.to_string());
+        let response: TrustTask<account::add::v0_3::Response> =
+            self.exchange(profile, task).await?;
+        Ok(response.payload.account)
+    }
+
     /// `messaging/access-list/update` — modify an account's access list in one
     /// task (self-or-admin; `None` = own list), superseding the retired
     /// `access-list/add` / `remove` / `clear`. Members are applied in the fixed
@@ -3145,6 +3260,38 @@ impl TrustTasksOps<'_> {
 mod tests {
     use super::*;
     use trust_tasks_proof::affinidi::Verifier;
+
+    #[test]
+    fn account_v0_3_payloads_carry_require_pq() {
+        let did = "a".repeat(64);
+        let update: account::update::v0_3::Payload = payload(
+            account::update::v0_3::Payload::builder()
+                .did(account::update::v0_3::Vid::from_str(&did).unwrap())
+                .require_pq(Some(true)),
+        )
+        .unwrap();
+        let v = serde_json::to_value(&update).unwrap();
+        assert_eq!(v["requirePq"], serde_json::json!(true));
+        assert_eq!(
+            <account::update::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+            "https://trusttasks.org/spec/messaging/account/update/0.3"
+        );
+
+        // add: off is omitted, the spec's default.
+        let add: account::add::v0_3::Payload = payload(
+            account::add::v0_3::Payload::builder()
+                .account_type(account::add::v0_3::AccountType::Standard)
+                .did(account::add::v0_3::Vid::from_str(&did).unwrap())
+                .require_pq(None),
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_value(&add)
+                .unwrap()
+                .get("requirePq")
+                .is_none()
+        );
+    }
     use trust_tasks_rs::ProofVerifier;
 
     fn epoch_mismatch_document() -> Value {

@@ -10,11 +10,11 @@
 "config/show" = "0.1"
 "messaging/access-list/list" = "0.1"
 "messaging/access-list/update" = "0.1"
-"messaging/account/add" = "0.2"
-"messaging/account/get" = "0.2"
-"messaging/account/list" = "0.2"
+"messaging/account/add" = ["0.2", "0.3"]
+"messaging/account/get" = ["0.2", "0.3"]
+"messaging/account/list" = ["0.2", "0.3"]
 "messaging/account/remove" = "0.1"
-"messaging/account/update" = "0.2"
+"messaging/account/update" = ["0.2", "0.3"]
 "messaging/acl/get" = "0.1"
 "messaging/message/delete" = "0.1"
 "messaging/message/get" = "0.1"
