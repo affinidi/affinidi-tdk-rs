@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.58.1] - 2026-12-18
+
+- **Added: `account_update_v0_3`** (`messaging/account/update/0.3` with every
+  member): an account's role, capabilities, queue limits and `requirePq` in one
+  request, which the mediator checks whole before writing. A console can now
+  save a post-quantum requirement together with other changes. The same
+  version caution as the other 0.3 calls applies. `account_set_require_pq` is
+  unchanged and now sends through it.
+
 ## [0.58.0] - 2026-12-17
 
 trust-tasks-rs 0.48, trust-tasks-proof 0.50 and trust-tasks-build 0.5.
