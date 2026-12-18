@@ -488,18 +488,25 @@ impl TrustTasksOps<'_> {
         Ok(response.payload)
     }
 
-    /// `messaging/account/update` **0.3**, setting or clearing only the
-    /// account's post-quantum requirement. While it is on, the mediator refuses
-    /// messages for the account that are not protected by a hybrid
-    /// post-quantum key agreement. `None` is the caller's own account, whose
-    /// controller may always set or clear it. The same version caution as
-    /// [`account_get_v0_3`](Self::account_get_v0_3) applies; a 0.2-only
-    /// mediator refuses rather than ignoring the flag.
-    pub async fn account_set_require_pq(
+    /// `messaging/account/update` **0.3**: one partial update of an account's
+    /// role, capabilities, queue limits and post-quantum requirement, applied
+    /// together. Every member is optional and an omitted member leaves that
+    /// facet unchanged, as in [`account_update`](Self::account_update);
+    /// `require_pq` sets (`Some(true)`) or clears (`Some(false)`) the
+    /// requirement. The mediator checks every member before writing any, so a
+    /// refused member refuses the whole update. The account's own controller
+    /// may always set or clear `require_pq`; the other members keep their
+    /// self-manage and admin rules. `None` is the caller's own account. The
+    /// same version caution as [`account_get_v0_3`](Self::account_get_v0_3)
+    /// applies; a 0.2-only mediator refuses rather than ignoring a member.
+    pub async fn account_update_v0_3(
         &self,
         profile: &Arc<ATMProfile>,
         did_hash: Option<String>,
-        require_pq: bool,
+        account_type: Option<account::update::v0_3::AccountType>,
+        acl: Option<account::update::v0_3::MediatorAcl>,
+        queue_limits: Option<account::update::v0_3::QueueLimits>,
+        require_pq: Option<bool>,
     ) -> Result<account::update::v0_3::Account, ATMError> {
         let (profile_did, mediator_did) = profile.dids()?;
         let target = did_hash.unwrap_or_else(|| digest(&profile.inner.did));
@@ -507,8 +514,11 @@ impl TrustTasksOps<'_> {
             .map_err(|e| ATMError::MsgSendError(format!("invalid account identifier: {e}")))?;
         let p: account::update::v0_3::Payload = payload(
             account::update::v0_3::Payload::builder()
+                .account_type(account_type)
+                .acl(acl)
                 .did(did)
-                .require_pq(Some(require_pq)),
+                .queue_limits(queue_limits)
+                .require_pq(require_pq),
         )?;
         let mut task = TrustTask::for_payload(new_id(), p);
         task.issuer = Some(profile_did.to_string());
@@ -516,6 +526,24 @@ impl TrustTasksOps<'_> {
         let response: TrustTask<account::update::v0_3::Response> =
             self.exchange(profile, task).await?;
         Ok(response.payload.account)
+    }
+
+    /// `messaging/account/update` **0.3**, setting or clearing only the
+    /// account's post-quantum requirement. While it is on, the mediator refuses
+    /// messages for the account that are not protected by a hybrid
+    /// post-quantum key agreement. `None` is the caller's own account, whose
+    /// controller may always set or clear it. The same version caution as
+    /// [`account_get_v0_3`](Self::account_get_v0_3) applies; a 0.2-only
+    /// mediator refuses rather than ignoring the flag. To change other members
+    /// in the same request, use [`account_update_v0_3`](Self::account_update_v0_3).
+    pub async fn account_set_require_pq(
+        &self,
+        profile: &Arc<ATMProfile>,
+        did_hash: Option<String>,
+        require_pq: bool,
+    ) -> Result<account::update::v0_3::Account, ATMError> {
+        self.account_update_v0_3(profile, did_hash, None, None, None, Some(require_pq))
+            .await
     }
 
     /// `messaging/account/add` **0.3**: [`account_add`](Self::account_add)
