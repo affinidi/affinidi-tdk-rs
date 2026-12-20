@@ -1,4 +1,5 @@
-//! The DID size guard, and the allowance it makes for one ML-DSA key.
+//! The DID size guard, and the allowance it makes for one ML-DSA key and one
+//! key-encapsulation key.
 //!
 //! `max_did_size_in_bytes` (default 1000) and `max_did_parts` (default 12)
 //! bound what an untrusted DID string can cost before it is parsed. Neither
@@ -7,6 +8,8 @@
 //! checked on the raw string, before any base58 decode or parse: the DID is
 //! resolved before anything it signed or encrypted is checked, so whoever
 //! sends it chooses the work.
+//!
+//! ## One ML-DSA key
 //!
 //! An ML-DSA public key (FIPS 204) is 1312, 1952 or 2592 bytes, so its
 //! `did:key` is 1804, 2678 or 3552 characters and could never pass a cap
@@ -17,23 +20,57 @@
 //!   DID URL's fragment (the verification method's id), or
 //! - the first ML-DSA-shaped key under purpose `V` of a `did:peer:2`.
 //!
-//! Every other byte counts, including any further ML-DSA key, so a DID that
-//! passes is at most `max_did_size_in_bytes + 2 × 3544` bytes and carries at
-//! most one ML-DSA key. One exemption per DID, not one per key: any 2592 bytes
-//! are a valid ML-DSA-87 public key, so an allowance per key let a sender mint
-//! unlimited distinct `did:peer:2`s of eleven keys (about 39 KB, 32 bytes of
-//! it counted), each decoded at about 2.3 ms a key and cached as a document of
-//! about 1.8 MB.
+//! ## One key-encapsulation key
 //!
-//! The exemption is recognised by the exact length of the multikey, without
-//! decoding it. That it really is an ML-DSA key is left to the parse that
-//! follows, which decodes every key once: affinidi-did-common (0.6.3 and
-//! later) accepts a `did:key`, `did:peer:0` or `did:peer:2` key only if its
-//! codec is a public-key codec and its length the codec's fixed length, and no
-//! public-key codec other than ML-DSA has a multikey of an ML-DSA length
-//! (`only_ml_dsa_keys_have_ml_dsa_multikey_lengths` holds that). A second
-//! decode here, as 0.10.3 made, would double the cost of the one key the
-//! allowance admits.
+//! A `did:peer:2` may carry an ML-KEM-512, -768 or -1024 key (FIPS 203: 800,
+//! 1184 or 1568 bytes) or a TSP `MLKEM768-X25519` key (1216 bytes) under
+//! purpose `E` (affinidi-did-common 0.6.7): the key the hybrid post-quantum
+//! DIDComm envelope encapsulates to, or TSP seals to. Their multikeys are
+//! 1097, 1621, 2145 and 1667 characters, so a post-quantum client's
+//! `did:peer:2` would be refused at the default cap. The guard leaves **one**
+//! such key per DID uncounted: the first key under `E` of a `did:peer:2`
+//! whose multikey has a KEM length. Only base58btc (`z`): these codecs'
+//! canonical multibase is base58btc, and affinidi-encoding refuses a `u`
+//! multikey for them. `did:key` and `did:peer:0` refuse KEM keys, so they get
+//! no KEM allowance.
+//!
+//! This allowance is not behind a feature. The ML-DSA one is because ML-DSA
+//! did:key resolution is (affinidi-did-common's `ml-dsa` feature pulls in the
+//! ML-DSA implementation); a KEM key needs no crypto to resolve, and
+//! affinidi-did-common 0.6.7 accepts one in a `did:peer:2` in every build, so
+//! the guard admits what the parse accepts in every build too.
+//!
+//! ## The bound
+//!
+//! Every other byte counts, including any further ML-DSA or KEM-shaped key,
+//! so a DID that passes is at most `max_did_size_in_bytes + 2 × 3544` bytes
+//! (a `did:key` whose fragment repeats its ML-DSA-87 key; a `did:peer:2` is at
+//! most `max_did_size_in_bytes + 3544 + 2145`), or `max_did_size_in_bytes +
+//! 2145` without the `ml-dsa` feature. It carries at most one ML-DSA key and
+//! one KEM key above that cap. One exemption per DID, not one per key: any
+//! 2592 bytes are a valid ML-DSA-87 public key, so an allowance per key let a
+//! sender mint unlimited distinct `did:peer:2`s of eleven keys (about 39 KB,
+//! 32 bytes of it counted), each decoded at about 2.3 ms a key and cached as
+//! a document of about 1.8 MB. The same holds for KEM keys, which are any
+//! bytes of the right length too, so they get one exemption per DID as well.
+//! The KEM key adds one base58 decode of at most 2145 characters, cheaper than
+//! the ML-DSA-87 one (base58 decoding is quadratic in length: about a third of
+//! its cost), and grows the largest admitted document by its share of every
+//! repetition of the DID (`MIN_CACHE_MAX_BYTES` is sized for it).
+//!
+//! ## Recognised by length
+//!
+//! Both exemptions are recognised by the exact length of the multikey,
+//! without decoding it. That it really is such a key is left to the parse
+//! that follows, which decodes every key once: affinidi-did-common (0.6.3 and
+//! later; 0.6.7 for KEM keys) accepts a `did:key`, `did:peer:0` or
+//! `did:peer:2` key only if its codec is a public-key codec (or, under `E` of
+//! a `did:peer:2`, a KEM codec) and its length the codec's fixed length. No
+//! other accepted codec has a multikey of an ML-DSA length or of a KEM length,
+//! and no KEM length is an ML-DSA length
+//! (`only_ml_dsa_keys_have_ml_dsa_multikey_lengths` and
+//! `only_kem_keys_have_kem_multikey_lengths` hold that). A second decode here,
+//! as 0.10.3 made, would double the cost of the keys the allowance admits.
 
 use crate::errors::DIDCacheError;
 
@@ -52,23 +89,44 @@ const ML_DSA_MULTIKEY_LENS: [usize; 3] = [1796, 2670, 3544];
 #[cfg(feature = "ml-dsa")]
 const ML_DSA_BASE64URL_MULTIKEY_LENS: [usize; 3] = [1753, 2607, 3460];
 
-/// The most bytes the guard leaves uncounted in one DID. Two multikey lengths,
-/// but one key: the ML-DSA-87 multikey of a `did:key` / `did:peer:0` (3544
-/// characters) and the *same* multikey repeated as the DID URL's fragment,
-/// which is how that key's verification method is identified
-/// (`<did>#<multikey>`). A fragment that is not identical to the key counts
-/// in full. A `did:peer:2` leaves only one `V` key uncounted, at most 3544.
+/// The base58btc multikey lengths of the key-encapsulation keys a
+/// `did:peer:2` may carry under `E`: ML-KEM-512, -768, -1024 and TSP
+/// `MLKEM768-X25519`, `z` + base58(varint codec ‖ key). Fixed per key type,
+/// as `kem_multikey_lengths_are_fixed` checks.
+const KEM_MULTIKEY_LENS: [usize; 4] = [1097, 1621, 2145, 1667];
+
+/// The longest of [`KEM_MULTIKEY_LENS`], the ML-KEM-1024 multikey.
+const MAX_KEM_MULTIKEY_LEN: usize = 2145;
+
+/// The most bytes the guard leaves uncounted in one DID.
 ///
-/// No DID gets a second key: `uncounted` returns the first exempt key and
-/// nothing more, and a second ML-DSA key counts at full length, as
-/// `a_did_peer_2_leaves_one_signing_key_uncounted` and
+/// With the `ml-dsa` feature, two multikey lengths but one key: the ML-DSA-87
+/// multikey of a `did:key` / `did:peer:0` (3544 characters) and the *same*
+/// multikey repeated as the DID URL's fragment, which is how that key's
+/// verification method is identified (`<did>#<multikey>`). A fragment that is
+/// not identical to the key counts in full. A `did:peer:2` leaves one `V` key
+/// and one `E` KEM key uncounted, at most 3544 + 2145, which is less.
+/// Without it, one KEM key.
+///
+/// No DID gets a second key of either kind: `uncounted` takes the first
+/// exempt key of each and nothing more, and a second one counts at full
+/// length, as `a_did_peer_2_leaves_one_signing_key_uncounted`,
+/// `a_did_peer_2_leaves_one_kem_key_uncounted` and
 /// `eleven_ml_dsa_keys_are_refused_by_length` (here) and
 /// `a_did_peer_2_with_two_ml_dsa_keys_is_refused_before_decoding` (in
 /// `lib.rs`) show.
 #[cfg(feature = "ml-dsa")]
-const MAX_UNCOUNTED: usize = 2 * ML_DSA_MULTIKEY_LENS[2];
+const MAX_UNCOUNTED: usize = max(
+    2 * ML_DSA_MULTIKEY_LENS[2],
+    ML_DSA_MULTIKEY_LENS[2] + MAX_KEM_MULTIKEY_LEN,
+);
 #[cfg(not(feature = "ml-dsa"))]
-const MAX_UNCOUNTED: usize = 0;
+const MAX_UNCOUNTED: usize = MAX_KEM_MULTIKEY_LEN;
+
+#[cfg(feature = "ml-dsa")]
+const fn max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
 
 /// The size error, as the guard has always reported it.
 pub(crate) fn too_large(size: usize, limit: usize) -> DIDCacheError {
@@ -78,7 +136,7 @@ pub(crate) fn too_large(size: usize, limit: usize) -> DIDCacheError {
 }
 
 /// The structural checks a DID string must pass before it is parsed: its
-/// size, less at most one ML-DSA key, against `limit`, and the number of
+/// size, less at most one ML-DSA key and one KEM key, against `limit`, and the number of
 /// `.`-separated parts of its method-specific id against `max_parts`.
 ///
 /// Linear in the length of `did` and decodes nothing.
@@ -88,7 +146,7 @@ pub(crate) fn check(did: &str, limit: usize, max_parts: usize) -> Result<(), DID
         return Err(too_large(did.len(), limit));
     }
     // `uncounted` returns the length of substrings of `did` (at most the key
-    // and its fragment, disjoint), so it never exceeds `did.len()`. The
+    // and its fragment, or a `V` key and an `E` key, disjoint), so it never exceeds `did.len()`. The
     // subtraction saturates anyway: were that to break, the DID would count
     // as zero bytes in release builds, which the length check above still
     // bounds at `limit + MAX_UNCOUNTED`.
@@ -118,21 +176,27 @@ fn method_specific_id(did: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// How many bytes of `did` the guard leaves uncounted. Without the `ml-dsa`
-/// feature every byte counts.
+/// Whether `key` has the length of an ML-DSA multikey. Without the `ml-dsa`
+/// feature no key does.
+#[cfg(feature = "ml-dsa")]
+fn is_ml_dsa_shaped(key: &str) -> bool {
+    (key.starts_with('z') && ML_DSA_MULTIKEY_LENS.contains(&key.len()))
+        || (key.starts_with('u') && ML_DSA_BASE64URL_MULTIKEY_LENS.contains(&key.len()))
+}
 #[cfg(not(feature = "ml-dsa"))]
-fn uncounted(_did: &str) -> usize {
-    0
+fn is_ml_dsa_shaped(_key: &str) -> bool {
+    false
+}
+
+/// Whether `key` has the length of a key-encapsulation multikey.
+fn is_kem_shaped(key: &str) -> bool {
+    key.starts_with('z') && KEM_MULTIKEY_LENS.contains(&key.len())
 }
 
 /// How many bytes of `did` the guard leaves uncounted: the one ML-DSA-shaped
-/// key it allows, as described in the module documentation.
-#[cfg(feature = "ml-dsa")]
+/// key and the one KEM-shaped key it allows, as described in the module
+/// documentation.
 fn uncounted(did: &str) -> usize {
-    let is_ml_dsa_shaped = |key: &str| {
-        (key.starts_with('z') && ML_DSA_MULTIKEY_LENS.contains(&key.len()))
-            || (key.starts_with('u') && ML_DSA_BASE64URL_MULTIKEY_LENS.contains(&key.len()))
-    };
     // The DID ends at its path, query or fragment.
     let end = did.find(['/', '?', '#']).unwrap_or(did.len());
     let (bare, rest) = did.split_at(end);
@@ -141,6 +205,7 @@ fn uncounted(did: &str) -> usize {
         .strip_prefix("did:key:")
         .or_else(|| bare.strip_prefix("did:peer:0"));
     if let Some(key) = single {
+        // No KEM allowance: did:key and did:peer:0 refuse KEM keys.
         if !is_ml_dsa_shaped(key) {
             return 0;
         }
@@ -156,11 +221,21 @@ fn uncounted(did: &str) -> usize {
         // ML-DSA key, under any purpose, counts in full, which a single one
         // (1796 bytes or more) is enough to push over the default cap. An
         // ML-DSA key under `E` is refused at parse in any case.
-        return parts
+        let signing = parts
             .split('.')
             .filter_map(|part| part.strip_prefix('V'))
             .find(|key| is_ml_dsa_shaped(key))
             .map_or(0, str::len);
+        // One key-agreement (`E`) KEM key. Any other KEM-shaped key counts in
+        // full: a second ML-KEM-512 key (1097 bytes) alone exceeds the
+        // default cap. A KEM key under any purpose but `E` is refused at
+        // parse, and counts in full here.
+        let encapsulation = parts
+            .split('.')
+            .filter_map(|part| part.strip_prefix('E'))
+            .find(|key| is_kem_shaped(key))
+            .map_or(0, str::len);
+        return signing + encapsulation;
     }
     0
 }
@@ -359,8 +434,172 @@ mod tests {
 
     #[cfg(not(feature = "ml-dsa"))]
     #[test]
-    fn without_the_feature_every_byte_counts() {
+    fn without_the_feature_ml_dsa_keys_count() {
         let did = format!("did:key:z{}", "2".repeat(2669));
+        assert_eq!(uncounted(&did), 0);
         assert!(check(&did, 1000, 12).is_err());
+    }
+
+    const X25519: &str = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+    const ED25519: &str = "z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
+    /// A DIDComm service accepting the hybrid post-quantum envelope.
+    const SERVICE: &str = "SeyJ0IjoiZG0iLCJzIjp7InVyaSI6Imh0dHBzOi8vbWVkaWF0b3IuZXhhbXBsZS5jb20vZGlkY29tbSIsImEiOlsiZGlkY29tbS92MjtlbnY9cHEtaHlicmlkIiwiZGlkY29tbS92MiJdfX0";
+
+    /// Every key-encapsulation key a did:peer:2 may carry, with its length.
+    const KEM_KEYS: [(u64, usize); 4] = [
+        (affinidi_encoding::ML_KEM_512_PUB, 800),
+        (affinidi_encoding::ML_KEM_768_PUB, 1184),
+        (affinidi_encoding::ML_KEM_1024_PUB, 1568),
+        (affinidi_did_common::posture::MLKEM768_X25519_PUB, 1216),
+    ];
+
+    fn kem(codec: u64, len: usize) -> String {
+        affinidi_encoding::encode_multikey(codec, &vec![7u8; len])
+    }
+
+    /// The multikey of every KEM key has its type's length, from the smallest
+    /// key value to the largest, and is base58btc, the only multibase the
+    /// parse accepts for these codecs.
+    #[test]
+    fn kem_multikey_lengths_are_fixed() {
+        for ((codec, key_len), expected) in KEM_KEYS.into_iter().zip(KEM_MULTIKEY_LENS) {
+            for fill in [0x00, 0xff] {
+                let key = affinidi_encoding::encode_multikey(codec, &vec![fill; key_len]);
+                assert_eq!(key.len(), expected, "codec 0x{codec:x}, fill {fill:#x}");
+                let canonical =
+                    affinidi_encoding::encode_multikey_canonical(codec, &vec![fill; key_len]);
+                assert_eq!(canonical, key, "codec 0x{codec:x} is canonically base58btc");
+            }
+        }
+        assert_eq!(
+            KEM_MULTIKEY_LENS.into_iter().max(),
+            Some(MAX_KEM_MULTIKEY_LEN)
+        );
+    }
+
+    /// The parse accepts a base58btc KEM key under `E` and nothing else for
+    /// these codecs: a base64url form is not canonical and is refused, so the
+    /// guard need not recognise one.
+    #[test]
+    fn the_parse_refuses_a_base64url_kem_key() {
+        for (codec, len) in KEM_KEYS {
+            let key = kem(codec, len);
+            let did = format!("did:peer:2.V{ED25519}.E{key}");
+            assert!(
+                did.parse::<affinidi_did_common::DID>().is_ok(),
+                "codec 0x{codec:x} under E"
+            );
+            let bytes = affinidi_encoding::decode_base58btc(&key).unwrap();
+            let u = affinidi_encoding::encode_base64url(&bytes);
+            let did = format!("did:peer:2.V{ED25519}.E{u}");
+            assert!(
+                did.parse::<affinidi_did_common::DID>().is_err(),
+                "codec 0x{codec:x} as base64url"
+            );
+        }
+    }
+
+    /// The guard does not decode the KEM key it leaves uncounted, because the
+    /// parse accepts a did:peer:2 key only under a public-key codec or a KEM
+    /// codec, at that codec's fixed length. That is only sound while no
+    /// public-key codec has a multikey of a KEM length, and no KEM key has a
+    /// multikey of an ML-DSA length (base58btc or base64url). Checked over
+    /// every codec value a two-byte varint can carry, as
+    /// `only_ml_dsa_keys_have_ml_dsa_multikey_lengths` is.
+    #[test]
+    fn only_kem_keys_have_kem_multikey_lengths() {
+        use affinidi_encoding::Codec;
+        for value in 0..0x1_0000u64 {
+            let codec = Codec::from_u64(value);
+            if !codec.is_public() {
+                continue;
+            }
+            let len = codec
+                .expected_key_length()
+                .unwrap_or_else(|| panic!("public codec 0x{value:x} has no fixed length"));
+            for fill in [0x00, 0xff] {
+                let multikey = affinidi_encoding::encode_multikey(value, &vec![fill; len]);
+                assert!(
+                    !KEM_MULTIKEY_LENS.contains(&multikey.len()),
+                    "codec 0x{value:x} ({len} bytes) has a {}-character multikey",
+                    multikey.len()
+                );
+            }
+        }
+        // The ML-DSA multikey lengths, base58btc and base64url, written out so
+        // this holds in builds without the `ml-dsa` feature too.
+        const ML_DSA_LENS: [usize; 6] = [1796, 2670, 3544, 1753, 2607, 3460];
+        for len in KEM_MULTIKEY_LENS {
+            assert!(!ML_DSA_LENS.contains(&len), "KEM length {len}");
+        }
+        #[cfg(feature = "ml-dsa")]
+        for len in ML_DSA_MULTIKEY_LENS
+            .into_iter()
+            .chain(ML_DSA_BASE64URL_MULTIKEY_LENS)
+        {
+            assert!(ML_DSA_LENS.contains(&len));
+        }
+    }
+
+    /// The post-quantum client's did:peer:2: Ed25519 `V`, X25519 `E`, a KEM
+    /// key under `E` and a DIDComm service, admitted at the defaults for
+    /// every KEM key type. A second KEM-shaped key, under any purpose, counts
+    /// in full and the DID is refused before anything is decoded.
+    #[test]
+    fn a_did_peer_2_leaves_one_kem_key_uncounted() {
+        for (codec, len) in KEM_KEYS {
+            let key = kem(codec, len);
+            let did = format!("did:peer:2.V{ED25519}.E{X25519}.E{key}.{SERVICE}");
+            assert_eq!(uncounted(&did), key.len(), "codec 0x{codec:x}");
+            assert!(did.len() > 1000);
+            assert!(check(&did, 1000, 12).is_ok(), "codec 0x{codec:x}");
+
+            for second in ["E", "V", "A", "I", "D"] {
+                let did = format!("did:peer:2.V{ED25519}.E{X25519}.E{key}.{second}{key}");
+                assert_eq!(uncounted(&did), key.len(), "second key under {second}");
+                let err = check(&did, 1000, 12).unwrap_err().to_string();
+                assert!(err.contains("exceeds the limit"), "got: {err}");
+            }
+        }
+
+        // Two ML-KEM-1024 keys: one counts in full.
+        let key = kem(affinidi_encoding::ML_KEM_1024_PUB, 1568);
+        let did = format!("did:peer:2.V{ED25519}.E{key}.E{key}");
+        assert!(check(&did, 1000, 12).is_err());
+
+        // Only `E`: a lone KEM-shaped key under another purpose counts.
+        for purpose in ["V", "A", "I", "D"] {
+            let did = format!("did:peer:2.V{ED25519}.{purpose}{key}");
+            assert_eq!(uncounted(&did), 0, "purpose {purpose}");
+            assert!(check(&did, 1000, 12).is_err(), "purpose {purpose}");
+        }
+
+        // No allowance outside did:peer:2: did:key and did:peer:0 refuse KEM
+        // keys at parse.
+        for did in [format!("did:key:{key}"), format!("did:peer:0{key}")] {
+            assert_eq!(uncounted(&did), 0);
+            assert!(check(&did, 1000, 12).is_err());
+        }
+    }
+
+    /// One ML-DSA `V` key and one KEM `E` key: both uncounted, so the
+    /// post-quantum did:peer:2 with an ML-DSA-65 signing key passes too.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn a_did_peer_2_leaves_one_ml_dsa_and_one_kem_key_uncounted() {
+        let signing = ml_dsa(affinidi_encoding::ML_DSA_65_PUB, 1952);
+        let key = kem(affinidi_encoding::ML_KEM_1024_PUB, 1568);
+        let did = format!("did:peer:2.V{ED25519}.V{signing}.E{X25519}.E{key}.{SERVICE}");
+        assert_eq!(uncounted(&did), signing.len() + key.len());
+        assert!(check(&did, 1000, 12).is_ok());
+
+        // The largest did:peer:2 the guard admits is under `MAX_UNCOUNTED`.
+        let signing = ml_dsa(affinidi_encoding::ML_DSA_87_PUB, 2592);
+        let did = format!("did:peer:2.V{signing}.E{key}");
+        assert!(uncounted(&did) <= MAX_UNCOUNTED);
+
+        // A KEM-shaped key is not an ML-DSA key: under `V` it counts.
+        let did = format!("did:peer:2.V{key}.V{signing}");
+        assert_eq!(uncounted(&did), signing.len());
     }
 }

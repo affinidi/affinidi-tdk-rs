@@ -36,7 +36,7 @@ fn decode_public_multikey(key: &str, what: &str) -> Result<(Codec, Vec<u8>), DID
 /// Each length is fixed, and none gives a multikey of an ML-DSA multikey's
 /// length, which the DID size guard of affinidi-did-resolver-cache-sdk relies
 /// on (`kem_multikeys_are_not_ml_dsa_sized` checks it).
-fn kem_public_key_len(code: u64) -> Option<usize> {
+pub(crate) fn kem_public_key_len(code: u64) -> Option<usize> {
     match code {
         affinidi_encoding::ML_KEM_512_PUB => Some(affinidi_encoding::ML_KEM_512_PUB_LEN),
         affinidi_encoding::ML_KEM_768_PUB => Some(affinidi_encoding::ML_KEM_768_PUB_LEN),

@@ -11,6 +11,10 @@ did:peer:2 carries and resolves ML-KEM and MLKEM768-X25519 key-agreement keys
   `unsupported did:peer:2 codec`, so a post-quantum client could not mint a did:peer
   identity with an ML-KEM key. They resolve as a `Multikey` with `publicKeyMultibase`
   under `keyAgreement`, the shape `key_negotiation::select_ml_kem_key` reads.
+- **Fixed: `DocumentExt::expand_peer_keys` keeps such a key as it is.** It expanded every
+  key through its did:key form, which refuses key-encapsulation codecs, so a did:peer:2
+  carrying one failed to resolve through affinidi-did-resolver-traits' `PeerResolver`
+  (and so through affinidi-did-resolver-cache-sdk) with `Key expansion error`.
 - Such a key under any other purpose (`V`, `A`, `D`, `I`) is refused: it cannot sign.
   did:key and did:peer:0 still refuse key-encapsulation keys.
 - **Fixed: a did:peer:2 service's abbreviated `a` (accept) and `r` (routing keys) were
