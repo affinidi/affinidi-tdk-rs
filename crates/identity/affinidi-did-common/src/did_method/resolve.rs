@@ -242,8 +242,9 @@ fn resolve_peer_2(did: &DID, identifier: &str) -> Result<Document, DIDError> {
             // Key entry
             key_count += 1;
             let kid = format!("{did_string}#key-{key_count}");
-            // Skip the purpose char. An ML-DSA key under `E` was refused when
-            // the DID was parsed.
+            // Skip the purpose char. An ML-DSA key under `E`, and a
+            // key-encapsulation key (ML-KEM, MLKEM768-X25519) under anything
+            // but `E`, were refused when the DID was parsed.
             let public_key_multibase = &part[1..];
 
             let vm = VerificationMethod {
@@ -711,5 +712,160 @@ mod tests {
         let vm = doc.verification_method[0].id.as_str();
         assert_eq!(doc.authentication[0].get_id(), vm);
         assert_eq!(doc.key_agreement[0].get_id(), vm);
+    }
+    /// The key-encapsulation keys a did:peer:2 may carry under `E`, with each
+    /// key's length.
+    const KEM_KEYS: [(u64, usize); 4] = [
+        (affinidi_encoding::ML_KEM_512_PUB, 800),
+        (affinidi_encoding::ML_KEM_768_PUB, 1184),
+        (affinidi_encoding::ML_KEM_1024_PUB, 1568),
+        (crate::posture::MLKEM768_X25519_PUB, 1216),
+    ];
+
+    const PEER_ED25519: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    const PEER_X25519: &str = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+
+    /// Each key-encapsulation key is created, parsed and resolved under `E`
+    /// as a Multikey in `keyAgreement`, beside the classical X25519 key.
+    #[test]
+    fn kem_did_peer_2_key_agreement_keys_resolve() {
+        use crate::{PeerCreateKey, PeerKeyPurpose};
+        for (codec, len) in KEM_KEYS {
+            let kem = affinidi_encoding::encode_multikey(codec, &vec![7u8; len]);
+            let (did, created) = DID::generate_peer(
+                &[
+                    PeerCreateKey::from_multibase(
+                        PeerKeyPurpose::Verification,
+                        PEER_ED25519.into(),
+                    ),
+                    PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, PEER_X25519.into()),
+                    PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, kem.clone()),
+                ],
+                None,
+            )
+            .unwrap_or_else(|e| panic!("codec 0x{codec:x}: {e}"));
+            assert!(created.is_empty());
+
+            let doc = did.resolve().unwrap();
+            let vm = &doc.verification_method[2];
+            assert_eq!(vm.id.as_str(), format!("{did}#key-3"));
+            assert_eq!(vm.type_, "Multikey");
+            assert_eq!(vm.property_set["publicKeyMultibase"], kem.as_str());
+            let key_agreement: Vec<_> = doc.key_agreement.iter().map(|r| r.get_id()).collect();
+            assert_eq!(
+                key_agreement,
+                [format!("{did}#key-2"), format!("{did}#key-3")],
+                "codec 0x{codec:x}"
+            );
+            let (decoded, bytes) = vm.decode_public_key().unwrap();
+            assert_eq!((decoded, bytes.len()), (codec, len));
+        }
+    }
+
+    /// A key-encapsulation key cannot sign or authenticate: refused under
+    /// every purpose but `E`. It is refused at the wrong length too, and
+    /// did:key and did:peer:0 (whose one key must sign) still refuse it.
+    #[test]
+    fn misplaced_or_malformed_kem_did_peer_2_keys_are_refused() {
+        for (codec, len) in KEM_KEYS {
+            let kem = affinidi_encoding::encode_multikey(codec, &vec![7u8; len]);
+            for purpose in ['V', 'A', 'D', 'I'] {
+                let err = format!("did:peer:2.{purpose}{kem}")
+                    .parse::<DID>()
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("encryption-only"), "{purpose}: {err}");
+            }
+            for wrong in [len - 1, len + 1] {
+                let bad = affinidi_encoding::encode_multikey(codec, &vec![7u8; wrong]);
+                let err = format!("did:peer:2.V{PEER_ED25519}.E{bad}")
+                    .parse::<DID>()
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&format!("needs a {len}-byte key")), "{err}");
+            }
+            assert!(format!("did:key:{kem}").parse::<DID>().is_err());
+            assert!(format!("did:peer:0{kem}").parse::<DID>().is_err());
+        }
+    }
+
+    /// The pnm client identity: Ed25519 + X25519 + a real ML-KEM-1024 key and
+    /// a DIDComm service. The ML-KEM key is the one the hybrid post-quantum
+    /// envelope selects, and a classical sender still picks X25519.
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn ml_kem_1024_did_peer_2_round_trips_to_a_usable_key_agreement_key() {
+        use crate::key_negotiation::{
+            DEFAULT_CURVE_PREFERENCE, recipient_ml_kem_key, select_anoncrypt_key,
+        };
+        use crate::{
+            PeerCreateKey, PeerKeyPurpose, PeerService, PeerServiceEndpoint,
+            PeerServiceEndpointShort, key_negotiation::PQ_HYBRID_PROFILE, one_or_many::OneOrMany,
+        };
+        use affinidi_crypto::ml_kem::{MlKem1024PrivateKey, MlKemPublic, ParameterSet};
+
+        let pk = MlKem1024PrivateKey::generate().public_key().to_bytes();
+        let kem = affinidi_encoding::encode_multikey(affinidi_encoding::ML_KEM_1024_PUB, &pk);
+        let service = PeerService {
+            type_: "dm".into(),
+            // Opting in to the hybrid envelope, as a PQ client identity does.
+            endpoint: PeerServiceEndpoint::Short(OneOrMany::One(PeerServiceEndpointShort {
+                uri: "https://example.com/didcomm".into(),
+                a: vec!["didcomm/v2".into(), PQ_HYBRID_PROFILE.into()],
+                r: vec![],
+            })),
+            id: None,
+        };
+        let (did, _) = DID::generate_peer(
+            &[
+                PeerCreateKey::from_multibase(PeerKeyPurpose::Verification, PEER_ED25519.into()),
+                PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, PEER_X25519.into()),
+                PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, kem),
+            ],
+            Some(&[service]),
+        )
+        .unwrap();
+
+        // Parse the string again, as a peer receiving it would.
+        let parsed: DID = did.to_string().parse().unwrap();
+        let doc = parsed.resolve().unwrap();
+        assert_eq!(doc.verification_method.len(), 3);
+        assert_eq!(doc.service.len(), 1);
+        assert_eq!(doc.service[0].type_, ["DIDCommMessaging"]);
+        assert_eq!(doc.authentication[0].get_id(), format!("{did}#key-1"));
+
+        let ka: Vec<String> = doc
+            .key_agreement
+            .iter()
+            .map(|r| r.get_id().to_string())
+            .collect();
+        let kids: Vec<&str> = ka.iter().map(String::as_str).collect();
+        let (kid, key) = recipient_ml_kem_key(&doc, &kids).expect("an ML-KEM key");
+        assert_eq!(kid, format!("{did}#key-3"));
+        assert_eq!(key.parameter_set(), ParameterSet::MlKem1024);
+        assert_eq!(key.to_bytes(), pk);
+
+        let (kid, _) = select_anoncrypt_key(&doc, &kids, &DEFAULT_CURVE_PREFERENCE).unwrap();
+        assert_eq!(kid, format!("{did}#key-2"));
+    }
+
+    /// The DID size guard of affinidi-did-resolver-cache-sdk leaves one
+    /// ML-DSA-sized multikey uncounted without decoding it, which is sound
+    /// only while no other key a did:peer:2 accepts has a multikey of an
+    /// ML-DSA length (base58btc 1796, 2670, 3544; base64url 1753, 2607,
+    /// 3460). The key-encapsulation keys accepted here must not.
+    #[test]
+    fn kem_multikeys_are_not_ml_dsa_sized() {
+        const ML_DSA_MULTIKEY_LENS: [usize; 6] = [1796, 2670, 3544, 1753, 2607, 3460];
+        for (codec, len) in KEM_KEYS {
+            for fill in [0x00, 0xff] {
+                let multikey = affinidi_encoding::encode_multikey(codec, &vec![fill; len]);
+                assert!(
+                    !ML_DSA_MULTIKEY_LENS.contains(&multikey.len()),
+                    "codec 0x{codec:x}: {}-character multikey",
+                    multikey.len()
+                );
+            }
+        }
     }
 }

@@ -275,15 +275,22 @@ pub struct PeerServiceEndpointShort {
 }
 
 /// Long format service endpoint map (standard DID Document format)
+///
+/// [`PeerServiceEndpoint`] is untagged and tries this form before the short
+/// one, and neither refuses unknown members, so an abbreviated endpoint
+/// (`{"uri", "a", "r"}`, as did:peer:2 encodes it) deserializes as this form.
+/// The `a` and `r` aliases keep its accept list and routing keys; without them
+/// both were dropped when a did:peer:2 was resolved, losing for example the
+/// `didcomm/v2;env=pq-hybrid` opt-in of a post-quantum client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerServiceEndpointLong {
     /// Service URI
     pub uri: String,
     /// Accepted message types
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "a", skip_serializing_if = "Vec::is_empty")]
     pub accept: Vec<String>,
     /// Routing keys
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, alias = "r", skip_serializing_if = "Vec::is_empty")]
     pub routing_keys: Vec<String>,
 }
 
@@ -631,6 +638,35 @@ mod tests {
         } else {
             panic!("expected Uri endpoint");
         }
+    }
+
+    /// An abbreviated endpoint keeps its accept list and routing keys through
+    /// decoding and into the DID document.
+    #[test]
+    fn service_decode_keeps_abbreviated_accept_and_routing_keys() {
+        let svc = PeerService {
+            type_: "dm".to_string(),
+            endpoint: PeerServiceEndpoint::Short(OneOrMany::One(PeerServiceEndpointShort {
+                uri: "https://example.com/didcomm".to_string(),
+                a: vec!["didcomm/v2".to_string()],
+                r: vec!["did:example:mediator#key-1".to_string()],
+            })),
+            id: None,
+        };
+        let encoded = svc.encode().unwrap();
+        let did_svc = PeerService::decode(&encoded)
+            .unwrap()
+            .to_did_service("did:peer:2abc", 0)
+            .unwrap();
+        let crate::service::Endpoint::Map(endpoint) = did_svc.service_endpoint else {
+            panic!("expected a map endpoint");
+        };
+        assert_eq!(endpoint["uri"], "https://example.com/didcomm");
+        assert_eq!(endpoint["accept"], serde_json::json!(["didcomm/v2"]));
+        assert_eq!(
+            endpoint["routing_keys"],
+            serde_json::json!(["did:example:mediator#key-1"])
+        );
     }
 
     #[test]

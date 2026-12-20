@@ -68,6 +68,13 @@ pub const ML_KEM_768_PRIV: u64 = 0x1314;
 /// Length of an ML-KEM-768 public (encapsulation) key, FIPS 203.
 pub const ML_KEM_768_PUB_LEN: usize = 1184;
 
+// ML-KEM-512, registered beside the other two (verified 2026-12-20 against
+// `table.csv` on master). The TDK neither generates nor encapsulates to it;
+// the constant lets a parser recognise the key rather than guess at the code.
+pub const ML_KEM_512_PUB: u64 = 0x120b;
+/// Length of an ML-KEM-512 public (encapsulation) key, FIPS 203.
+pub const ML_KEM_512_PUB_LEN: usize = 800;
+
 // ML-KEM-1024, the CNSA 2.0 parameter set. Same treatment as ML-KEM-768:
 // plain constants, and `mlkem-1024-priv` is the 3168-byte expanded key.
 pub const ML_KEM_1024_PUB: u64 = 0x120d;
@@ -400,7 +407,10 @@ mod tests {
         // SLH-DSA (FIPS 205). Only the SHA2-128s parameter set is implemented.
         assert_eq!(SLH_DSA_SHA2_128S_PUB, 0x1220, "slhdsa-sha2-128s-pub");
 
-        // ML-KEM-768 (FIPS 203), the PQ DIDComm key-agreement key.
+        // ML-KEM (FIPS 203) public keys; 768 is the PQ DIDComm key-agreement
+        // key. Verified 2026-12-20 against `table.csv` on master.
+        assert_eq!(ML_KEM_512_PUB, 0x120b, "mlkem-512-pub");
+        assert_eq!(Codec::from_u64(ML_KEM_512_PUB), Codec::Unknown(0x120b));
         assert_eq!(ML_KEM_768_PUB, 0x120c, "mlkem-768-pub");
         assert_eq!(ML_KEM_768_PRIV, 0x1314, "mlkem-768-priv");
         assert_eq!(Codec::from_u64(ML_KEM_768_PUB), Codec::Unknown(0x120c));
