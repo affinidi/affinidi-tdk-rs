@@ -18,6 +18,11 @@ did:peer:2 carries and resolves ML-KEM and MLKEM768-X25519 key-agreement keys
   ignored them; they now appear as `accept` and `routing_keys` in the resolved service
   endpoint. A did:peer:2 can therefore advertise `didcomm/v2;env=pq-hybrid`. Consumers
   that read routing keys from resolved did:peer:2 services now see the ones the DID lists.
+- **Added: bounds on did:peer:2 services.** A service is refused on decode when it has more
+  than `MAX_SERVICE_LIST_ENTRIES` (32) endpoints, or an endpoint's `accept` or
+  `routing_keys` list has more than 32 entries or an entry longer than
+  `MAX_SERVICE_LIST_ENTRY_LEN` (16,384 bytes). A did:peer:2 is self-asserted, so these
+  stop one DID handing a consumer an arbitrarily long list.
 - Requires affinidi-encoding 0.2.5 (`ML_KEM_512_PUB`).
 
 ## [0.6.6] - 2026-12-16

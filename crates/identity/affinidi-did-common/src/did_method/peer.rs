@@ -261,6 +261,15 @@ pub enum PeerServiceEndpoint {
     Short(OneOrMany<PeerServiceEndpointShort>),
 }
 
+/// The most endpoints a did:peer:2 service may hold, and the most entries in
+/// each endpoint's `accept` and `routing_keys` lists.
+pub const MAX_SERVICE_LIST_ENTRIES: usize = 32;
+
+/// The longest `accept` or `routing_keys` entry a did:peer:2 service may hold,
+/// in bytes: a DID URL's bound, so a routing key naming a post-quantum
+/// mediator DID still fits.
+pub const MAX_SERVICE_LIST_ENTRY_LEN: usize = 16_384;
+
 /// Short format service endpoint map (for DID encoding)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerServiceEndpointShort {
@@ -339,8 +348,60 @@ impl PeerService {
             .decode(encoded)
             .map_err(|e| PeerError::ServiceSyntaxError(format!("Base64 decode failed: {e}")))?;
 
-        serde_json::from_slice(&bytes)
-            .map_err(|e| PeerError::ServiceSyntaxError(format!("JSON parse failed: {e}")))
+        let service: Self = serde_json::from_slice(&bytes)
+            .map_err(|e| PeerError::ServiceSyntaxError(format!("JSON parse failed: {e}")))?;
+        service.check_bounds()?;
+        Ok(service)
+    }
+
+    /// Refuse a service whose lists exceed [`MAX_SERVICE_LIST_ENTRIES`]
+    /// entries or hold an entry longer than [`MAX_SERVICE_LIST_ENTRY_LEN`].
+    /// A did:peer:2 is self-asserted, so these bounds are what stop one DID
+    /// from handing a consumer an arbitrarily long accept or routing list.
+    fn check_bounds(&self) -> Result<(), PeerError> {
+        fn list(name: &str, items: &[String]) -> Result<(), PeerError> {
+            if items.len() > MAX_SERVICE_LIST_ENTRIES {
+                return Err(PeerError::ServiceSyntaxError(format!(
+                    "service {name} has {} entries; at most {MAX_SERVICE_LIST_ENTRIES} are allowed",
+                    items.len()
+                )));
+            }
+            if let Some(long) = items.iter().find(|i| i.len() > MAX_SERVICE_LIST_ENTRY_LEN) {
+                return Err(PeerError::ServiceSyntaxError(format!(
+                    "service {name} entry of {} bytes; at most {MAX_SERVICE_LIST_ENTRY_LEN} are allowed",
+                    long.len()
+                )));
+            }
+            Ok(())
+        }
+        fn many<T>(endpoints: &OneOrMany<T>) -> Vec<&T> {
+            match endpoints {
+                OneOrMany::One(e) => vec![e],
+                OneOrMany::Many(es) => es.iter().collect(),
+            }
+        }
+        let endpoints = match &self.endpoint {
+            PeerServiceEndpoint::Uri(_) => return Ok(()),
+            PeerServiceEndpoint::Long(e) => many(e)
+                .into_iter()
+                .map(|e| (&e.accept, &e.routing_keys))
+                .collect::<Vec<_>>(),
+            PeerServiceEndpoint::Short(e) => many(e)
+                .into_iter()
+                .map(|e| (&e.a, &e.r))
+                .collect::<Vec<_>>(),
+        };
+        if endpoints.len() > MAX_SERVICE_LIST_ENTRIES {
+            return Err(PeerError::ServiceSyntaxError(format!(
+                "service has {} endpoints; at most {MAX_SERVICE_LIST_ENTRIES} are allowed",
+                endpoints.len()
+            )));
+        }
+        for (accept, routing_keys) in endpoints {
+            list("accept", accept)?;
+            list("routing_keys", routing_keys)?;
+        }
+        Ok(())
     }
 
     /// Convert to standard DID Document Service format
@@ -755,6 +816,54 @@ mod tests {
         };
         let did_svc = svc.to_did_service("did:peer:2abc", 0).unwrap();
         assert_eq!(did_svc.id.unwrap().as_str(), "did:peer:2abc#my-svc");
+    }
+
+    fn encoded_service(endpoint: serde_json::Value) -> String {
+        let json = serde_json::json!({"t": "dm", "s": endpoint}).to_string();
+        BASE64_URL_SAFE_NO_PAD.encode(json.as_bytes())
+    }
+
+    #[test]
+    fn service_lists_within_bounds_decode() {
+        let keys: Vec<String> = (0..MAX_SERVICE_LIST_ENTRIES)
+            .map(|i| format!("did:example:{i}#key-1"))
+            .collect();
+        let encoded = encoded_service(serde_json::json!({
+            "uri": "https://example.com",
+            "a": ["didcomm/v2"],
+            "r": keys,
+        }));
+        PeerService::decode(&encoded).expect("at the bound decodes");
+    }
+
+    #[test]
+    fn oversized_service_lists_are_refused() {
+        let too_many: Vec<String> = (0..=MAX_SERVICE_LIST_ENTRIES)
+            .map(|i| format!("did:example:{i}#key-1"))
+            .collect();
+        for (field, value) in [
+            ("r", serde_json::json!(too_many)),
+            ("a", serde_json::json!(too_many)),
+            ("routing_keys", serde_json::json!(too_many)),
+            (
+                "r",
+                serde_json::json!(["x".repeat(MAX_SERVICE_LIST_ENTRY_LEN + 1)]),
+            ),
+        ] {
+            let mut endpoint = serde_json::json!({"uri": "https://example.com"});
+            endpoint[field] = value;
+            assert!(
+                PeerService::decode(&encoded_service(endpoint)).is_err(),
+                "an oversized {field} must be refused"
+            );
+        }
+        let endpoints: Vec<serde_json::Value> = (0..=MAX_SERVICE_LIST_ENTRIES)
+            .map(|_| serde_json::json!({"uri": "https://example.com"}))
+            .collect();
+        assert!(
+            PeerService::decode(&encoded_service(serde_json::json!(endpoints))).is_err(),
+            "too many endpoints must be refused"
+        );
     }
 
     #[test]
