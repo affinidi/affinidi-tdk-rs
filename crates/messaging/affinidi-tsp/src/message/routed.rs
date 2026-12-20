@@ -56,6 +56,46 @@ pub fn pack_routed(
     sender_signing_key: &[u8; 32],
     first_hop_encryption_key: &[u8; 32],
 ) -> Result<PackedMessage, TspError> {
+    check_route(remaining_route)?;
+    direct::pack_with_hops(
+        inner,
+        MessageType::Routed,
+        remaining_route,
+        sender_vid,
+        first_hop_vid,
+        sender_signing_key,
+        first_hop_encryption_key,
+    )
+}
+
+/// [`pack_routed`] with keys of any supported type: an Ed25519 or ML-DSA-65
+/// signature, sealed to an X25519 or `MLKEM768-X25519` key, as
+/// [`direct::pack_with_keys`] takes them.
+///
+/// For a first hop whose VID publishes the hybrid key (`keys/_shared/0.5`
+/// §10.3): sealing the routing layer to its X25519 key instead would protect
+/// the route classically while the hop asked for more.
+pub fn pack_routed_with_keys(
+    inner: &[u8],
+    remaining_route: &[String],
+    sender_vid: &str,
+    first_hop_vid: &str,
+    sender_signing_key: direct::SigningKey<'_>,
+    first_hop_encryption_key: direct::EncryptionKey<'_>,
+) -> Result<PackedMessage, TspError> {
+    check_route(remaining_route)?;
+    direct::pack_with_keys_and_hops(
+        inner,
+        MessageType::Routed,
+        remaining_route,
+        sender_vid,
+        first_hop_vid,
+        sender_signing_key,
+        first_hop_encryption_key,
+    )
+}
+
+fn check_route(remaining_route: &[String]) -> Result<(), TspError> {
     if remaining_route.is_empty() {
         return Err(TspError::InvalidMessage(
             "a routed message requires at least one onward hop".into(),
@@ -67,15 +107,7 @@ pub fn pack_routed(
             remaining_route.len()
         )));
     }
-    direct::pack_with_hops(
-        inner,
-        MessageType::Routed,
-        remaining_route,
-        sender_vid,
-        first_hop_vid,
-        sender_signing_key,
-        first_hop_encryption_key,
-    )
+    Ok(())
 }
 
 /// Pack a nested message: an inner packed TSP message carried as the opaque

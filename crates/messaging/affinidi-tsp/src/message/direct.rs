@@ -1897,13 +1897,38 @@ pub fn signature_scheme(wire_bytes: &[u8]) -> Result<SignatureScheme, TspError> 
 ///
 /// The general form of [`pack`] (Ed25519 and X25519) and [`pack_pq`] (ML-DSA-65
 /// and the hybrid), including the mixed shapes a VID with both kinds of keys
-/// produces. Direct messages only, no hops and no padding, like [`pack_pq`].
+/// produces. No hops and no padding, like [`pack_pq`]; a routed layer is
+/// [`crate::message::routed::pack_routed_with_keys`].
 ///
 /// Choose the signing key with [`crate::vid::sender_signing_scheme`] and the
 /// encryption key with [`crate::vid::tsp_encryption_key`].
 pub fn pack_with_keys(
     payload: &[u8],
     message_type: MessageType,
+    sender_vid: &str,
+    receiver_vid: &str,
+    sender_signing_key: SigningKey<'_>,
+    receiver_encryption_key: EncryptionKey<'_>,
+) -> Result<PackedMessage, TspError> {
+    pack_with_keys_and_hops(
+        payload,
+        message_type,
+        &[],
+        sender_vid,
+        receiver_vid,
+        sender_signing_key,
+        receiver_encryption_key,
+    )
+}
+
+/// [`pack_with_keys`] carrying a routing `hops` list in the payload frame, as
+/// [`pack_with_hops`] does for [`pack`]. The hop list sits in the payload
+/// frame, which is the same whatever the key types, so this is the routed
+/// layer of [`crate::message::routed::pack_routed_with_keys`].
+pub(crate) fn pack_with_keys_and_hops(
+    payload: &[u8],
+    message_type: MessageType,
+    hops: &[String],
     sender_vid: &str,
     receiver_vid: &str,
     sender_signing_key: SigningKey<'_>,
@@ -1916,7 +1941,7 @@ pub fn pack_with_keys(
         PkaeScheme::HpkeBase,
         payload,
         message_type,
-        &[],
+        hops,
         sender_vid,
         &envelope_fields,
         None,

@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.58.1"
+version = "0.59.0"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -27,6 +27,12 @@ post-quantum = [
   "affinidi-secrets-resolver/ml-kem",
   "affinidi-secrets-resolver/ml-dsa",
   "affinidi-crypto/ml-kem",
+  # TSP (with `tsp`): seal to a peer's MLKEM768-X25519 key and sign with
+  # ML-DSA-65 where its document asks for them, and open what is sealed to our
+  # own. A peer that publishes neither gets exactly the classical messages it
+  # did before.
+  "affinidi-tsp?/pq",
+  "affinidi-secrets-resolver/mlkem768-x25519",
 ]
 ## Trust Spanning Protocol (TSP) client support — the `atm.tsp()` ops (pack / send /
 ## send_routed / send_nested / send_control / unpack), alongside the always-on DIDComm
@@ -64,7 +70,7 @@ trust-tasks-rs = { version = "0.48.0", default-features = false }
 trust-tasks-proof = { version = "0.50.0", default-features = false, features = ["affinidi"] }
 affinidi-time = { version = "0.1", path = "../../core/affinidi-time" }
 ## Optional: Trust Spanning Protocol (activated by the `tsp` feature)
-affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.0", optional = true }
+affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.5", optional = true }
 ## Async trait support for the pluggable TSP `RelationshipStore` (tsp feature only).
 async-trait.workspace = true
 ## Pure-TSP auth handler needs the resolver-cache types named by the
@@ -86,7 +92,7 @@ affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-typ
 affinidi-did-authentication = { version = "0.7.0", path = "../../identity/affinidi-did-authentication" }
 affinidi-did-common = { version = "0.6.4", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
 affinidi-encoding = { version = "0.2.3", path = "../../core/affinidi-encoding" }
-affinidi-secrets-resolver = { version = "0.7.4", path = "../../core/affinidi-secrets-resolver" }
+affinidi-secrets-resolver = { version = "0.7.5", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
 affinidi-task-utils = { version = "0.2", path = "../../core/affinidi-task-utils" }
 
@@ -112,6 +118,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tracing = { workspace = true, features = ["valuable"] }
+## Clears a profile's TSP private keys once a send or receive is done with them.
+zeroize.workspace = true
 uuid = { workspace = true, features = ["v4", "fast-rng"] }
 
 [dev-dependencies]

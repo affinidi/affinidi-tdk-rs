@@ -1,5 +1,23 @@
 # Affinidi TSP Changelog
 
+## [0.7.5] - 2026-12-20
+
+Open hybrid TSP through the shared receive path, and seal a routed layer to a hybrid key
+
+- **Added: `receive::receive_with_keys(ctx, policy, our_vid, decryption_keys, require_pq,
+  wire)`**: `receive_with_policy` for a receiver holding several decryption keys of either
+  KEM (tried hybrid first, `keys/_shared/0.5` §10.3) and, with `require_pq`, refusing an
+  Ed25519 signature, an X25519 seal, a sealed box or a signed-only message
+  (`TspError::PqRequired`). Key-state freshness (§7.4.2) is unchanged. `receive_with_policy`
+  is this with one X25519 key and nothing required, and a classical message takes exactly
+  the `direct::unpack` path it always did.
+- **Added: `AsyncVidResolver::ml_dsa_65_key`** (`pq`), with a default that publishes none,
+  so an ML-DSA-65-signed message is refused by a resolver that has not been taught to read
+  the key rather than verified against anything else. `receive::MlDsa65Key` names the key.
+- **Added: `message::routed::pack_routed_with_keys`**, `pack_routed` with any `SigningKey`
+  and `EncryptionKey`, so a routed layer to a hop that publishes an `MLKEM768-X25519` key is
+  sealed to it.
+
 ## [0.7.4] - 2026-12-17
 
 - **Changed: `hpke` 0.15** (from 0.14) under the `pq` feature, matching affinidi-crypto 0.5.6

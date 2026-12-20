@@ -25,7 +25,7 @@ use std::future::Future;
 
 use crate::error::TspError;
 use crate::keystate::{KeyStatePolicy, KeyStateTracker, RefreshStatus};
-use crate::message::direct::{self, UnpackedMessage};
+use crate::message::direct::{self, DecryptionKey, SignatureScheme, UnpackedMessage, VerifyingKey};
 use crate::message::envelope::Envelope;
 use crate::relationship::RelationshipState;
 use crate::vid::ResolvedVid;
@@ -48,7 +48,28 @@ pub trait AsyncVidResolver: Send + Sync {
     fn completed_refresh(&self, _vid: &str) -> impl Future<Output = Option<ResolvedVid>> + Send {
         std::future::ready(None)
     }
+
+    /// The ML-DSA-65 verifying key `vid` publishes under `authentication`, from
+    /// the key state the last [`resolve`](Self::resolve) or
+    /// [`refresh`](Self::refresh) of it returned.
+    ///
+    /// [`ResolvedVid`] carries only an Ed25519 key, so a message signed under
+    /// §8.1's ML-DSA-65 scheme needs this to verify. Asked only for such a
+    /// message, and only by [`receive_with_keys`]. The default publishes none,
+    /// which refuses every ML-DSA-65-signed message: a resolver that can
+    /// read the key must override it.
+    #[cfg(feature = "pq")]
+    fn ml_dsa_65_key(
+        &self,
+        _vid: &str,
+    ) -> impl Future<Output = Result<Option<MlDsa65Key>, TspError>> + Send {
+        std::future::ready(Ok(None))
+    }
 }
+
+/// An ML-DSA-65 verifying key (FIPS 204, 1952 bytes).
+#[cfg(feature = "pq")]
+pub type MlDsa65Key = Box<[u8; crate::crypto::ml_dsa::PK_LEN]>;
 
 /// The relationship state the receive path needs to read.
 pub trait RelationshipLookup: Send + Sync {
@@ -268,6 +289,45 @@ where
     R: AsyncVidResolver + ?Sized,
     S: RelationshipLookup + ?Sized,
 {
+    receive_with_keys(
+        ctx,
+        policy,
+        our_vid,
+        &[DecryptionKey::X25519(our_decryption_key)],
+        false,
+        wire,
+    )
+    .await
+}
+
+/// [`receive_with_policy`] for a receiver that may hold more than one
+/// decryption key, of either KEM, and may require post-quantum protection.
+///
+/// - **`decryption_keys`**: the receiver's *active* keys. A message is opened
+///   with them in the order [`direct::unpack_trying`] gives (`keys/_shared/0.5`
+///   §10.3): every `MLKEM768-X25519` key first, then every X25519 key.
+/// - **`require_pq`**: the receiver's effective posture is `pq`
+///   (`vta/dids/_shared/0.5` §21.6 item 3). Then an Ed25519 signature, a
+///   message sealed to an X25519 key, a sealed box and a signed-only message
+///   are all refused with [`TspError::PqRequired`].
+///
+/// The sender's key is the one of the scheme its signature names
+/// ([`direct::signature_scheme`]): Ed25519 from its [`ResolvedVid`], ML-DSA-65
+/// from [`AsyncVidResolver::ml_dsa_65_key`] after the same resolution. Key
+/// state is kept fresh exactly as [`receive_with_policy`] describes, which is
+/// this with one X25519 key and nothing required.
+pub async fn receive_with_keys<R, S>(
+    ctx: &ReceiveContext<'_, R, S>,
+    policy: &ReceivePolicy,
+    our_vid: &str,
+    decryption_keys: &[DecryptionKey<'_>],
+    require_pq: bool,
+    wire: &[u8],
+) -> Result<Verified, TspError>
+where
+    R: AsyncVidResolver + ?Sized,
+    S: RelationshipLookup + ?Sized,
+{
     let (envelope, _) = Envelope::decode(wire)?;
     if envelope.receiver != our_vid {
         return Err(TspError::InvalidMessage(format!(
@@ -295,7 +355,16 @@ where
         sender_resolved = confirm_key_state_after_silence(ctx, &sender).await?;
     }
 
-    let unpacked = match direct::unpack(wire, our_decryption_key, &sender_resolved.signing_key) {
+    let unpacked = match open(
+        ctx,
+        &sender,
+        &sender_resolved,
+        decryption_keys,
+        require_pq,
+        wire,
+    )
+    .await
+    {
         Ok(unpacked) => unpacked,
         Err(first_error) => {
             if !watching {
@@ -305,7 +374,7 @@ where
                 // Verified against freshly resolved key state, so a failure now
                 // is definitive.
                 Ok(KeyStateRefresh::Fresh(fresh)) => {
-                    direct::unpack(wire, our_decryption_key, &fresh.signing_key)?
+                    open(ctx, &sender, &fresh, decryption_keys, require_pq, wire).await?
                 }
                 Ok(KeyStateRefresh::RateLimited) => match ctx.key_state.refresh_status(&sender) {
                     // The latest refresh succeeded: the key state we verified
@@ -354,6 +423,70 @@ where
         relationship,
         ids: message_ids(wire),
     })
+}
+
+/// Open `wire` from `sender`, whose key state is `resolved`, verifying it with
+/// the sender's key of the scheme its signature names.
+///
+/// The scheme is read here rather than once up front so that a frame too
+/// malformed to name one fails where an unverifiable one does, and takes the
+/// same refresh-and-retry path it always has.
+///
+/// One classical key and nothing required is [`direct::unpack`], exactly as
+/// before keys of more than one type could be held.
+async fn open<R, S>(
+    ctx: &ReceiveContext<'_, R, S>,
+    sender: &str,
+    resolved: &ResolvedVid,
+    decryption_keys: &[DecryptionKey<'_>],
+    require_pq: bool,
+    wire: &[u8],
+) -> Result<UnpackedMessage, TspError>
+where
+    R: AsyncVidResolver + ?Sized,
+    S: RelationshipLookup + ?Sized,
+{
+    // A frame that names no scheme it can read goes down the Ed25519 path, so
+    // it fails with the error `direct::unpack` gives it (a revision mismatch
+    // attributed as one, say) rather than a bare parse error.
+    let scheme = direct::signature_scheme(wire).unwrap_or(SignatureScheme::Ed25519);
+    match scheme {
+        SignatureScheme::Ed25519 => {
+            if let ([DecryptionKey::X25519(key)], false) = (decryption_keys, require_pq) {
+                return direct::unpack(wire, key, &resolved.signing_key);
+            }
+            direct::unpack_trying(
+                wire,
+                decryption_keys,
+                VerifyingKey::Ed25519(&resolved.signing_key),
+                require_pq,
+            )
+            .map(|(unpacked, _)| unpacked)
+        }
+        #[cfg(feature = "pq")]
+        SignatureScheme::MlDsa65 => {
+            let key = ctx.resolver.ml_dsa_65_key(sender).await?.ok_or_else(|| {
+                TspError::DidResolution(format!(
+                    "message from {sender} is signed with ML-DSA-65, and {sender} publishes no \
+                     ML-DSA-65 key under authentication"
+                ))
+            })?;
+            direct::unpack_trying(
+                wire,
+                decryption_keys,
+                VerifyingKey::MlDsa65(&key),
+                require_pq,
+            )
+            .map(|(unpacked, _)| unpacked)
+        }
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = (ctx, sender);
+            Err(TspError::InvalidMessage(format!(
+                "message from {sender} is signed under {scheme:?}, which this build cannot verify"
+            )))
+        }
+    }
 }
 
 fn unconfirmed(reason: String) -> TspError {
@@ -698,5 +831,206 @@ mod tests {
         );
         assert_eq!(ids.message_id, direct::message_digest_bytes(&wire));
         assert_ne!(ids.hop_id, ids.message_id);
+    }
+
+    /// The post-quantum receive path: a sender that publishes an ML-DSA-65
+    /// key beside its Ed25519 one, as a `hybrid` VID does.
+    #[cfg(feature = "pq")]
+    mod post_quantum {
+        use super::*;
+        use crate::crypto::{hpke_pq, ml_dsa};
+        use crate::message::direct::{EncryptionKey, SigningKey, pack, pack_with_keys};
+
+        struct HybridSender {
+            vid: ResolvedVid,
+            ml_dsa: MlDsa65Key,
+        }
+
+        impl AsyncVidResolver for HybridSender {
+            async fn resolve(&self, _vid: &str) -> Result<ResolvedVid, TspError> {
+                Ok(self.vid.clone())
+            }
+            async fn refresh(&self, vid: &str) -> Result<ResolvedVid, TspError> {
+                self.resolve(vid).await
+            }
+            async fn ml_dsa_65_key(&self, _vid: &str) -> Result<Option<MlDsa65Key>, TspError> {
+                Ok(Some(self.ml_dsa.clone()))
+            }
+        }
+
+        struct Fixture {
+            alice: PrivateVid,
+            alice_ml_dsa_seed: [u8; 32],
+            bob: PrivateVid,
+            bob_hybrid_seed: [u8; 32],
+            bob_hybrid_public: Box<[u8; hpke_pq::PK_LEN]>,
+            resolver: HybridSender,
+        }
+
+        fn fixture() -> Fixture {
+            let alice = PrivateVid::generate("did:example:alice");
+            let alice_ml_dsa_seed = [7u8; 32];
+            let bob = PrivateVid::generate("did:example:bob");
+            let bob_hybrid_seed = [9u8; 32];
+            let bob_hybrid_public = hpke_pq::public_key_from_private(&bob_hybrid_seed).unwrap();
+            let resolver = HybridSender {
+                vid: alice.to_resolved(),
+                ml_dsa: ml_dsa::public_key_from_seed(&alice_ml_dsa_seed),
+            };
+            Fixture {
+                alice,
+                alice_ml_dsa_seed,
+                bob,
+                bob_hybrid_seed,
+                bob_hybrid_public,
+                resolver,
+            }
+        }
+
+        async fn open(
+            f: &Fixture,
+            wire: &[u8],
+            hybrid: bool,
+            require_pq: bool,
+        ) -> Result<Verified, TspError> {
+            let store = TspStore::new();
+            let key_state = KeyStateTracker::new();
+            let policy = KeyStatePolicy::default();
+            let ctx = ReceiveContext {
+                resolver: &f.resolver,
+                relationships: &store,
+                key_state: &key_state,
+                policy: &policy,
+                now_ms: SystemClock.now_ms(),
+            };
+            let mut keys = Vec::new();
+            if hybrid {
+                keys.push(DecryptionKey::MlKem768X25519(&f.bob_hybrid_seed));
+            }
+            keys.push(DecryptionKey::X25519(&f.bob.decryption_key));
+            receive_with_keys(
+                &ctx,
+                &ReceivePolicy::default(),
+                "did:example:bob",
+                &keys,
+                require_pq,
+                wire,
+            )
+            .await
+        }
+
+        fn hybrid_message(f: &Fixture) -> Vec<u8> {
+            pack_with_keys(
+                b"hello",
+                MessageType::Direct,
+                "did:example:alice",
+                "did:example:bob",
+                SigningKey::MlDsa65Seed(&f.alice_ml_dsa_seed),
+                EncryptionKey::MlKem768X25519(&f.bob_hybrid_public),
+            )
+            .unwrap()
+            .bytes
+        }
+
+        fn classical_message(f: &Fixture) -> Vec<u8> {
+            pack(
+                b"hello",
+                MessageType::Direct,
+                "did:example:alice",
+                "did:example:bob",
+                &f.alice.signing_key,
+                &f.bob.encryption_key,
+            )
+            .unwrap()
+            .bytes
+        }
+
+        #[tokio::test]
+        async fn a_hybrid_message_opens_with_the_hybrid_key() {
+            let f = fixture();
+            let verified = open(&f, &hybrid_message(&f), true, true).await.unwrap();
+            assert_eq!(verified.unpacked.payload, b"hello");
+            assert_eq!(verified.unpacked.sender, "did:example:alice");
+        }
+
+        #[tokio::test]
+        async fn a_classical_message_still_opens_beside_a_hybrid_key() {
+            let f = fixture();
+            let verified = open(&f, &classical_message(&f), true, false).await.unwrap();
+            assert_eq!(verified.unpacked.payload, b"hello");
+        }
+
+        #[tokio::test]
+        async fn a_pq_receiver_refuses_a_classical_message() {
+            let f = fixture();
+            let err = open(&f, &classical_message(&f), true, true)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, TspError::PqRequired(_)), "{err:?}");
+        }
+
+        #[tokio::test]
+        async fn a_hybrid_message_does_not_open_without_the_hybrid_key() {
+            let f = fixture();
+            assert!(open(&f, &hybrid_message(&f), false, false).await.is_err());
+        }
+
+        /// The default `ml_dsa_65_key` publishes none, so a resolver that has
+        /// not been taught to read the key refuses ML-DSA-65 rather than
+        /// verifying it against something else.
+        #[tokio::test]
+        async fn an_ml_dsa_message_is_refused_by_a_resolver_without_the_key() {
+            let f = fixture();
+            let wire = hybrid_message(&f);
+            let resolver = Yielding(f.alice.to_resolved());
+            let store = TspStore::new();
+            let key_state = KeyStateTracker::new();
+            let policy = KeyStatePolicy::default();
+            let ctx = ReceiveContext {
+                resolver: &resolver,
+                relationships: &store,
+                key_state: &key_state,
+                policy: &policy,
+                now_ms: SystemClock.now_ms(),
+            };
+            let err = receive_with_keys(
+                &ctx,
+                &ReceivePolicy::default(),
+                "did:example:bob",
+                &[DecryptionKey::MlKem768X25519(&f.bob_hybrid_seed)],
+                false,
+                &wire,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("ML-DSA-65"), "{err}");
+        }
+
+        /// A routed layer sealed to a hop's hybrid key carries its route.
+        #[test]
+        fn a_routed_layer_seals_to_the_hybrid_key() {
+            let f = fixture();
+            let inner = classical_message(&f);
+            let route = vec!["did:example:carol".to_string()];
+            let routed = crate::message::routed::pack_routed_with_keys(
+                &inner,
+                &route,
+                "did:example:alice",
+                "did:example:bob",
+                SigningKey::MlDsa65Seed(&f.alice_ml_dsa_seed),
+                EncryptionKey::MlKem768X25519(&f.bob_hybrid_public),
+            )
+            .unwrap();
+            let (opened, _) = direct::unpack_trying(
+                &routed.bytes,
+                &[DecryptionKey::MlKem768X25519(&f.bob_hybrid_seed)],
+                VerifyingKey::MlDsa65(&f.resolver.ml_dsa),
+                true,
+            )
+            .unwrap();
+            assert_eq!(opened.message_type, MessageType::Routed);
+            assert_eq!(opened.hops, route);
+            assert_eq!(opened.payload, inner);
+        }
     }
 }
