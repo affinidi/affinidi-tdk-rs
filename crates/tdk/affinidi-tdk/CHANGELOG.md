@@ -1,5 +1,10 @@
 # Changelog — `affinidi-tdk`
 
+## [0.61.0] - 2026-12-20
+
+- **Changed:** affinidi-messaging-sdk 0.59 (hybrid post-quantum TSP; TSP send and
+  receive behaviour changes), re-exported here.
+
 ## [0.60.0] - 2026-12-17
 
 - **Changed:** affinidi-messaging-sdk 0.58 (trust-tasks-rs 0.48), re-exported here.

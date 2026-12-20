@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.59.0] - 2026-12-20
+
+Hybrid post-quantum TSP: seal to a peer's `MLKEM768-X25519` key, sign with ML-DSA-65, and
+open what is sealed to our own (`post-quantum` with `tsp`).
+
+- **Changed (behaviour): TSP sends seal to the key the recipient's document says to seal
+  to** (`keys/_shared/0.5` §10.3): the key its `TSPTransport` service names in
+  `encryptionKey`, else its `MLKEM768-X25519` key ahead of X25519. Every TSP send goes
+  through it: `pack` / `send`, routed and nested layers, control and upper-layer control
+  messages. Sealing to the hybrid needs nothing from the sender, so a classical sender
+  seals to it too. A peer that publishes only X25519 gets exactly the messages it did
+  before. **A peer that publishes an `MLKEM768-X25519` key must be able to open hybrid
+  TSP**, which an SDK before this one cannot.
+- **Changed (behaviour): ML-DSA-65 signatures** when the recipient's effective posture
+  (`vta/dids/_shared/0.5` §21) is `hybrid` or `pq` and the profile holds an ML-DSA-65 key
+  under `authentication`; Ed25519 otherwise.
+- **Changed (behaviour): no downgrade under `pq`.** When either the profile's or the
+  recipient's effective posture is `pq`, a send that would be sealed to X25519 or signed
+  with Ed25519 is refused (`ATMError::MsgSendError`) rather than sent classically, and a
+  `pq` profile refuses classical, sealed-box and signed-only messages on receipt. Without
+  the `post-quantum` feature every such send is refused.
+- **Changed (behaviour): receive opens with every active key the profile holds**, the
+  `MLKEM768-X25519` key first (through `affinidi_tsp::receive::receive_with_keys`), and
+  verifies an ML-DSA-65 signature against the sender's ML-DSA-65 key.
+- **Changed (behaviour): `send_sealed_box`, `send_padding` and
+  `form_parallel_relationship`** can only be sealed to X25519 and signed with Ed25519, so
+  they are refused for a recipient that publishes a hybrid key to seal to, or when either
+  posture is `pq`, rather than sent classically.
+- **Changed:** the `post-quantum` feature (on by default) now enables `affinidi-tsp/pq`
+  and `affinidi-secrets-resolver/mlkem768-x25519`. Requires affinidi-tsp 0.7.5 and
+  affinidi-secrets-resolver 0.7.5. TSP's ML-DSA-65 signature code (`1AAQ`) and the hybrid
+  key's multicodec (`0x300000`) are still provisional; see `docs/tsp/post-quantum.md`.
+
 ## [0.58.1] - 2026-12-18
 
 - **Added: `account_update_v0_3`** (`messaging/account/update/0.3` with every

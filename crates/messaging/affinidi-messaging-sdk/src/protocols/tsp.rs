@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use affinidi_did_common::DocumentExt;
+use affinidi_did_common::posture::CryptoPosture;
 use affinidi_secrets_resolver::SecretsResolver;
 use affinidi_secrets_resolver::secrets::KeyType;
 /// Re-exported so a caller can name a control message without depending on
@@ -32,10 +33,12 @@ use affinidi_secrets_resolver::secrets::KeyType;
 pub use affinidi_tsp::message::control::ControlMessage;
 use affinidi_tsp::message::control::ControlType;
 use affinidi_tsp::message::direct;
+use affinidi_tsp::message::direct::{DecryptionKey, EncryptionKey, SigningKey};
 /// Re-exported so callers can name the states a [`RelationshipStore`] holds
 /// without depending on `affinidi-tsp` directly.
 pub use affinidi_tsp::relationship::RelationshipState;
 use affinidi_tsp::relationship::{InvalidTransition, RelationshipEvent};
+use affinidi_tsp::vid::VidKeys;
 use affinidi_tsp::{DidVidResolver, MessageType, MetaEnvelope};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use tokio::sync::RwLock;
@@ -1687,6 +1690,12 @@ impl TspOps<'_> {
 
     /// Build a TSP **Direct** message from `profile` to `to_did` carrying
     /// `payload`, returning the raw qb2 bytes.
+    ///
+    /// Sealed to the key `to_did`'s document says to seal to — its
+    /// `MLKEM768-X25519` key when it publishes one — and signed with ML-DSA-65
+    /// for a `hybrid` or `pq` recipient when the profile holds that key. Refused
+    /// rather than sent classically when either side's posture is `pq`. Every
+    /// other send in [`TspOps`] chooses its keys the same way.
     pub async fn pack(
         &self,
         profile: &Arc<ATMProfile>,
@@ -1694,18 +1703,15 @@ impl TspOps<'_> {
         payload: &[u8],
     ) -> Result<Vec<u8>, ATMError> {
         let (from_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(from_did).await?;
-        let recipient = self.resolve_vid(to_did).await?;
-
-        let packed = direct::pack(
-            payload,
-            MessageType::Direct,
-            from_did,
-            to_did,
-            &signing_key,
-            &recipient.encryption_key,
-        )
-        .map_err(|e| ATMError::MsgSendError(format!("couldn't pack TSP message: {e}")))?;
+        let packed = self
+            .seal(
+                from_did,
+                to_did,
+                payload,
+                MessageType::Direct,
+                "TSP message",
+            )
+            .await?;
 
         Ok(packed.bytes)
     }
@@ -1812,16 +1818,29 @@ impl TspOps<'_> {
         let route = route.as_ref();
         let first_hop = &route[0];
 
-        let (signing_key, _) = self.profile_tsp_keys(from_did).await?;
-        let first_vid = self.resolve_vid(first_hop).await?;
-        let routed = affinidi_tsp::message::routed::pack_routed(
-            inner,
-            &route[1..],
-            from_did,
-            first_hop,
-            &signing_key,
-            &first_vid.encryption_key,
-        )
+        let own = self.own_tsp_keys(from_did).await?;
+        let first_vid = self.recipient_tsp_keys(first_hop).await?;
+        let (signer, key) = seal_keys(&own, &first_vid)?;
+        let routed = match (signer, key) {
+            (SigningKey::Ed25519(sk), EncryptionKey::X25519(pk)) => {
+                affinidi_tsp::message::routed::pack_routed(
+                    inner,
+                    &route[1..],
+                    from_did,
+                    first_hop,
+                    sk,
+                    pk,
+                )
+            }
+            (signer, key) => affinidi_tsp::message::routed::pack_routed_with_keys(
+                inner,
+                &route[1..],
+                from_did,
+                first_hop,
+                signer,
+                key,
+            ),
+        }
         .map_err(|e| ATMError::MsgSendError(format!("couldn't pack routed TSP message: {e}")))?;
 
         self.send_raw(profile, &routed.bytes).await
@@ -1862,17 +1881,15 @@ impl TspOps<'_> {
         inner: &[u8],
     ) -> Result<(), ATMError> {
         let (from_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(from_did).await?;
-        let intermediary_vid = self.resolve_vid(intermediary).await?;
-        let nested = affinidi_tsp::message::direct::pack(
-            inner,
-            affinidi_tsp::MessageType::Nested,
-            from_did,
-            intermediary,
-            &signing_key,
-            &intermediary_vid.encryption_key,
-        )
-        .map_err(|e| ATMError::MsgSendError(format!("couldn't pack nested TSP message: {e}")))?;
+        let nested = self
+            .seal(
+                from_did,
+                intermediary,
+                inner,
+                MessageType::Nested,
+                "nested TSP message",
+            )
+            .await?;
 
         self.send_raw(profile, &nested.bytes).await
     }
@@ -1904,31 +1921,30 @@ impl TspOps<'_> {
             .ok_or_else(|| ATMError::MsgSendError("route must not be empty".into()))?;
 
         let (from_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(from_did).await?;
 
         // Inner Direct message sealed end-to-end to the final recipient.
-        let recipient = self.resolve_vid(to_did).await?;
-        let inner = direct::pack(
-            payload,
-            MessageType::Direct,
-            from_did,
-            to_did,
-            &signing_key,
-            &recipient.encryption_key,
-        )
-        .map_err(|e| ATMError::MsgSendError(format!("couldn't pack inner TSP message: {e}")))?;
+        let inner = self
+            .seal(
+                from_did,
+                to_did,
+                payload,
+                MessageType::Direct,
+                "inner TSP message",
+            )
+            .await?;
 
         // Wrap in a Nested envelope sealed to the recipient's mediator, so the
-        // recipient's identity is opaque to every earlier hop.
-        let intermediary_vid = self.resolve_vid(intermediary).await?;
-        let nested = affinidi_tsp::message::routed::pack_nested(
-            &inner,
-            from_did,
-            intermediary,
-            &signing_key,
-            &intermediary_vid.encryption_key,
-        )
-        .map_err(|e| ATMError::MsgSendError(format!("couldn't pack nested TSP message: {e}")))?;
+        // recipient's identity is opaque to every earlier hop. This is what
+        // `routed::pack_nested` builds, under the keys `seal` chooses.
+        let nested = self
+            .seal(
+                from_did,
+                intermediary,
+                &inner.bytes,
+                MessageType::Nested,
+                "nested TSP message",
+            )
+            .await?;
 
         // Route the Nested envelope through the hops to the recipient's mediator.
         self.send_routed_opaque(profile, route, &nested.bytes).await
@@ -1963,17 +1979,15 @@ impl TspOps<'_> {
                 .await;
         }
         let (from_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(from_did).await?;
-        let to_vid = self.resolve_vid(to_did).await?;
-        let packed = affinidi_tsp::message::direct::pack(
-            &control.encode(),
-            affinidi_tsp::MessageType::Control,
-            from_did,
-            to_did,
-            &signing_key,
-            &to_vid.encryption_key,
-        )
-        .map_err(|e| ATMError::MsgSendError(format!("couldn't pack control TSP message: {e}")))?;
+        let packed = self
+            .seal(
+                from_did,
+                to_did,
+                &control.encode(),
+                MessageType::Control,
+                "control TSP message",
+            )
+            .await?;
 
         self.send_raw(profile, &packed.bytes).await?;
         // The digest is the thread id of the exchange this message opens, and
@@ -2007,17 +2021,15 @@ impl TspOps<'_> {
         route: &[String],
     ) -> Result<[u8; 32], ATMError> {
         let (from_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(from_did).await?;
-        let to_vid = self.resolve_vid(to_did).await?;
-        let inner = affinidi_tsp::message::direct::pack(
-            &control.encode(),
-            affinidi_tsp::MessageType::Control,
-            from_did,
-            to_did,
-            &signing_key,
-            &to_vid.encryption_key,
-        )
-        .map_err(|e| ATMError::MsgSendError(format!("couldn't pack control TSP message: {e}")))?;
+        let inner = self
+            .seal(
+                from_did,
+                to_did,
+                &control.encode(),
+                MessageType::Control,
+                "control TSP message",
+            )
+            .await?;
 
         self.send_routed_opaque(profile, route, &inner.bytes)
             .await?;
@@ -2142,8 +2154,9 @@ impl TspOps<'_> {
         payload: &[u8],
     ) -> Result<(), ATMError> {
         let (our_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(our_did).await?;
-        let their_vid = self.resolve_vid(their_did).await?;
+        let (signing_key, encryption_key) = self
+            .classical_only_keys(our_did, their_did, "a sealed-box message")
+            .await?;
 
         let packed = affinidi_tsp::message::direct::pack_sealed_box(
             payload,
@@ -2151,7 +2164,7 @@ impl TspOps<'_> {
             our_did,
             their_did,
             &signing_key,
-            &their_vid.encryption_key,
+            &encryption_key,
         )
         .map_err(|e| ATMError::MsgSendError(format!("couldn't pack a sealed-box message: {e}")))?;
 
@@ -2177,20 +2190,15 @@ impl TspOps<'_> {
         payload: &[u8],
     ) -> Result<(), ATMError> {
         let (our_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(our_did).await?;
-        let their_vid = self.resolve_vid(their_did).await?;
-
-        let packed = affinidi_tsp::message::direct::pack(
-            payload,
-            affinidi_tsp::MessageType::GenericControl,
-            our_did,
-            their_did,
-            &signing_key,
-            &their_vid.encryption_key,
-        )
-        .map_err(|e| {
-            ATMError::MsgSendError(format!("couldn't pack an upper-layer control message: {e}"))
-        })?;
+        let packed = self
+            .seal(
+                our_did,
+                their_did,
+                payload,
+                MessageType::GenericControl,
+                "an upper-layer control message",
+            )
+            .await?;
 
         self.send_raw(profile, &packed.bytes).await
     }
@@ -2221,14 +2229,15 @@ impl TspOps<'_> {
         padding: &affinidi_tsp::Padding,
     ) -> Result<(), ATMError> {
         let (our_did, _) = profile.dids()?;
-        let (signing_key, _) = self.profile_tsp_keys(our_did).await?;
-        let their_vid = self.resolve_vid(their_did).await?;
+        let (signing_key, encryption_key) = self
+            .classical_only_keys(our_did, their_did, "a padding message")
+            .await?;
 
         let packed = affinidi_tsp::message::direct::pack_padding_message(
             our_did,
             their_did,
             &signing_key,
-            &their_vid.encryption_key,
+            &encryption_key,
             padding,
         )
         .map_err(|e| ATMError::MsgSendError(format!("couldn't pack a padding message: {e}")))?;
@@ -2269,9 +2278,10 @@ impl TspOps<'_> {
             )));
         }
 
-        let (signing_key, _) = self.profile_tsp_keys(our_did).await?;
+        let (signing_key, encryption_key) = self
+            .classical_only_keys(our_did, their_did, "a parallel-relationship referral")
+            .await?;
         let (new_signing_key, _) = self.profile_tsp_keys(new_did).await?;
-        let their_vid = self.resolve_vid(their_did).await?;
 
         // The invite is pending between our new VID and the peer we sent it to.
         //
@@ -2288,7 +2298,7 @@ impl TspOps<'_> {
             their_did,
             &signing_key,
             &new_signing_key,
-            &their_vid.encryption_key,
+            &encryption_key,
         )
         .map_err(|e| ATMError::MsgSendError(format!("couldn't pack referral invite: {e}")))?;
 
@@ -3540,7 +3550,7 @@ impl TspOps<'_> {
         profile_did: &str,
         qb2: &[u8],
     ) -> Result<affinidi_tsp::receive::Verified, ATMError> {
-        let (_signing_key, decryption_key) = self.profile_tsp_keys(profile_did).await?;
+        let own = self.own_tsp_keys(profile_did).await?;
         let policy = self.atm.inner.config.tsp_key_state_policy();
         let receive_policy = self.atm.inner.config.tsp_receive_policy();
         let sources = ReceiveSources {
@@ -3554,11 +3564,12 @@ impl TspOps<'_> {
             policy: &policy,
             now_ms: self.atm.inner.config.clock().unix_millis() as u64,
         };
-        match affinidi_tsp::receive::receive_with_policy(
+        match affinidi_tsp::receive::receive_with_keys(
             &ctx,
             &receive_policy,
             profile_did,
-            &decryption_key,
+            &own.decryption_keys(),
+            own.require_pq(),
             qb2,
         )
         .await
@@ -3577,6 +3588,119 @@ impl TspOps<'_> {
             .resolve_did(did)
             .await
             .map_err(|e| ATMError::DIDError(format!("couldn't resolve TSP VID {did}: {e}")))
+    }
+
+    /// Seal `payload` from `from_did` to `to_did` as a `message_type` message,
+    /// under the keys [`seal_keys`] chooses for the pair. `what` names the
+    /// message in an error.
+    ///
+    /// Ed25519 and X25519 is [`direct::pack`], exactly as before a recipient
+    /// could publish anything else; every other pair is
+    /// [`direct::pack_with_keys`].
+    async fn seal(
+        &self,
+        from_did: &str,
+        to_did: &str,
+        payload: &[u8],
+        message_type: MessageType,
+        what: &str,
+    ) -> Result<direct::PackedMessage, ATMError> {
+        let own = self.own_tsp_keys(from_did).await?;
+        let recipient = self.recipient_tsp_keys(to_did).await?;
+        let (signer, key) = seal_keys(&own, &recipient)?;
+        match (signer, key) {
+            (SigningKey::Ed25519(sk), EncryptionKey::X25519(pk)) => {
+                direct::pack(payload, message_type, from_did, to_did, sk, pk)
+            }
+            (signer, key) => {
+                direct::pack_with_keys(payload, message_type, from_did, to_did, signer, key)
+            }
+        }
+        .map_err(|e| ATMError::MsgSendError(format!("couldn't pack {what}: {e}")))
+    }
+
+    /// The Ed25519 signing key and X25519 encryption key for a message only
+    /// the classical packers can build (a sealed box, a padding message, a
+    /// referral): `what` names it in the refusal.
+    ///
+    /// Refused, never downgraded, when [`seal_keys`] would choose anything
+    /// else for the pair: the recipient publishes an `MLKEM768-X25519` key to
+    /// seal to, or either side requires post-quantum protection.
+    async fn classical_only_keys(
+        &self,
+        from_did: &str,
+        to_did: &str,
+        what: &str,
+    ) -> Result<([u8; 32], [u8; 32]), ATMError> {
+        let own = self.own_tsp_keys(from_did).await?;
+        let recipient = self.recipient_tsp_keys(to_did).await?;
+        match seal_keys(&own, &recipient)? {
+            (SigningKey::Ed25519(sk), EncryptionKey::X25519(pk)) => Ok((*sk, *pk)),
+            _ => Err(ATMError::MsgSendError(format!(
+                "{what} to {to_did} can only be sealed to X25519 and signed with Ed25519, and \
+                 this pair calls for post-quantum keys; refusing rather than sending it \
+                 classically"
+            ))),
+        }
+    }
+
+    /// Every TSP key `did`'s document publishes, and its effective posture.
+    async fn recipient_tsp_keys(&self, did: &str) -> Result<VidKeys, ATMError> {
+        DidVidResolver::new(self.atm.inner.tdk_common.did_resolver().clone())
+            .vid_keys(did)
+            .await
+            .map_err(|e| ATMError::DIDError(format!("couldn't resolve TSP VID {did}: {e}")))
+    }
+
+    /// This profile's TSP private keys and its DID's effective posture.
+    ///
+    /// Ed25519 and X25519 are required, as they always were. With
+    /// `post-quantum`, the first ML-DSA-65 key under `authentication` and the
+    /// first `MLKEM768-X25519` key under `keyAgreement` whose private halves
+    /// the secrets resolver holds come too. Only keys the document lists are
+    /// read, so a retired key is never tried (`keys/_shared/0.5` §10.3).
+    async fn own_tsp_keys(&self, did: &str) -> Result<OwnTspKeys, ATMError> {
+        let doc = self
+            .atm
+            .inner
+            .tdk_common
+            .did_resolver()
+            .resolve(did)
+            .await
+            .map_err(|e| ATMError::DIDError(format!("couldn't resolve own DID {did}: {e}")))?
+            .doc;
+        let signing_key = self
+            .first_private_key(doc.find_authentication(None), KeyType::Ed25519)
+            .await
+            .ok_or_else(|| {
+                ATMError::SecretsError(format!("no Ed25519 authentication key for {did}"))
+            })?;
+        let decryption_key = self
+            .first_private_key(doc.find_key_agreement(None), KeyType::X25519)
+            .await
+            .ok_or_else(|| {
+                ATMError::SecretsError(format!("no X25519 keyAgreement key for {did}"))
+            })?;
+        let keys = OwnTspKeys {
+            signing_key,
+            decryption_key,
+            posture: affinidi_did_common::posture::crypto_posture(&doc).effective,
+            #[cfg(feature = "post-quantum")]
+            ml_dsa_65_seed: self
+                .first_private_key(doc.find_authentication(None), KeyType::MlDsa65)
+                .await,
+            #[cfg(feature = "post-quantum")]
+            hybrid_decryption_key: self
+                .first_private_key(doc.find_key_agreement(None), KeyType::MlKem768X25519)
+                .await,
+        };
+        if keys.require_pq() && !keys.holds_pq_keys() {
+            tracing::warn!(
+                "{did} requires post-quantum TSP but this build holds none of its post-quantum \
+                 secrets: every TSP message to or from it will be refused"
+            );
+        }
+        Ok(keys)
     }
 
     /// Extract this profile's TSP private keys `(signing_key, decryption_key)`:
@@ -3626,6 +3750,136 @@ impl TspOps<'_> {
             }
         }
         None
+    }
+}
+
+/// A profile's own TSP private keys, and its DID's effective posture.
+struct OwnTspKeys {
+    /// Ed25519, from `authentication`.
+    signing_key: [u8; 32],
+    /// X25519, from `keyAgreement`.
+    decryption_key: [u8; 32],
+    /// `vta/dids/_shared/0.5` §21: `pq` requires post-quantum protection on
+    /// every TSP message this profile seals or opens.
+    posture: CryptoPosture,
+    /// The ML-DSA-65 seed, when the profile holds one.
+    #[cfg(feature = "post-quantum")]
+    ml_dsa_65_seed: Option<[u8; 32]>,
+    /// The `MLKEM768-X25519` seed, when the profile holds one.
+    #[cfg(feature = "post-quantum")]
+    hybrid_decryption_key: Option<[u8; 32]>,
+}
+
+impl Drop for OwnTspKeys {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.signing_key.zeroize();
+        self.decryption_key.zeroize();
+        #[cfg(feature = "post-quantum")]
+        {
+            self.ml_dsa_65_seed.zeroize();
+            self.hybrid_decryption_key.zeroize();
+        }
+    }
+}
+
+impl OwnTspKeys {
+    fn require_pq(&self) -> bool {
+        matches!(self.posture, CryptoPosture::Pq)
+    }
+
+    fn holds_pq_keys(&self) -> bool {
+        #[cfg(feature = "post-quantum")]
+        return self.ml_dsa_65_seed.is_some() || self.hybrid_decryption_key.is_some();
+        #[cfg(not(feature = "post-quantum"))]
+        false
+    }
+
+    fn ml_dsa_65_seed(&self) -> Option<&[u8; 32]> {
+        #[cfg(feature = "post-quantum")]
+        return self.ml_dsa_65_seed.as_ref();
+        #[cfg(not(feature = "post-quantum"))]
+        None
+    }
+
+    /// The active decryption keys, in the order §10.3 tries them: the hybrid
+    /// first, then X25519.
+    fn decryption_keys(&self) -> Vec<DecryptionKey<'_>> {
+        #[allow(unused_mut)]
+        let mut keys = Vec::with_capacity(2);
+        #[cfg(feature = "post-quantum")]
+        if let Some(k) = &self.hybrid_decryption_key {
+            keys.push(DecryptionKey::MlKem768X25519(k));
+        }
+        keys.push(DecryptionKey::X25519(&self.decryption_key));
+        keys
+    }
+}
+
+/// The keys `own` signs with and seals to `recipient` under.
+///
+/// - **Encryption**: the key the recipient's document says to seal to
+///   ([`affinidi_tsp::vid::tsp_encryption_key`]): the one its `TSPTransport`
+///   service names, else its `MLKEM768-X25519` key ahead of X25519. Sealing to
+///   the hybrid needs nothing from the sender, so a classical sender seals to
+///   it too.
+/// - **Signature**: [`affinidi_tsp::vid::sender_signing_key`], ML-DSA-65 when
+///   the recipient's posture is `hybrid` or `pq` and the sender holds one,
+///   Ed25519 otherwise. A sender whose own posture is `pq` signs as if the
+///   recipient's were.
+/// - **No downgrade**: when either side's effective posture is `pq`, a
+///   classical encryption key or signature is refused, never used. Without
+///   the `post-quantum` feature that refuses every such pair, since nothing
+///   post-quantum can be built.
+fn seal_keys<'a>(
+    own: &'a OwnTspKeys,
+    recipient: &'a VidKeys,
+) -> Result<(SigningKey<'a>, EncryptionKey<'a>), ATMError> {
+    let did = recipient.id.as_str();
+    let require_pq = own.require_pq() || matches!(recipient.posture, CryptoPosture::Pq);
+    let published = recipient
+        .encryption_key
+        .as_ref()
+        .ok_or_else(|| ATMError::DIDError(format!("{did} publishes no TSP encryption key")))?;
+    if require_pq && !published.is_post_quantum() {
+        return Err(ATMError::MsgSendError(format!(
+            "post-quantum TSP is required ({}), and {did} offers no MLKEM768-X25519 key to seal \
+             to (or this build has no `post-quantum` feature); refusing rather than sealing to \
+             X25519",
+            pq_reason(own, recipient)
+        )));
+    }
+    let posture = if own.require_pq() {
+        CryptoPosture::Pq
+    } else {
+        recipient.posture
+    };
+    let signer = affinidi_tsp::vid::sender_signing_key(
+        posture,
+        Some(&own.signing_key),
+        own.ml_dsa_65_seed(),
+    )
+    .map_err(|e| {
+        ATMError::MsgSendError(format!("couldn't choose a TSP signing key for {did}: {e}"))
+    })?;
+    if require_pq && matches!(signer, SigningKey::Ed25519(_)) {
+        return Err(ATMError::MsgSendError(format!(
+            "post-quantum TSP is required ({}), and this profile holds no ML-DSA-65 key; \
+             refusing rather than signing with Ed25519",
+            pq_reason(own, recipient)
+        )));
+    }
+    Ok((signer, published.as_encryption_key()))
+}
+
+fn pq_reason(own: &OwnTspKeys, recipient: &VidKeys) -> String {
+    match (
+        own.require_pq(),
+        matches!(recipient.posture, CryptoPosture::Pq),
+    ) {
+        (true, true) => "both postures are pq".into(),
+        (true, false) => "the sender's posture is pq".into(),
+        _ => format!("{}'s posture is pq", recipient.id),
     }
 }
 
@@ -3699,6 +3953,20 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
             .refresh_vid(vid)
             .await
             .map_err(|e| affinidi_tsp::TspError::DidResolution(e.to_string()))
+    }
+
+    #[cfg(feature = "post-quantum")]
+    async fn ml_dsa_65_key(
+        &self,
+        vid: &str,
+    ) -> Result<Option<affinidi_tsp::receive::MlDsa65Key>, affinidi_tsp::TspError> {
+        // Read through the same DID cache `resolve` and `refresh` fill, so the
+        // key comes from the key state the Ed25519 key would have.
+        self.ops
+            .recipient_tsp_keys(vid)
+            .await
+            .map(|keys| keys.ml_dsa_65)
+            .map_err(|e| self.keep(e))
     }
 }
 

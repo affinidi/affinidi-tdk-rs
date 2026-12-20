@@ -104,10 +104,20 @@ and a hybrid encryption key 1216. So:
   - `affinidi-secrets-resolver` 0.7.5 (`mlkem768-x25519`) mints and holds the
     hybrid encryption key: `Secret::generate_mlkem768_x25519`. Its seed has no
     registered multicodec, so it is persisted as raw bytes or re-derived.
-- The SDK and the mediator do not call these yet.
-- `pack_pq` and `pack_with_keys` are direct messages only — no hops, no padding, no referral. Those
-  live in the payload frame, which is identical across key types, so widening it
-  is plumbing rather than protocol.
+- The mediator calls these for its own TSP identity (its `post-quantum` feature).
+- From 0.7.5, `receive::receive_with_keys` opens through the shared receive path
+  with several keys of either KEM and `require_pq`, and
+  `routed::pack_routed_with_keys` seals a routed layer to a hybrid hop.
+- The messaging SDK uses them from 0.59 (`post-quantum` with `tsp`): every send
+  seals to the key the recipient's document chooses and signs per
+  `sender_signing_key`, refuses rather than downgrades when either posture is
+  `pq`, and receive opens with every key the profile holds, hybrid first.
+- `pack_pq` and `pack_with_keys` carry no padding and no referral. Those live in
+  the payload frame, which is identical across key types, so widening them is
+  plumbing rather than protocol; until then the SDK refuses a padding message, a
+  sealed box or a referral to a recipient that publishes a hybrid key.
+- A sender that publishes no Ed25519 or no X25519 key (a VID that is `pq` only)
+  still cannot be resolved by the receive path, which reads a `ResolvedVid`.
 
 Nothing is silently wrong meanwhile: a peer publishing only an ML-KEM key fails
 cleanly at resolution rather than being misread, and `unpack` without an
