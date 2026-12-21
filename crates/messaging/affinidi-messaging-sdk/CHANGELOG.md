@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.59.1] - 2026-12-21
+
+Send and open `HPKE-10-KE` (MLKEM1024-P384) anoncrypt envelopes, beside the hybrid and classical ones (`post-quantum`).
+
+- **Changed (behaviour): senders may now emit `HPKE-10-KE`, only if the recipient advertises
+  it.** An anoncrypt `pack_encrypted` (no `from`, signed or not) seals to the recipient's
+  `HPKE-10-KE` `keyAgreement` key when a `DIDCommMessaging` service also lists the proposed,
+  not yet agreed, accept profile `didcomm/v2;env=pq-hpke`. It is tried before the hybrid
+  ML-KEM envelope; every other recipient gets exactly the envelope it got before. Authcrypt
+  never uses it.
+- **Added: `unpack` opens `HPKE-10-KE`** with the recipient's `HPKE-10-KE` secret. The layer
+  is anoncrypt (`authenticated` only comes from a verified inner signature) and counts as
+  `post_quantum`; any failure is the same generic refusal.
+- A recipient that advertises the profile must also accept anoncrypt in its `UnpackPolicy`
+  (`AnoncryptPlaintext`, `AnoncryptSignPlaintext`); the default policy accepts only authcrypt
+  wrappings, so it refuses every `HPKE-10-KE` envelope.
+- Requires `affinidi-did-common` 0.6.9.
+
 ## [0.59.0] - 2026-12-20
 
 Hybrid post-quantum TSP: seal to a peer's `MLKEM768-X25519` key, sign with ML-DSA-65, and

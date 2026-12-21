@@ -228,6 +228,13 @@ pub fn select_anoncrypt_key<'a>(
 #[cfg(feature = "post-quantum")]
 pub const PQ_HYBRID_PROFILE: &str = "didcomm/v2;env=pq-hybrid";
 
+/// The `accept` profile a `DIDCommMessaging` service lists to say its
+/// endpoint opens `HPKE-10-KE` envelopes (`draft-ietf-jose-hpke-pq`).
+///
+/// Proposed, not yet agreed: the string may change before it is standardised.
+#[cfg(feature = "post-quantum")]
+pub const PQ_HPKE_PROFILE: &str = "didcomm/v2;env=pq-hpke";
+
 /// Whether any `DIDCommMessaging` service in `doc` lists
 /// [`PQ_HYBRID_PROFILE`] in its `accept` list.
 ///
@@ -236,25 +243,39 @@ pub const PQ_HYBRID_PROFILE: &str = "didcomm/v2;env=pq-hybrid";
 /// service itself (the older DIDComm v2.0 / `did:peer` placement).
 #[cfg(feature = "post-quantum")]
 pub fn advertises_pq_hybrid(doc: &Document) -> bool {
+    advertises_profile(doc, PQ_HYBRID_PROFILE)
+}
+
+/// Whether any `DIDCommMessaging` service in `doc` lists [`PQ_HPKE_PROFILE`]
+/// in its `accept` list (placement as for [`advertises_pq_hybrid`]).
+#[cfg(feature = "post-quantum")]
+pub fn advertises_pq_hpke(doc: &Document) -> bool {
+    advertises_profile(doc, PQ_HPKE_PROFILE)
+}
+
+#[cfg(feature = "post-quantum")]
+fn advertises_profile(doc: &Document, profile: &str) -> bool {
     use serde_json::Value;
 
-    fn lists_profile(v: Option<&Value>) -> bool {
+    fn lists_profile(v: Option<&Value>, profile: &str) -> bool {
         v.and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|e| e.as_str() == Some(PQ_HYBRID_PROFILE)))
+            .is_some_and(|a| a.iter().any(|e| e.as_str() == Some(profile)))
     }
 
     doc.service
         .iter()
         .filter(|s| s.type_.iter().any(|t| t == "DIDCommMessaging"))
         .any(|s| {
-            if lists_profile(s.property_set.get("accept")) {
+            if lists_profile(s.property_set.get("accept"), profile) {
                 return true;
             }
             match &s.service_endpoint {
-                crate::service::Endpoint::Map(Value::Object(o)) => lists_profile(o.get("accept")),
-                crate::service::Endpoint::Map(Value::Array(items)) => {
-                    items.iter().any(|item| lists_profile(item.get("accept")))
+                crate::service::Endpoint::Map(Value::Object(o)) => {
+                    lists_profile(o.get("accept"), profile)
                 }
+                crate::service::Endpoint::Map(Value::Array(items)) => items
+                    .iter()
+                    .any(|item| lists_profile(item.get("accept"), profile)),
                 _ => false,
             }
         })
@@ -310,7 +331,7 @@ pub fn select_ml_kem_key<'a>(
 /// `priv`, are skipped.
 ///
 /// Unlike [`recipient_ml_kem_key`] this does not look for a service accept
-/// profile: none is defined for `HPKE-10-KE`.
+/// profile; [`recipient_hpke_10_ke_key`] adds that check.
 #[cfg(feature = "post-quantum")]
 pub fn select_hpke_10_ke_key<'a>(
     doc: &Document,
@@ -327,6 +348,20 @@ pub fn select_hpke_10_ke_key<'a>(
             .ok()
             .map(|key| (kid, key.public_key))
     })
+}
+
+/// The recipient's `HPKE-10-KE` key, if and only if its DID document opts in:
+/// it lists such a key under `keyAgreement` **and** a `DIDCommMessaging`
+/// service accepts [`PQ_HPKE_PROFILE`]. `None` means "do not use `HPKE-10-KE`".
+#[cfg(feature = "post-quantum")]
+pub fn recipient_hpke_10_ke_key<'a>(
+    doc: &Document,
+    recipient_ka_kids: &[&'a str],
+) -> Option<(&'a str, affinidi_crypto::hpke_10_ke::PublicKey)> {
+    if !advertises_pq_hpke(doc) {
+        return None;
+    }
+    select_hpke_10_ke_key(doc, recipient_ka_kids)
 }
 
 /// The verification method `kid` names, embedded in `keyAgreement` or listed
@@ -772,6 +807,25 @@ mod tests {
             assert!(select_hpke_10_ke_key(&d, &[M]).is_none());
             let (kid, _) = select_hpke_10_ke_key(&d, &[M, H]).unwrap();
             assert_eq!(kid, H);
+        }
+
+        #[test]
+        fn hpke_10_ke_needs_the_accept_profile() {
+            use affinidi_crypto::hpke_10_ke::{PrivateKey, public_jwk};
+            const H: &str = "did:web:example#hpke";
+            let key = PrivateKey::generate();
+            let vm = || vec![hpke_vm(H, &public_jwk(&key.public_key()))];
+
+            let with = doc_with(vm(), &["didcomm/v2", PQ_HPKE_PROFILE]);
+            assert!(advertises_pq_hpke(&with));
+            assert!(!advertises_pq_hybrid(&with));
+            assert_eq!(recipient_hpke_10_ke_key(&with, &[H]).unwrap().0, H);
+
+            // A key without the profile, and the hybrid profile alone, are not opt-ins.
+            let without = doc_with(vm(), &["didcomm/v2"]);
+            assert!(recipient_hpke_10_ke_key(&without, &[H]).is_none());
+            let hybrid_only = doc_with(vm(), &[PQ_HYBRID_PROFILE]);
+            assert!(recipient_hpke_10_ke_key(&hybrid_only, &[H]).is_none());
         }
 
         fn mlkem_vm(kid: &str, bytes: &[u8]) -> Value {

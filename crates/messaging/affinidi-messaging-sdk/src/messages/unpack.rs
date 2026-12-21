@@ -369,6 +369,26 @@ impl SharedState {
             )));
         }
 
+        // `HPKE-10-KE` is anoncrypt with its own key type: no key-agreement
+        // curve, no sender, so it never reaches the classical / hybrid path.
+        #[cfg(feature = "post-quantum")]
+        if affinidi_messaging_didcomm::jwe::decrypt::jwe_alg(jwe_str).is_ok_and(|alg| {
+            alg == affinidi_messaging_didcomm::jwe::envelope::ALG_ANONCRYPT_HPKE_10_KE
+        }) {
+            let decrypted = self.open_hpke_10_ke(jwe_str, recipients).await?;
+            let plaintext = String::from_utf8(decrypted.plaintext).map_err(|e| {
+                ATMError::DidcommError("Decrypted payload is not valid UTF-8".into(), e.to_string())
+            })?;
+            // The JWE layer names no sender; `authenticated` stays false.
+            return Ok((
+                plaintext,
+                EncLayerKind::Anoncrypt,
+                None,
+                decrypted.recipient_kid,
+                true,
+            ));
+        }
+
         // Find a local secret matching one of the recipient KIDs
         let mut recipient_kid_str = String::new();
         let mut recipient_private: Option<PrivateKeyAgreement> = None;
@@ -483,6 +503,38 @@ impl SharedState {
             decrypted.recipient_kid,
             post_quantum,
         ))
+    }
+
+    /// Open an `HPKE-10-KE` envelope with the first listed recipient whose
+    /// `HPKE-10-KE` secret we hold. Every failure is one generic refusal.
+    #[cfg(feature = "post-quantum")]
+    async fn open_hpke_10_ke(
+        &self,
+        jwe_str: &str,
+        recipients: &[serde_json::Value],
+    ) -> Result<affinidi_messaging_didcomm::jwe::decrypt::DecryptedJwe, ATMError> {
+        let refuse = || {
+            ATMError::DidcommError(
+                "Couldn't unpack incoming message".into(),
+                "HPKE-10-KE envelope could not be opened".into(),
+            )
+        };
+        for recipient in recipients {
+            let Some(kid) = recipient["header"]["kid"].as_str() else {
+                continue;
+            };
+            let Some(secret) = self.tdk_common.secrets_resolver().get_secret(kid).await else {
+                continue;
+            };
+            let Ok(key) = secret.to_hpke_10_ke_key() else {
+                continue;
+            };
+            return affinidi_messaging_didcomm::jwe::decrypt::decrypt_hpke_10_ke(
+                jwe_str, kid, &key,
+            )
+            .map_err(|_| refuse());
+        }
+        Err(refuse())
     }
 
     /// The ML-KEM private key (768 or 1024) held for `pq_kid`, for a hybrid

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.9] - 2026-12-21
+
+Service accept profile for `HPKE-10-KE`, behind `post-quantum`
+
+- **Added: `PQ_HPKE_PROFILE` (`didcomm/v2;env=pq-hpke`), `advertises_pq_hpke` and
+  `recipient_hpke_10_ke_key`.** The recipient's `HPKE-10-KE` key, only when a
+  `DIDCommMessaging` service also lists the profile. The profile string is proposed, not yet
+  agreed. `select_hpke_10_ke_key` is unchanged and still checks no profile.
+- Behaviour: none for existing callers; a sender may emit `HPKE-10-KE` only to a recipient
+  that lists the profile.
+
 ## [0.6.8] - 2026-12-21
 
 Read an `HPKE-10-KE` key from a DID document, behind `post-quantum`
