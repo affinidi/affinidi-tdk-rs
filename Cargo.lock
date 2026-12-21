@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.4"
+version = "0.17.5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",

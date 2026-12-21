@@ -6,7 +6,8 @@ use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement};
 use affinidi_crypto::ml_kem::MlKem768PrivateKey;
 use affinidi_messaging_didcomm::DIDCommError;
 use affinidi_messaging_didcomm::jwe::decrypt::{
-    decrypt_bound, decrypt_bound_pq, decrypt_hpke_10_ke, jwe_alg,
+    decrypt_bound, decrypt_bound_pq, decrypt_hpke_10_ke, decrypt_hpke_10_ke_with_cek,
+    hpke_10_ke_unwrap_request, jwe_alg,
 };
 use affinidi_messaging_didcomm::jwe::encrypt::{self, PqRecipient};
 use affinidi_messaging_didcomm::jwe::envelope::{
@@ -14,6 +15,7 @@ use affinidi_messaging_didcomm::jwe::envelope::{
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 const BOB: &str = "did:example:bob#hpke";
 const CAROL: &str = "did:example:carol#hpke";
@@ -215,4 +217,114 @@ fn test_the_hybrid_envelope_still_works() {
     assert!(out.is_post_quantum());
     // And the HPKE decrypt refuses a hybrid JWE.
     assert!(decrypt_hpke_10_ke(&jwe, "did:example:bob#x", &PrivateKey::generate()).is_err());
+}
+
+fn unwrap_for(jwe: &str, kid: &str, key: &PrivateKey) -> Zeroizing<Vec<u8>> {
+    let req = hpke_10_ke_unwrap_request(jwe, kid).unwrap();
+    hpke_10_ke::unwrap_cek(&req.alg, &req.enc, &req.ek, &req.encrypted_key, key).unwrap()
+}
+
+#[test]
+fn test_split_round_trip_matches_one_step_decrypt() {
+    let (bob, carol) = (PrivateKey::generate(), PrivateKey::generate());
+    let jwe = encrypt::anoncrypt_hpke_10_ke(
+        b"split",
+        &[(BOB, &bob.public_key()), (CAROL, &carol.public_key())],
+    )
+    .unwrap();
+    for (kid, key) in [(BOB, &bob), (CAROL, &carol)] {
+        let req = hpke_10_ke_unwrap_request(&jwe, kid).unwrap();
+        assert_eq!(req.alg, ALG_ANONCRYPT_HPKE_10_KE);
+        assert_eq!(req.recipient_kid, kid);
+        let cek = unwrap_for(&jwe, kid, key);
+        let out = decrypt_hpke_10_ke_with_cek(&jwe, kid, cek).unwrap();
+        let direct = decrypt_hpke_10_ke(&jwe, kid, key).unwrap();
+        assert_eq!(out.plaintext, b"split");
+        assert_eq!(out.plaintext, direct.plaintext);
+        assert_eq!(out.recipient_kid, kid);
+        assert!(!out.authenticated && out.sender_kid.is_none());
+    }
+}
+
+#[test]
+fn test_split_wrong_cek_is_refused_like_tampered_ciphertext() {
+    let bob = PrivateKey::generate();
+    let jwe = pack(&bob);
+    let tampered = mutate(&jwe, |v| flip_b64(&mut v["ciphertext"]));
+    let cek = unwrap_for(&jwe, BOB, &bob);
+    let tampered_err = decrypt_hpke_10_ke_with_cek(&tampered, BOB, cek)
+        .err()
+        .expect("refused")
+        .to_string();
+    let wrong_err = decrypt_hpke_10_ke_with_cek(&jwe, BOB, Zeroizing::new(vec![9u8; 64]))
+        .err()
+        .expect("refused")
+        .to_string();
+    assert_eq!(wrong_err, tampered_err);
+    assert!(matches!(
+        decrypt_hpke_10_ke_with_cek(&jwe, BOB, Zeroizing::new(vec![9u8; 32])),
+        Err(DIDCommError::KeyWrap(_))
+    ));
+}
+
+#[test]
+fn test_split_request_refusals() {
+    let bob = PrivateKey::generate();
+    let jwe = pack(&bob);
+    assert!(matches!(
+        hpke_10_ke_unwrap_request(&jwe, CAROL),
+        Err(DIDCommError::InvalidMessage(_))
+    ));
+    let alg = mutate(&jwe, |v| {
+        let raw = Base64UrlUnpadded::decode_vec(v["protected"].as_str().unwrap()).unwrap();
+        let mut h: Value = serde_json::from_slice(&raw).unwrap();
+        h["alg"] = json!(ALG_ANONCRYPT_PQ);
+        v["protected"] = json!(Base64UrlUnpadded::encode_string(h.to_string().as_bytes()));
+    });
+    assert!(matches!(
+        hpke_10_ke_unwrap_request(&alg, BOB),
+        Err(DIDCommError::UnsupportedAlgorithm(_))
+    ));
+    let no_ek = mutate(&jwe, |v| {
+        v["recipients"][0]["header"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ek");
+    });
+    assert!(hpke_10_ke_unwrap_request(&no_ek, BOB).is_err());
+}
+
+#[test]
+fn test_split_request_debug_prints_lengths_only() {
+    let bob = PrivateKey::generate();
+    let jwe = pack(&bob);
+    let req = hpke_10_ke_unwrap_request(&jwe, BOB).unwrap();
+    let dbg = format!("{req:?}");
+    assert!(dbg.contains("ek_len") && dbg.contains("encrypted_key_len"));
+    assert!(!dbg.contains(&Base64UrlUnpadded::encode_string(&req.ek)));
+    assert!(!dbg.contains(&req.protected));
+}
+
+#[test]
+fn test_split_step_one_refuses_malformed_content_parts() {
+    let bob = PrivateKey::generate();
+    let jwe = pack(&bob);
+    let short_tag = mutate(&jwe, |v| {
+        v["tag"] = json!(Base64UrlUnpadded::encode_string(&[0u8; 31]));
+    });
+    assert!(matches!(
+        hpke_10_ke_unwrap_request(&short_tag, BOB),
+        Err(DIDCommError::InvalidMessage(_))
+    ));
+}
+
+#[test]
+fn test_split_step_two_refuses_unknown_recipient() {
+    let bob = PrivateKey::generate();
+    let jwe = pack(&bob);
+    let cek = unwrap_for(&jwe, BOB, &bob);
+    assert!(matches!(
+        decrypt_hpke_10_ke_with_cek(&jwe, CAROL, cek),
+        Err(DIDCommError::InvalidMessage(_))
+    ));
 }

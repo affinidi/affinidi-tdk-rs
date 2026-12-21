@@ -451,22 +451,118 @@ fn pq_unwrap(
     )))
 }
 
-/// Decrypt an `HPKE-10-KE` JWE (see [`jwe_alg`]) with the recipient's key.
-///
-/// Anonymous: `authenticated` is false and `sender_kid` is `None`. The returned
-/// header has an empty `apv` and a null `epk`, which this `alg` does not use.
-/// Refuses any other `alg` or `enc`, a recipient entry without `ek`, and a
-/// wrong key or tampered `ek` / `encrypted_key` with one generic key-wrap
-/// error.
+/// What a key holder needs to recover the CEK of one `HPKE-10-KE` recipient
+/// entry. Holds no private key and no CEK; `Debug` prints lengths only.
 #[cfg(feature = "post-quantum")]
-pub fn decrypt_hpke_10_ke(
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Hpke10KeUnwrapRequest {
+    /// Key-management `alg` (always `HPKE-10-KE`).
+    pub alg: String,
+    /// Content encryption `enc` (always `A256CBC-HS512`).
+    pub enc: String,
+    /// The protected header exactly as received (base64url).
+    pub protected: String,
+    /// The recipient key id the request is for.
+    pub recipient_kid: String,
+    /// The recipient's `ek` (HPKE encapsulated key), decoded.
+    pub ek: Vec<u8>,
+    /// The recipient's `encrypted_key` (the sealed CEK), decoded.
+    pub encrypted_key: Vec<u8>,
+}
+
+#[cfg(feature = "post-quantum")]
+impl std::fmt::Debug for Hpke10KeUnwrapRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            alg,
+            enc,
+            protected: _,
+            recipient_kid,
+            ek,
+            encrypted_key,
+        } = self;
+        f.debug_struct("Hpke10KeUnwrapRequest")
+            .field("alg", alg)
+            .field("enc", enc)
+            .field("recipient_kid", recipient_kid)
+            .field("ek_len", &ek.len())
+            .field("encrypted_key_len", &encrypted_key.len())
+            .finish()
+    }
+}
+
+/// Step 1 of a split `HPKE-10-KE` decrypt: validate the JWE and extract what
+/// the holder of `recipient_kid`'s private key needs to unwrap the CEK.
+///
+/// Refuses any other `alg` or `enc`, an unknown recipient, a recipient
+/// entry without `ek` and a malformed IV, ciphertext or tag, before any unwrap.
+/// Continue with [`decrypt_hpke_10_ke_with_cek`].
+#[cfg(feature = "post-quantum")]
+pub fn hpke_10_ke_unwrap_request(
     jwe_str: &str,
     recipient_kid: &str,
-    recipient_key: &affinidi_crypto::hpke_10_ke::PrivateKey,
-) -> Result<DecryptedJwe, DIDCommError> {
+) -> Result<Hpke10KeUnwrapRequest, DIDCommError> {
     let jwe: HybridJwe = serde_json::from_str(jwe_str)
         .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
     let header = HpkeProtectedHeader::from_base64url(&jwe.protected)?;
+    check_hpke_header(&header)?;
+
+    decode_content_parts(&jwe)?;
+    let recipient = require_recipient(&jwe, recipient_kid)?;
+    let ek = recipient.header.ek.as_deref().ok_or_else(|| {
+        DIDCommError::InvalidMessage("HPKE-10-KE recipient entry has no `ek`".into())
+    })?;
+    let ek = Base64UrlUnpadded::decode_vec(ek)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid `ek`: {e}")))?;
+    let encrypted_key = Base64UrlUnpadded::decode_vec(&recipient.encrypted_key)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid encrypted_key: {e}")))?;
+
+    Ok(Hpke10KeUnwrapRequest {
+        alg: header.alg,
+        enc: header.enc,
+        protected: jwe.protected,
+        recipient_kid: recipient_kid.to_string(),
+        ek,
+        encrypted_key,
+    })
+}
+
+/// IV, ciphertext and tag, length-checked.
+#[cfg(feature = "post-quantum")]
+type ContentParts = ([u8; 16], Vec<u8>, [u8; 32]);
+
+/// Decode the content parts of a JWE.
+#[cfg(feature = "post-quantum")]
+fn decode_content_parts(jwe: &HybridJwe) -> Result<ContentParts, DIDCommError> {
+    let iv: [u8; 16] = Base64UrlUnpadded::decode_vec(&jwe.iv)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid IV: {e}")))?
+        .try_into()
+        .map_err(|_| DIDCommError::InvalidMessage("IV must be 16 bytes".into()))?;
+    let ciphertext = Base64UrlUnpadded::decode_vec(&jwe.ciphertext)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid ciphertext: {e}")))?;
+    let tag: [u8; 32] = Base64UrlUnpadded::decode_vec(&jwe.tag)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid tag: {e}")))?
+        .try_into()
+        .map_err(|_| DIDCommError::InvalidMessage("tag must be 32 bytes".into()))?;
+    Ok((iv, ciphertext, tag))
+}
+
+#[cfg(feature = "post-quantum")]
+fn require_recipient<'a>(
+    jwe: &'a HybridJwe,
+    recipient_kid: &str,
+) -> Result<&'a HybridRecipient, DIDCommError> {
+    jwe.recipients
+        .iter()
+        .find(|r| r.header.kid == recipient_kid)
+        .ok_or_else(|| {
+            DIDCommError::InvalidMessage(format!("recipient {recipient_kid} not found in JWE"))
+        })
+}
+
+#[cfg(feature = "post-quantum")]
+fn check_hpke_header(header: &HpkeProtectedHeader) -> Result<(), DIDCommError> {
     if header.alg != ALG_ANONCRYPT_HPKE_10_KE {
         return Err(DIDCommError::UnsupportedAlgorithm(format!(
             "unsupported alg: {}",
@@ -479,43 +575,31 @@ pub fn decrypt_hpke_10_ke(
             header.enc
         )));
     }
+    Ok(())
+}
 
-    let iv: [u8; 16] = Base64UrlUnpadded::decode_vec(&jwe.iv)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid IV: {e}")))?
-        .try_into()
-        .map_err(|_| DIDCommError::InvalidMessage("IV must be 16 bytes".into()))?;
-    let ciphertext = Base64UrlUnpadded::decode_vec(&jwe.ciphertext)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid ciphertext: {e}")))?;
-    let tag: [u8; 32] = Base64UrlUnpadded::decode_vec(&jwe.tag)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid tag: {e}")))?
-        .try_into()
-        .map_err(|_| DIDCommError::InvalidMessage("tag must be 32 bytes".into()))?;
+/// Step 2 of a split `HPKE-10-KE` decrypt: decrypt the content with a CEK the
+/// caller recovered for `recipient_kid` (see [`hpke_10_ke_unwrap_request`]).
+///
+/// Refuses a CEK of the wrong size, and a wrong CEK or tampered content with
+/// the same error as a tampered ciphertext, and a `recipient_kid` that is not a
+/// recipient of the JWE. `recipient_kid` is otherwise only reported back.
+#[cfg(feature = "post-quantum")]
+pub fn decrypt_hpke_10_ke_with_cek(
+    jwe_str: &str,
+    recipient_kid: &str,
+    cek: Zeroizing<Vec<u8>>,
+) -> Result<DecryptedJwe, DIDCommError> {
+    let jwe: HybridJwe = serde_json::from_str(jwe_str)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
+    let header = HpkeProtectedHeader::from_base64url(&jwe.protected)?;
+    check_hpke_header(&header)?;
 
-    let recipient = jwe
-        .recipients
-        .iter()
-        .find(|r| r.header.kid == recipient_kid)
-        .ok_or_else(|| {
-            DIDCommError::InvalidMessage(format!("recipient {recipient_kid} not found in JWE"))
-        })?;
-    let ek = recipient.header.ek.as_deref().ok_or_else(|| {
-        DIDCommError::InvalidMessage("HPKE-10-KE recipient entry has no `ek`".into())
-    })?;
-    let ek = Base64UrlUnpadded::decode_vec(ek)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid `ek`: {e}")))?;
-    let encrypted_key = Base64UrlUnpadded::decode_vec(&recipient.encrypted_key)
-        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid encrypted_key: {e}")))?;
+    let (iv, ciphertext, tag) = decode_content_parts(&jwe)?;
+    require_recipient(&jwe, recipient_kid)?;
 
-    let cek_bytes = affinidi_crypto::hpke_10_ke::unwrap_cek(
-        &header.alg,
-        &header.enc,
-        &ek,
-        &encrypted_key,
-        recipient_key,
-    )?;
     let cek: Zeroizing<[u8; 64]> = Zeroizing::new(
-        cek_bytes
-            .as_slice()
+        cek.as_slice()
             .try_into()
             .map_err(|_| DIDCommError::KeyWrap("unwrapped CEK wrong size".into()))?,
     );
@@ -538,6 +622,31 @@ pub fn decrypt_hpke_10_ke(
         sender_kid: None,
         recipient_kid: recipient_kid.to_string(),
     })
+}
+
+/// Decrypt an `HPKE-10-KE` JWE (see [`jwe_alg`]) with the recipient's key.
+///
+/// Anonymous: `authenticated` is false and `sender_kid` is `None`. The returned
+/// header has an empty `apv` and a null `epk`, which this `alg` does not use.
+/// Refuses any other `alg` or `enc`, a recipient entry without `ek`, and a
+/// wrong key or tampered `ek` / `encrypted_key` with one generic key-wrap
+/// error. A local composition of [`hpke_10_ke_unwrap_request`],
+/// `affinidi_crypto::hpke_10_ke::unwrap_cek` and [`decrypt_hpke_10_ke_with_cek`].
+#[cfg(feature = "post-quantum")]
+pub fn decrypt_hpke_10_ke(
+    jwe_str: &str,
+    recipient_kid: &str,
+    recipient_key: &affinidi_crypto::hpke_10_ke::PrivateKey,
+) -> Result<DecryptedJwe, DIDCommError> {
+    let req = hpke_10_ke_unwrap_request(jwe_str, recipient_kid)?;
+    let cek = affinidi_crypto::hpke_10_ke::unwrap_cek(
+        &req.alg,
+        &req.enc,
+        &req.ek,
+        &req.encrypted_key,
+        recipient_key,
+    )?;
+    decrypt_hpke_10_ke_with_cek(jwe_str, recipient_kid, cek)
 }
 
 /// Copies a 256-bit KEK out of the derived bytes; both copies are wiped on
