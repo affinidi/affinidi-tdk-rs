@@ -1,5 +1,14 @@
 # Affinidi Encoding Changelog
 
+## [0.2.5] - 2026-12-20
+
+Added the ML-KEM-512 public-key multicodec constant
+
+- **Added: `ML_KEM_512_PUB` (`mlkem-512-pub`, 0x120b) and `ML_KEM_512_PUB_LEN`
+  (800 bytes, FIPS 203)**, beside the ML-KEM-768 and ML-KEM-1024 constants. Like
+  them it is a plain constant, not a `Codec` variant, so it decodes as
+  `Codec::Unknown(0x120b)`; no existing behaviour changes.
+
 ## [0.2.4] - 2026-12-14
 
 did:key per-key-type header and `#vm` fragment (w3c-ccg/did-key-spec#78)

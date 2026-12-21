@@ -143,6 +143,15 @@ fn expand_verification_method(
     // so it is re-encoded in the key type's own header first.
     let (codec, key_bytes) = affinidi_encoding::decode_multikey_with_codec(key_multibase)
         .map_err(|e| DocumentError::KeyExpansionError(format!("Invalid multibase key: {e}")))?;
+    // A key-encapsulation key (ML-KEM, MLKEM768-X25519) of a did:peer:2 has
+    // no did:key form to expand through: did:key refuses these codecs. It is
+    // already in the shape a consumer reads (a `Multikey` with
+    // `publicKeyMultibase`, as `key_negotiation::select_ml_kem_key` expects),
+    // so it is kept as it is. Without this every did:peer:2 carrying one
+    // failed to resolve through `PeerResolver`.
+    if crate::did_method::parse::kem_public_key_len(codec).is_some() {
+        return Ok(vm.clone());
+    }
     let did_key_string = affinidi_encoding::did_key::encode(codec, &key_bytes);
     let did_key: DID = did_key_string.parse().map_err(|e| {
         DocumentError::KeyExpansionError(format!("Failed to parse as did:key: {e}"))
@@ -407,6 +416,32 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// A did:peer:2's key-encapsulation keys survive expansion unchanged,
+    /// beside the classical keys that expand through did:key.
+    #[test]
+    fn expand_peer_keys_keeps_kem_keys() {
+        use crate::DID;
+        for (codec, len) in [
+            (affinidi_encoding::ML_KEM_512_PUB, 800),
+            (affinidi_encoding::ML_KEM_768_PUB, 1184),
+            (affinidi_encoding::ML_KEM_1024_PUB, 1568),
+            (crate::posture::MLKEM768_X25519_PUB, 1216),
+        ] {
+            let kem = affinidi_encoding::encode_multikey(codec, &vec![4u8; len]);
+            let did: DID = format!(
+                "did:peer:2.Vz6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc.E{kem}"
+            )
+            .parse()
+            .unwrap();
+            let doc = did.resolve().unwrap();
+            let expanded = doc.expand_peer_keys().unwrap();
+            assert_eq!(expanded.verification_method.len(), 3);
+            let kem_vm = &expanded.verification_method[2];
+            assert_eq!(kem_vm, &doc.verification_method[2], "codec 0x{codec:x}");
+            assert_eq!(kem_vm.property_set["publicKeyMultibase"], kem.as_str());
+        }
     }
 
     #[test]

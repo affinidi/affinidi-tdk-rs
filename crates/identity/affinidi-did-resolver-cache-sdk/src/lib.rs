@@ -1608,18 +1608,99 @@ mod tests {
         }
     }
 
+    /// A post-quantum client's did:peer:2 (Ed25519 `V`, X25519 `E`, an
+    /// ML-KEM-1024 `E` key and a DIDComm service) resolves through a client
+    /// on the default configuration, with both key-agreement keys, and so
+    /// does the same DID with an ML-DSA-65 signing key added. The mediator
+    /// has no setting for the size limit, so the default is what it runs.
+    #[tokio::test]
+    async fn a_pq_client_did_peer_2_resolves_under_the_default_size_limit() {
+        let client = basic_local_client().await;
+        let x25519 = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+        let ed25519 = "z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
+        let service = "SeyJ0IjoiZG0iLCJzIjp7InVyaSI6Imh0dHBzOi8vbWVkaWF0b3IuZXhhbXBsZS5jb20vZGlkY29tbSIsImEiOlsiZGlkY29tbS92MjtlbnY9cHEtaHlicmlkIiwiZGlkY29tbS92MiJdfX0";
+        let ml_kem =
+            affinidi_encoding::encode_multikey(affinidi_encoding::ML_KEM_1024_PUB, &[4u8; 1568]);
+        let did = format!("did:peer:2.V{ed25519}.E{x25519}.E{ml_kem}.{service}");
+        assert!(did.len() > 1000, "{} bytes", did.len());
+        let doc = client.resolve(&did).await.unwrap().doc;
+        assert_eq!(doc.verification_method.len(), 3);
+        assert_eq!(doc.authentication.len(), 1);
+        assert_eq!(doc.key_agreement.len(), 2);
+        assert_eq!(doc.service.len(), 1);
+
+        #[cfg(feature = "ml-dsa")]
+        {
+            let ml_dsa =
+                affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_65_PUB, &[3u8; 1952]);
+            let did = format!("did:peer:2.V{ed25519}.V{ml_dsa}.E{x25519}.E{ml_kem}.{service}");
+            let doc = client.resolve(&did).await.unwrap().doc;
+            assert_eq!(doc.verification_method.len(), 4);
+            assert_eq!(doc.authentication.len(), 2);
+            assert_eq!(doc.key_agreement.len(), 2);
+        }
+
+        // Two ML-KEM-1024 keys: refused by the guard as oversized.
+        let did = format!("did:peer:2.V{ed25519}.E{ml_kem}.E{ml_kem}");
+        let err = client.resolve(&did).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "got: {err}");
+
+        // An ML-KEM-1024-shaped key under `V` counts in full.
+        let did = format!("did:peer:2.V{ml_kem}.E{x25519}");
+        let err = client.resolve(&did).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds the limit"), "got: {err}");
+    }
+
     /// The largest document the guard admits for local resolution, at the
-    /// defaults: a did:peer:2 of one ML-DSA-87 `V` key and ten classical `V`
-    /// keys (each `V` key is two references, each repeating the whole DID).
-    /// `with_cache_max_bytes` documents this bound; 0.10.3 admitted about
-    /// 1.8 MB.
+    /// defaults: a did:peer:2 of one ML-DSA-87 `V` key, one ML-KEM-1024 `E`
+    /// key and nine classical `V` keys (each `V` key is two references, each
+    /// repeating the whole DID). `with_cache_max_bytes` documents this bound;
+    /// 0.10.3 admitted about 1.8 MB.
     #[cfg(feature = "ml-dsa")]
     #[tokio::test]
     async fn the_largest_admitted_document_is_bounded() {
         let client = basic_local_client().await;
         let ml_dsa =
             affinidi_encoding::encode_multikey(affinidi_encoding::ML_DSA_87_PUB, &[5u8; 2592]);
+        let ml_kem =
+            affinidi_encoding::encode_multikey(affinidi_encoding::ML_KEM_1024_PUB, &[5u8; 1568]);
         let ed25519 = "Vz6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
+        let mut parts = vec![format!("V{ml_dsa}"), format!("E{ml_kem}")];
+        parts.extend((0..9).map(|_| ed25519.to_string()));
+        let did = format!("did:peer:2.{}", parts.join("."));
+        let size = document_size(&client.resolve(&did).await.unwrap().doc);
+        // `MIN_CACHE_MAX_BYTES` is sized so this document fits.
+        assert!(size < config::MIN_CACHE_MAX_BYTES, "{size} bytes");
+
+        // The same with the counted budget filled to the byte: one classical
+        // key traded for a service whose endpoint pads the DID to the cap.
+        let counted = |did: &str| did.len() - ml_dsa.len() - ml_kem.len();
+        let service = |pad: usize| {
+            let json = format!(
+                r#"{{"t":"dm","s":{{"uri":"https://{}"}}}}"#,
+                "a".repeat(pad)
+            );
+            format!(
+                "S{}",
+                &affinidi_encoding::encode_base64url(json.as_bytes())[1..]
+            )
+        };
+        let padded = |pad: usize| {
+            let mut parts = vec![format!("V{ml_dsa}"), format!("E{ml_kem}")];
+            parts.extend((0..8).map(|_| ed25519.to_string()));
+            parts.push(service(pad));
+            format!("did:peer:2.{}", parts.join("."))
+        };
+        let pad = (0..1000)
+            .rev()
+            .find(|pad| counted(&padded(*pad)) <= 1000)
+            .unwrap();
+        let did = padded(pad);
+        assert!(counted(&did) > 995, "{} counted bytes", counted(&did));
+        let size = document_size(&client.resolve(&did).await.unwrap().doc);
+        assert!(size < config::MIN_CACHE_MAX_BYTES, "{size} bytes");
+
+        // The ML-DSA-only form, as before the KEM allowance.
         let mut parts = vec![format!("V{ml_dsa}")];
         parts.extend((0..10).map(|_| ed25519.to_string()));
         let did = format!("did:peer:2.{}", parts.join("."));
@@ -1835,7 +1916,10 @@ mod tests {
             .build();
         let mut client = DIDCacheClient::new(config).await.unwrap();
         client
-            .add_did_document("did:example:big", doc_for(0, 300 * 1024))
+            .add_did_document(
+                "did:example:big",
+                doc_for(0, config::MIN_CACHE_MAX_BYTES as usize + 1024),
+            )
             .await;
         client.cache.run_pending_tasks().await;
         assert_eq!(client.cache.entry_count(), 0);

@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.23.1",
  "bs58",

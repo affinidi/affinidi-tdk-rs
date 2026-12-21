@@ -23,6 +23,85 @@ fn decode_public_multikey(key: &str, what: &str) -> Result<(Codec, Vec<u8>), DID
     Ok((codec, key_bytes))
 }
 
+/// The fixed public-key length of each key-encapsulation key a did:peer:2 may
+/// carry, by multicodec, or `None` for any other codec.
+///
+/// These keys have no `Codec` variant: `Codec` is exhaustive, so adding one
+/// would be a breaking change to affinidi-encoding (ADR 0003), and they
+/// decode as `Codec::Unknown`, which `Codec::is_public` does not count. They
+/// are recognised here by their raw code instead, so that a did:peer:2 can
+/// publish the ML-KEM key the hybrid post-quantum DIDComm envelope
+/// encapsulates to, or the `MLKEM768-X25519` key TSP seals to.
+///
+/// Each length is fixed, and none gives a multikey of an ML-DSA multikey's
+/// length, which the DID size guard of affinidi-did-resolver-cache-sdk relies
+/// on (`kem_multikeys_are_not_ml_dsa_sized` checks it).
+pub(crate) fn kem_public_key_len(code: u64) -> Option<usize> {
+    match code {
+        affinidi_encoding::ML_KEM_512_PUB => Some(affinidi_encoding::ML_KEM_512_PUB_LEN),
+        affinidi_encoding::ML_KEM_768_PUB => Some(affinidi_encoding::ML_KEM_768_PUB_LEN),
+        affinidi_encoding::ML_KEM_1024_PUB => Some(affinidi_encoding::ML_KEM_1024_PUB_LEN),
+        crate::posture::MLKEM768_X25519_PUB => Some(crate::posture::MLKEM768_X25519_PUB_LEN),
+        _ => None,
+    }
+}
+
+/// Check one key entry of a did:peer:2: a public key of its codec's length,
+/// whose kind fits its purpose.
+fn check_peer_2_key(key_data: &str, purpose: PeerPurpose) -> Result<(), DIDError> {
+    let (codec, key_bytes) = affinidi_encoding::decode_multikey_checked(key_data)
+        .map_err(|e| DIDError::InvalidMethodSpecificId(format!("invalid did:peer:2 key: {e}")))?;
+
+    // A key-encapsulation key can only agree keys: under any purpose but `E`
+    // it would be offered as a key that signs or authenticates.
+    if let Some(expected) = kem_public_key_len(codec.to_u64()) {
+        if purpose != PeerPurpose::Encryption {
+            return Err(DIDError::InvalidMethodSpecificId(format!(
+                "did:peer:2 key is a key-encapsulation (encryption-only) key (codec 0x{:x}) \
+                 under purpose '{}'; it is allowed only under 'E'",
+                codec.to_u64(),
+                purpose.to_char()
+            )));
+        }
+        // `decode_multikey_checked` checks lengths only for `Codec` variants,
+        // so the length of these is checked here.
+        if key_bytes.len() != expected {
+            return Err(DIDError::InvalidMethodSpecificId(format!(
+                "invalid did:peer:2 key: codec 0x{:x} needs a {expected}-byte key, got {}",
+                codec.to_u64(),
+                key_bytes.len()
+            )));
+        }
+        return Ok(());
+    }
+
+    // Otherwise the same rule as numalgo 0 and did:key: a public key of its
+    // codec's length (checked by `decode_multikey_checked`).
+    if !codec.is_public() {
+        return Err(DIDError::InvalidMethodSpecificId(format!(
+            "unsupported did:peer:2 codec: 0x{:x}",
+            codec.to_u64()
+        )));
+    }
+    // A signature-only key cannot be a key-agreement key: an ML-DSA key
+    // under `E` would put a key no sender can encrypt to in `keyAgreement`,
+    // where a DIDComm sender would select it. Checked here, on the decode
+    // parsing already does, rather than by decoding again at resolution.
+    if purpose == PeerPurpose::Encryption
+        && matches!(
+            codec,
+            Codec::MlDsa44Pub | Codec::MlDsa65Pub | Codec::MlDsa87Pub
+        )
+    {
+        return Err(DIDError::InvalidMethodSpecificId(format!(
+            "did:peer:2 key is an ML-DSA (signature-only) key (codec 0x{:x}) \
+             under purpose 'E' (key agreement)",
+            codec.to_u64()
+        )));
+    }
+    Ok(())
+}
+
 fn parse_key(identifier: &str) -> Result<DIDMethod, DIDError> {
     let (codec, key_bytes) = decode_public_multikey(identifier, "did:key")?;
     // did:key pins the multibase header to the key type (`u` for ML-DSA and
@@ -91,27 +170,7 @@ fn parse_peer(identifier: &str) -> Result<DIDMethod, DIDError> {
                             "did:peer:2 key entry has no key data".into(),
                         ));
                     }
-                    // The same rule as numalgo 0 and did:key: a public key
-                    // of its codec's length.
-                    let (codec, _) = decode_public_multikey(key_data, "did:peer:2")?;
-                    // A signature-only key cannot be a key-agreement key: an
-                    // ML-DSA key under `E` would put a key no sender can
-                    // encrypt to in `keyAgreement`, where a DIDComm sender
-                    // would select it. Checked here, on the decode parsing
-                    // already does, rather than by decoding again at
-                    // resolution.
-                    if purpose == PeerPurpose::Encryption
-                        && matches!(
-                            codec,
-                            Codec::MlDsa44Pub | Codec::MlDsa65Pub | Codec::MlDsa87Pub
-                        )
-                    {
-                        return Err(DIDError::InvalidMethodSpecificId(format!(
-                            "did:peer:2 key is an ML-DSA (signature-only) key (codec 0x{:x}) \
-                             under purpose 'E' (key agreement)",
-                            codec.to_u64()
-                        )));
-                    }
+                    check_peer_2_key(key_data, purpose)?;
                 }
             }
         }

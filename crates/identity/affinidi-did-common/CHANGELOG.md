@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.6.7] - 2026-12-20
+
+did:peer:2 carries and resolves ML-KEM and MLKEM768-X25519 key-agreement keys
+
+- **Changed (behaviour): a did:peer:2 may carry a key-encapsulation public key under
+  purpose `E`**: ML-KEM-512 (0x120b), ML-KEM-768 (0x120c), ML-KEM-1024 (0x120d) and the
+  TSP `MLKEM768-X25519` key (provisional 0x300000). Each must have its fixed FIPS 203 /
+  TSP length (800, 1184, 1568, 1216 bytes). Parsing used to refuse them with
+  `unsupported did:peer:2 codec`, so a post-quantum client could not mint a did:peer
+  identity with an ML-KEM key. They resolve as a `Multikey` with `publicKeyMultibase`
+  under `keyAgreement`, the shape `key_negotiation::select_ml_kem_key` reads.
+- **Fixed: `DocumentExt::expand_peer_keys` keeps such a key as it is.** It expanded every
+  key through its did:key form, which refuses key-encapsulation codecs, so a did:peer:2
+  carrying one failed to resolve through affinidi-did-resolver-traits' `PeerResolver`
+  (and so through affinidi-did-resolver-cache-sdk) with `Key expansion error`.
+- Such a key under any other purpose (`V`, `A`, `D`, `I`) is refused: it cannot sign.
+  did:key and did:peer:0 still refuse key-encapsulation keys.
+- **Fixed: a did:peer:2 service's abbreviated `a` (accept) and `r` (routing keys) were
+  dropped on resolution.** The abbreviated endpoint deserialized as the long form, which
+  ignored them; they now appear as `accept` and `routing_keys` in the resolved service
+  endpoint. A did:peer:2 can therefore advertise `didcomm/v2;env=pq-hybrid`. Consumers
+  that read routing keys from resolved did:peer:2 services now see the ones the DID lists.
+- **Added: bounds on did:peer:2 services.** A service is refused on decode when it has more
+  than `MAX_SERVICE_LIST_ENTRIES` (32) endpoints, or an endpoint's `accept` or
+  `routing_keys` list has more than 32 entries or an entry longer than
+  `MAX_SERVICE_LIST_ENTRY_LEN` (16,384 bytes). A did:peer:2 is self-asserted, so these
+  stop one DID handing a consumer an arbitrarily long list.
+- Requires affinidi-encoding 0.2.5 (`ML_KEM_512_PUB`).
+
 ## [0.6.6] - 2026-12-16
 
 `crypto_posture(&Document)`: one reading of a DID document's cryptographic posture (classical, hybrid or pq)

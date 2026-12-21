@@ -1,5 +1,30 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.4] - 2026-12-20
+
+A post-quantum client's did:peer:2 with an ML-KEM key-agreement key passes the default size guard
+
+- **Changed (behaviour): the DID size guard leaves one key-encapsulation key per
+  `did:peer:2` uncounted**, beside the one ML-DSA key it already allowed: the first
+  key under purpose `E` whose base58btc multikey has an ML-KEM-512, -768, -1024 or
+  `MLKEM768-X25519` length (1097, 1621, 2145 or 1667 characters). affinidi-did-common
+  0.6.7 lets a did:peer:2 carry these keys, but an ML-KEM-1024 multikey alone exceeds
+  the default `max_did_size_in_bytes` of 1000, so every consumer on the defaults
+  (the messaging mediator has no setting for it) refused a post-quantum client's
+  did:peer:2. A second KEM-shaped key, or one under any other purpose, counts in full,
+  so one DID still cannot carry unbounded uncounted bytes. The allowance is not behind
+  a feature: a KEM key needs no crypto to resolve. The guard now admits a did:peer:2
+  of up to `max_did_size_in_bytes` + 3544 + 2145 bytes (with `ml-dsa`; + 2145
+  without); the overall bound, `max_did_size_in_bytes` + 7088 for an ML-DSA did:key,
+  is unchanged with `ml-dsa`, and is + 2145 (was + 0) without it. Only DIDs that were
+  refused before are affected.
+- **Changed: `config::MIN_CACHE_MAX_BYTES` is 384 KiB (was 256 KiB).** The largest
+  document the guard now admits (one ML-DSA-87 key, one ML-KEM-1024 key and nine
+  classical keys) is about 280 KB; a byte budget below the floor is raised to it at
+  `build()`. Budgets at or above 384 KiB, including the 32 MiB default, are unchanged.
+- Requires affinidi-did-common 0.6.7, whose `expand_peer_keys` now keeps a KEM key
+  as it is; without that such a did:peer:2 failed to resolve with `Key expansion error`.
+
 ## [0.11.3] - 2026-12-15
 
 Moves to didwebvh-rs 0.11 and did-scid 0.9, neither of which crosses this crate's public API. did:webvh resolution now refuses a log whose `parameters.method` is unknown (it was read as `did:webvh:1.0`) and verifies every proof of a proof set (didwebvh-rs 0.11). No source change.

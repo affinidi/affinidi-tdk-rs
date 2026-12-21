@@ -31,11 +31,12 @@ use wasm_bindgen::prelude::*;
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The smallest byte budget of the document cache: room for the largest
-/// document the default size guard admits (about 190 KB, a `did:peer:2` of one
-/// ML-DSA-87 key and ten classical keys), so one of any locally resolved
-/// document fits. A smaller budget is raised to this at
-/// [`DIDCacheConfigBuilder::build`].
-pub const MIN_CACHE_MAX_BYTES: u64 = 256 * 1024;
+/// document the default size guard admits (about 280 KB, a `did:peer:2` of one
+/// ML-DSA-87 key, one ML-KEM-1024 key and nine classical keys), so one of any
+/// locally resolved document fits. A smaller budget is raised to this at
+/// [`DIDCacheConfigBuilder::build`]. 256 KiB until 0.11.4, which admits the
+/// ML-KEM key.
+pub const MIN_CACHE_MAX_BYTES: u64 = 384 * 1024;
 
 /// Configuration for the DID Cache client.
 ///
@@ -165,14 +166,15 @@ impl DIDCacheConfigBuilder {
     /// tracks its heap size within a small factor. After the size guard
     /// ([`with_max_did_size_in_bytes`](Self::with_max_did_size_in_bytes) at
     /// its default of 1000, and `max_did_parts` 12) the largest locally
-    /// resolved document is a `did:peer:2` of one ML-DSA-87 key and ten
-    /// classical keys, about 190 KB serialised; a classical `did:key` is about
-    /// 1 KB and an ML-DSA-87 `did:key` about 46 KB. A document larger than the
-    /// whole budget is returned but not cached.
+    /// resolved document is a `did:peer:2` of one ML-DSA-87 key, one
+    /// ML-KEM-1024 key and nine classical keys, about 280 KB serialised; a
+    /// classical `did:key` is about 1 KB and an ML-DSA-87 `did:key` about
+    /// 46 KB. A document larger than the whole budget is returned but not
+    /// cached.
     ///
     /// This is the operator's memory budget, so there is no maximum: set it to
     /// what the host can spare. A budget below [`MIN_CACHE_MAX_BYTES`]
-    /// (256 KiB) is raised to it at [`build`](Self::build), so the largest
+    /// (384 KiB) is raised to it at [`build`](Self::build), so the largest
     /// admitted document still fits; `0` therefore does not mean "unbounded".
     ///
     /// Default: 32 MiB ([`DEFAULT_CACHE_MAX_BYTES`])

@@ -53,7 +53,7 @@ pub const TSP_ENCRYPTION_KEY_MEMBER: &str = "encryptionKey";
 /// Appendix A vectors use. Expect it to move when a public code is registered.
 pub const MLKEM768_X25519_PUB: u64 = 0x300000;
 
-const MLKEM768_X25519_PUB_LEN: usize = 1216;
+pub(crate) const MLKEM768_X25519_PUB_LEN: usize = 1216;
 const ML_DSA_44_PUB_LEN: usize = 1312;
 const ML_DSA_65_PUB_LEN: usize = 1952;
 const ML_DSA_87_PUB_LEN: usize = 2592;
