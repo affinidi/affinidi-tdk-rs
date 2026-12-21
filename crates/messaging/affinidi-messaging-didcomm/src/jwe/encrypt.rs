@@ -388,6 +388,66 @@ fn encrypt_pq<K: affinidi_crypto::ml_kem::MlKemPublic>(
     serde_json::to_string(&jwe).map_err(|e| DIDCommError::Serialization(format!("JWE: {e}")))
 }
 
+/// Encrypt for one or more recipients with `HPKE-10-KE` anoncrypt: the CEK is
+/// sealed to each recipient's MLKEM1024-P384 public key
+/// (not claimed CNSA 2.0 compliant, see [`ALG_ANONCRYPT_HPKE_10_KE`]), with the HPKE encapsulated key as the per-recipient `ek`.
+///
+/// Not part of DIDComm v2.1. Anonymous only: no sender key is needed or bound.
+#[cfg(feature = "post-quantum")]
+pub fn anoncrypt_hpke_10_ke(
+    plaintext: &[u8],
+    recipients: &[(&str, &affinidi_crypto::hpke_10_ke::PublicKey)], // (kid, public_key)
+) -> Result<String, DIDCommError> {
+    use affinidi_crypto::hpke_10_ke;
+
+    if recipients.is_empty() {
+        return Err(DIDCommError::InvalidMessage("no recipients".into()));
+    }
+    if recipients.iter().any(|(kid, _)| kid.is_empty()) {
+        return Err(DIDCommError::InvalidMessage(
+            "recipient KID must not be empty".into(),
+        ));
+    }
+
+    let cek = Zeroizing::new(content_encryption::generate_cek());
+    let iv = content_encryption::generate_iv();
+
+    let protected_header = HpkeProtectedHeader {
+        typ: Some("application/didcomm-encrypted+json".into()),
+        alg: ALG_ANONCRYPT_HPKE_10_KE.into(),
+        enc: CONTENT_ENC.into(),
+    };
+    let protected_str = serde_json::to_string(&protected_header)
+        .map_err(|e| DIDCommError::Serialization(format!("protected header: {e}")))?;
+    let protected_b64 = Base64UrlUnpadded::encode_string(protected_str.as_bytes());
+
+    let (ciphertext, tag) =
+        content_encryption::encrypt(plaintext, &cek, &iv, protected_b64.as_bytes())?;
+
+    let mut jwe_recipients = Vec::with_capacity(recipients.len());
+    for (kid, recipient_pub) in recipients {
+        let sealed = hpke_10_ke::seal_cek(CONTENT_ENC, cek.as_slice(), recipient_pub)?;
+        jwe_recipients.push(HybridRecipient {
+            header: HybridRecipientHeader {
+                kid: kid.to_string(),
+                pq_kid: None,
+                ek: Some(Base64UrlUnpadded::encode_string(&sealed.ek)),
+            },
+            encrypted_key: Base64UrlUnpadded::encode_string(&sealed.encrypted_key),
+        });
+    }
+
+    let jwe = HybridJwe {
+        protected: protected_b64,
+        recipients: jwe_recipients,
+        iv: Base64UrlUnpadded::encode_string(&iv),
+        ciphertext: Base64UrlUnpadded::encode_string(&ciphertext),
+        tag: Base64UrlUnpadded::encode_string(&tag),
+    };
+
+    serde_json::to_string(&jwe).map_err(|e| DIDCommError::Serialization(format!("JWE: {e}")))
+}
+
 /// Test-only sender-side `ECDH-1PU+A256KW` KEK, written out by hand. With
 /// `length_prefixed_tag = false` it reproduces the pre-#322 KEK, which fed
 /// the cc_tag into the Concat KDF without its 32-bit length prefix. It lives

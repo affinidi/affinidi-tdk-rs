@@ -20,6 +20,8 @@
 
 use affinidi_crypto::jose::key_agreement::{Curve, PublicKeyAgreement};
 
+#[cfg(feature = "post-quantum")]
+use crate::verification_method::VerificationMethod;
 use crate::{Document, DocumentExt, verification_method::VerificationRelationship};
 
 /// Default curve preference, most-preferred first.
@@ -290,16 +292,7 @@ pub fn select_ml_kem_key<'a>(
     set: affinidi_crypto::ml_kem::ParameterSet,
 ) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKemPublicKey)> {
     recipient_ka_kids.iter().copied().find_map(|kid| {
-        let vm = doc
-            .key_agreement
-            .iter()
-            .find_map(|ka| match ka {
-                VerificationRelationship::VerificationMethod(vm) if vm.id.as_str() == kid => {
-                    Some(vm.as_ref())
-                }
-                _ => None,
-            })
-            .or_else(|| doc.get_verification_method(kid))?;
+        let vm = key_agreement_vm(doc, kid)?;
         let (codec, bytes) = vm.decode_public_key().ok()?;
         if codec != set.public_codec() {
             return None;
@@ -308,6 +301,47 @@ pub fn select_ml_kem_key<'a>(
             .ok()
             .map(|pk| (kid, pk))
     })
+}
+
+/// The first `keyAgreement` key in `recipient_ka_kids` (document order) that
+/// is a JOSE `HPKE-10-KE` public key: a verification method whose
+/// `publicKeyJwk` is `{kty: AKP, alg: HPKE-10-KE, pub}`, decoded and
+/// validated. Keys that fail to decode or validate, or whose JWK carries
+/// `priv`, are skipped.
+///
+/// Unlike [`recipient_ml_kem_key`] this does not look for a service accept
+/// profile: none is defined for `HPKE-10-KE`.
+#[cfg(feature = "post-quantum")]
+pub fn select_hpke_10_ke_key<'a>(
+    doc: &Document,
+    recipient_ka_kids: &[&'a str],
+) -> Option<(&'a str, affinidi_crypto::hpke_10_ke::PublicKey)> {
+    recipient_ka_kids.iter().copied().find_map(|kid| {
+        let vm = key_agreement_vm(doc, kid)?;
+        let jwk: affinidi_crypto::JWK =
+            serde_json::from_value(vm.property_set.get("publicKeyJwk")?.clone()).ok()?;
+        let affinidi_crypto::Params::AKP(params) = &jwk.params else {
+            return None;
+        };
+        affinidi_crypto::hpke_10_ke::decode_public_akp(params)
+            .ok()
+            .map(|key| (kid, key.public_key))
+    })
+}
+
+/// The verification method `kid` names, embedded in `keyAgreement` or listed
+/// in `verificationMethod`.
+#[cfg(feature = "post-quantum")]
+fn key_agreement_vm<'d>(doc: &'d Document, kid: &str) -> Option<&'d VerificationMethod> {
+    doc.key_agreement
+        .iter()
+        .find_map(|ka| match ka {
+            VerificationRelationship::VerificationMethod(vm) if vm.id.as_str() == kid => {
+                Some(vm.as_ref())
+            }
+            _ => None,
+        })
+        .or_else(|| doc.get_verification_method(kid))
 }
 
 /// The recipient's ML-KEM-768 key, if and only if its DID document opts in
@@ -684,6 +718,60 @@ mod tests {
             // No profile: classical.
             let no_profile = doc_with(vec![mlkem1024_vm(PQ1024, &k1024)], &["didcomm/v2"]);
             assert!(recipient_ml_kem_key(&no_profile, &[PQ1024]).is_none());
+        }
+
+        fn hpke_vm(kid: &str, jwk: &affinidi_crypto::JWK) -> Value {
+            json!({
+                "id": kid,
+                "type": "JsonWebKey",
+                "controller": "did:web:example",
+                "publicKeyJwk": jwk,
+            })
+        }
+
+        #[test]
+        fn selects_an_hpke_10_ke_jwk_key() {
+            use affinidi_crypto::hpke_10_ke::{PrivateKey, private_jwk, public_jwk};
+            const H: &str = "did:web:example#hpke";
+            let key = PrivateKey::generate();
+            let d = doc_with(
+                vec![
+                    ka_vm(X, Curve::X25519),
+                    hpke_vm(H, &public_jwk(&key.public_key())),
+                ],
+                &["didcomm/v2"],
+            );
+            let (kid, pk) = select_hpke_10_ke_key(&d, &[X, H]).unwrap();
+            assert_eq!((kid, pk), (H, key.public_key()));
+
+            // A document must not publish the private seed.
+            let with_priv = doc_with(vec![hpke_vm(H, &private_jwk(&key))], &["didcomm/v2"]);
+            assert!(select_hpke_10_ke_key(&with_priv, &[H]).is_none());
+            // A wrong-length `pub` is skipped.
+            let mut bad = serde_json::to_value(public_jwk(&key.public_key())).unwrap();
+            bad["pub"] = json!("AAAA");
+            let bad = doc_with(
+                vec![
+                    json!({"id": H, "type": "JsonWebKey", "controller": "did:web:example",
+                    "publicKeyJwk": bad}),
+                ],
+                &["didcomm/v2"],
+            );
+            assert!(select_hpke_10_ke_key(&bad, &[H]).is_none());
+
+            // An ML-DSA AKP key in keyAgreement is skipped, the HPKE key after it chosen.
+            const M: &str = "did:web:example#mldsa";
+            let ml_dsa = json!({
+                "id": M, "type": "JsonWebKey", "controller": "did:web:example",
+                "publicKeyJwk": {"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"},
+            });
+            let d = doc_with(
+                vec![ml_dsa, hpke_vm(H, &public_jwk(&key.public_key()))],
+                &["didcomm/v2"],
+            );
+            assert!(select_hpke_10_ke_key(&d, &[M]).is_none());
+            let (kid, _) = select_hpke_10_ke_key(&d, &[M, H]).unwrap();
+            assert_eq!(kid, H);
         }
 
         fn mlkem_vm(kid: &str, bytes: &[u8]) -> Value {

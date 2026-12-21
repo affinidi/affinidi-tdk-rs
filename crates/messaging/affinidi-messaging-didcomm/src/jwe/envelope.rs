@@ -31,6 +31,17 @@ pub const ALG_AUTHCRYPT_PQ_1024: &str = "ECDH-1PU+MLKEM1024+A256KW";
 /// JOSE `alg` for hybrid post-quantum anoncrypt with ML-KEM-1024.
 pub const ALG_ANONCRYPT_PQ_1024: &str = "ECDH-ES+MLKEM1024+A256KW";
 
+/// JOSE `alg` for HPKE anoncrypt with MLKEM1024-P384, SHAKE256 and AES-256-GCM
+/// (`draft-ietf-jose-hpke-pq`, Table 3). Anonymous only; an Affinidi extension to
+/// DIDComm v2.1, beside the hybrid algs above. ML-KEM-1024 is the CNSA 2.0
+/// parameter set; the P-384 half and SHAKE256 KDF are not, so the suite is not
+/// claimed CNSA 2.0 compliant.
+pub const ALG_ANONCRYPT_HPKE_10_KE: &str = "HPKE-10-KE";
+
+/// The content encryption algorithm of the `HPKE-10-KE` path.
+#[cfg(feature = "post-quantum")]
+pub(crate) const CONTENT_ENC: &str = "A256CBC-HS512";
+
 /// Whether `alg` is one of the hybrid post-quantum key-management algorithms.
 pub fn is_post_quantum_alg(alg: &str) -> bool {
     pq_alg_is_authcrypt(alg).is_some()
@@ -132,6 +143,29 @@ impl ProtectedHeader {
     }
 }
 
+/// The protected header of an `HPKE-10-KE` JWE: no `epk` or `apv`, since the
+/// per-recipient `ek` carries the encapsulated key and HPKE the context.
+#[cfg(feature = "post-quantum")]
+#[derive(Serialize, Deserialize, Debug)]
+pub(crate) struct HpkeProtectedHeader {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
+    pub alg: String,
+    pub enc: String,
+}
+
+#[cfg(feature = "post-quantum")]
+impl HpkeProtectedHeader {
+    pub(crate) fn from_base64url(protected: &str) -> Result<Self, DIDCommError> {
+        let bytes = Base64UrlUnpadded::decode_vec(protected).map_err(|e| {
+            DIDCommError::InvalidMessage(format!("invalid protected header base64: {e}"))
+        })?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            DIDCommError::InvalidMessage(format!("invalid protected header JSON: {e}"))
+        })
+    }
+}
+
 /// Per-recipient data in JWE.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
@@ -178,7 +212,8 @@ pub(crate) struct HybridRecipientHeader {
     /// Hybrid envelopes only: the recipient's ML-KEM-768 key id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_kid: Option<String>,
-    /// Hybrid envelopes only: BASE64URL(ML-KEM-768 ciphertext), 1088 bytes.
+    /// Hybrid envelopes: BASE64URL(ML-KEM ciphertext). `HPKE-10-KE`: the HPKE
+    /// encapsulated key, 1665 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ek: Option<String>,
 }

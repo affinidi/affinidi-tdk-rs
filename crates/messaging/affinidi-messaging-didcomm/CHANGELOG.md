@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.17.4] - 2026-12-21
+
+JOSE `HPKE-10-KE` (MLKEM1024-P384) anoncrypt beside the hybrid envelope, behind `post-quantum`
+
+- **Added: `anoncrypt_hpke_10_ke`, `decrypt_hpke_10_ke`, `jwe_alg` and
+  `ALG_ANONCRYPT_HPKE_10_KE`** (`draft-ietf-jose-hpke-pq`, Table 3). The CEK is HPKE-sealed
+  to each recipient's public key, with the encapsulated key as the per-recipient `ek`; no
+  sender key. ML-KEM-1024 is the CNSA 2.0 parameter set; the P-384 half and the SHAKE256 KDF (fixed by the draft) are not, so the suite is not claimed CNSA 2.0 compliant. The content
+  encryption stays `A256CBC-HS512`. The hybrid `ECDH-ES/1PU+MLKEM*+A256KW` algs are unchanged.
+  - Pick the decrypt function with `jwe_alg`. The protected header has no `epk` or `apv`, so
+    `decrypt_bound` and `decrypt_bound_pq` refuse `HPKE-10-KE`, and `authcrypt_sender_kid` and
+    `recipient_pq_kid` do not apply to it.
+  - `DecryptedJwe::is_post_quantum` is also true for `HPKE-10-KE`; its `header` has an empty
+    `apv` and a null `epk`.
+  - A wrong key, tampered `ek` or `encrypted_key`, or another `alg` or `enc` is refused; key
+    failures are one generic key-wrap error.
+  - Nothing in messaging-sdk dispatches on `jwe_alg` yet, so the SDK cannot unpack
+    `HPKE-10-KE` envelopes.
+- `post-quantum` now also enables `affinidi-crypto/hpke-10-ke`. Requires `affinidi-crypto` 0.5.7.
+
 ## [0.17.3] - 2026-12-13
 
 Hybrid envelopes with ML-KEM-1024, the CNSA 2.0 parameter set, beside ML-KEM-768

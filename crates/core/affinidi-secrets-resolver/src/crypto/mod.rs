@@ -29,3 +29,6 @@ pub mod ml_kem;
 
 #[cfg(feature = "mlkem768-x25519")]
 pub mod mlkem768_x25519;
+
+#[cfg(feature = "hpke-10-ke")]
+pub mod hpke_10_ke;

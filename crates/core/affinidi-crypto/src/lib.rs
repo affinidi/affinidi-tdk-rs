@@ -11,6 +11,8 @@
 //!   individually as `ml-dsa` / `slh-dsa`)
 //! - Post-quantum key encapsulation (FIPS 203 ML-KEM-768 / ML-KEM-1024) behind `ml-kem`
 //!   (also in `post-quantum`), for the opt-in hybrid DIDComm envelope
+//! - JOSE `HPKE-10-KE` (MLKEM1024-P384 HPKE key encryption) behind `hpke-10-ke`
+//!   (also in `post-quantum`)
 
 /// Gives a key-pair struct a `Debug` that leaves `private_bytes` out, a
 /// `Zeroize` that wipes the private material, and `ZeroizeOnDrop`: the
@@ -193,6 +195,9 @@ pub mod ml_kem;
 
 #[cfg(feature = "mlkem768-x25519")]
 pub mod mlkem768_x25519;
+
+#[cfg(feature = "hpke-10-ke")]
+pub mod hpke_10_ke;
 
 pub use error::CryptoError;
 pub use jwk::{AkpParams, ECParams, JWK, OctectParams, Params};

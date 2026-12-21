@@ -24,9 +24,9 @@ pub struct DecryptedJwe {
 
 impl DecryptedJwe {
     /// Whether the envelope used a hybrid post-quantum `alg` (ECDH-1PU or
-    /// ECDH-ES with ML-KEM-768 or ML-KEM-1024).
+    /// ECDH-ES with ML-KEM-768 or ML-KEM-1024) or `HPKE-10-KE`.
     pub fn is_post_quantum(&self) -> bool {
-        is_post_quantum_alg(&self.header.alg)
+        is_post_quantum_alg(&self.header.alg) || self.header.alg == ALG_ANONCRYPT_HPKE_10_KE
     }
 }
 
@@ -49,6 +49,34 @@ pub fn recipient_pq_kid(
         .into_iter()
         .find(|r| r.header.kid == recipient_kid)
         .and_then(|r| r.header.pq_kid))
+}
+
+/// The key-management `alg` of a JWE's protected header, for choosing the
+/// decrypt function: `decrypt_hpke_10_ke` (feature `post-quantum`) for
+/// `HPKE-10-KE`, [`decrypt_bound`] or `decrypt_bound_pq_for` (feature `post-quantum`) otherwise. Reads
+/// `alg` only; the envelope is not otherwise validated.
+pub fn jwe_alg(jwe_str: &str) -> Result<String, DIDCommError> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        protected: String,
+    }
+    let jwe: Envelope = serde_json::from_str(jwe_str)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
+    protected_alg(&jwe.protected)
+}
+
+/// The `alg` of a base64url protected header.
+fn protected_alg(protected: &str) -> Result<String, DIDCommError> {
+    #[derive(serde::Deserialize)]
+    struct Protected {
+        alg: String,
+    }
+    let bytes = Base64UrlUnpadded::decode_vec(protected).map_err(|e| {
+        DIDCommError::InvalidMessage(format!("invalid protected header base64: {e}"))
+    })?;
+    let header: Protected = serde_json::from_slice(&bytes)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid protected header JSON: {e}")))?;
+    Ok(header.alg)
 }
 
 /// The sender key an authcrypt JWE is decrypted against: a key id and the
@@ -175,6 +203,11 @@ fn decrypt_inner(
     let jwe: HybridJwe = serde_json::from_str(jwe_str)
         .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
 
+    if protected_alg(&jwe.protected)? == ALG_ANONCRYPT_HPKE_10_KE {
+        return Err(DIDCommError::UnsupportedAlgorithm(format!(
+            "{ALG_ANONCRYPT_HPKE_10_KE} has its own decrypt function (feature `post-quantum`)"
+        )));
+    }
     let header = ProtectedHeader::from_base64url(&jwe.protected)?;
 
     let iv_bytes = Base64UrlUnpadded::decode_vec(&jwe.iv)
@@ -416,6 +449,95 @@ fn pq_unwrap(
         "{}: built without the `post-quantum` feature",
         header.alg
     )))
+}
+
+/// Decrypt an `HPKE-10-KE` JWE (see [`jwe_alg`]) with the recipient's key.
+///
+/// Anonymous: `authenticated` is false and `sender_kid` is `None`. The returned
+/// header has an empty `apv` and a null `epk`, which this `alg` does not use.
+/// Refuses any other `alg` or `enc`, a recipient entry without `ek`, and a
+/// wrong key or tampered `ek` / `encrypted_key` with one generic key-wrap
+/// error.
+#[cfg(feature = "post-quantum")]
+pub fn decrypt_hpke_10_ke(
+    jwe_str: &str,
+    recipient_kid: &str,
+    recipient_key: &affinidi_crypto::hpke_10_ke::PrivateKey,
+) -> Result<DecryptedJwe, DIDCommError> {
+    let jwe: HybridJwe = serde_json::from_str(jwe_str)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid JWE JSON: {e}")))?;
+    let header = HpkeProtectedHeader::from_base64url(&jwe.protected)?;
+    if header.alg != ALG_ANONCRYPT_HPKE_10_KE {
+        return Err(DIDCommError::UnsupportedAlgorithm(format!(
+            "unsupported alg: {}",
+            header.alg
+        )));
+    }
+    if header.enc != CONTENT_ENC {
+        return Err(DIDCommError::UnsupportedAlgorithm(format!(
+            "unsupported enc: {}",
+            header.enc
+        )));
+    }
+
+    let iv: [u8; 16] = Base64UrlUnpadded::decode_vec(&jwe.iv)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid IV: {e}")))?
+        .try_into()
+        .map_err(|_| DIDCommError::InvalidMessage("IV must be 16 bytes".into()))?;
+    let ciphertext = Base64UrlUnpadded::decode_vec(&jwe.ciphertext)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid ciphertext: {e}")))?;
+    let tag: [u8; 32] = Base64UrlUnpadded::decode_vec(&jwe.tag)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid tag: {e}")))?
+        .try_into()
+        .map_err(|_| DIDCommError::InvalidMessage("tag must be 32 bytes".into()))?;
+
+    let recipient = jwe
+        .recipients
+        .iter()
+        .find(|r| r.header.kid == recipient_kid)
+        .ok_or_else(|| {
+            DIDCommError::InvalidMessage(format!("recipient {recipient_kid} not found in JWE"))
+        })?;
+    let ek = recipient.header.ek.as_deref().ok_or_else(|| {
+        DIDCommError::InvalidMessage("HPKE-10-KE recipient entry has no `ek`".into())
+    })?;
+    let ek = Base64UrlUnpadded::decode_vec(ek)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid `ek`: {e}")))?;
+    let encrypted_key = Base64UrlUnpadded::decode_vec(&recipient.encrypted_key)
+        .map_err(|e| DIDCommError::InvalidMessage(format!("invalid encrypted_key: {e}")))?;
+
+    let cek_bytes = affinidi_crypto::hpke_10_ke::unwrap_cek(
+        &header.alg,
+        &header.enc,
+        &ek,
+        &encrypted_key,
+        recipient_key,
+    )?;
+    let cek: Zeroizing<[u8; 64]> = Zeroizing::new(
+        cek_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| DIDCommError::KeyWrap("unwrapped CEK wrong size".into()))?,
+    );
+
+    let plaintext =
+        content_encryption::decrypt(&ciphertext, &cek, &iv, jwe.protected.as_bytes(), &tag)?;
+
+    Ok(DecryptedJwe {
+        plaintext,
+        header: ProtectedHeader {
+            typ: header.typ,
+            alg: header.alg,
+            enc: header.enc,
+            skid: None,
+            apu: None,
+            apv: String::new(),
+            epk: serde_json::Value::Null,
+        },
+        authenticated: false,
+        sender_kid: None,
+        recipient_kid: recipient_kid.to_string(),
+    })
 }
 
 /// Copies a 256-bit KEK out of the derived bytes; both copies are wiped on

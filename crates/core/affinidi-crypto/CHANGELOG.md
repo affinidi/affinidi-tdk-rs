@@ -1,5 +1,23 @@
 # Affinidi Crypto Changelog
 
+## [0.5.7] - 2026-12-21
+
+JOSE `HPKE-10-KE` key encryption (MLKEM1024-P384, SHAKE256, AES-256-GCM), behind the new `hpke-10-ke` feature
+
+- **Added: `hpke_10_ke` module and `KeyType::Hpke10Ke`** (`draft-ietf-jose-hpke-pq`, Table 3;
+  `draft-ietf-jose-hpke-encrypt` §6). `seal_cek` and `unwrap_cek` seal and open a JWE content
+  key to the recipient's public key (anonymous encryption only); `unwrap_cek` takes the
+  `alg`, `enc`, `ek` and Encrypted Key of one recipient entry, so any holder of the private
+  key can call it. Any failure is one generic error.
+  - ML-KEM-1024 is the CNSA 2.0 parameter set; the P-384 half and the SHAKE256 KDF (fixed by the draft) are not, so the suite is not claimed CNSA 2.0 compliant.
+  - The private key is the 32-byte seed, zeroized on drop. Keys are `{kty: AKP, alg:
+    HPKE-10-KE, pub, priv}` JWKs (`public_jwk`, `private_jwk`, `decode_akp`,
+    `decode_public_akp`).
+  - Checked against the draft's Appendix A.6 vector: the seed derives its `pub` and the
+    JWE opens.
+- **New feature `hpke-10-ke`**, included in `post-quantum`. `hpke/nistp` and `hpke/aes` are enabled
+  only by it; no new crates.
+
 ## [0.5.6] - 2026-12-17
 
 - **Changed: `hpke` 0.15** (from 0.14) under the `mlkem768-x25519` feature, the generation

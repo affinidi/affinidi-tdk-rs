@@ -334,10 +334,29 @@ impl Secret {
                     key_type,
                 })
             }
-            // RFC 9964 AKP: an ML-DSA key, whose `priv` is the 32-byte seed.
-            // `decode_akp` refuses an `alg` that is not an ML-DSA set, a `pub`
-            // of another set's length, a seed that is not 32 bytes and a `pub`
-            // the seed does not derive.
+            // RFC 9964 AKP: an `HPKE-10-KE` key or an ML-DSA key, each with a
+            // seed as `priv`. The decoders refuse an unknown `alg`, a `pub` of
+            // the wrong length, a seed that is not 32 bytes and a `pub` the
+            // seed does not derive.
+            #[cfg(feature = "hpke-10-ke")]
+            Params::AKP(params) if params.alg == affinidi_crypto::hpke_10_ke::ALG => {
+                let key = affinidi_crypto::hpke_10_ke::decode_akp(params)?;
+                let private = key.private_key.as_ref().ok_or_else(missing_d)?;
+                Ok(Secret {
+                    id: jwk.key_id.clone().unwrap_or_default(),
+                    type_: SecretType::JsonWebKey2020,
+                    secret_material: SecretMaterial::JWK(jwk.to_owned()),
+                    private_bytes: private.seed().to_vec(),
+                    public_bytes: key.public_key.to_bytes().to_vec(),
+                    key_type: KeyType::Hpke10Ke,
+                })
+            }
+            #[cfg(all(feature = "ml-dsa", not(feature = "hpke-10-ke")))]
+            Params::AKP(params) if params.alg == "HPKE-10-KE" => {
+                Err(SecretsResolverError::KeyError(
+                    "an HPKE-10-KE AKP JWK needs the `hpke-10-ke` feature".to_string(),
+                ))
+            }
             #[cfg(feature = "ml-dsa")]
             Params::AKP(params) => {
                 let key = affinidi_crypto::ml_dsa::decode_akp(params)?;
@@ -351,9 +370,13 @@ impl Secret {
                     key_type: key.parameter_set.key_type(),
                 })
             }
-            #[cfg(not(feature = "ml-dsa"))]
+            #[cfg(all(not(feature = "ml-dsa"), feature = "hpke-10-ke"))]
             Params::AKP(_) => Err(SecretsResolverError::KeyError(
-                "AKP (ML-DSA) JWK needs the `ml-dsa` feature".to_string(),
+                "an ML-DSA AKP JWK needs the `ml-dsa` feature".to_string(),
+            )),
+            #[cfg(not(any(feature = "ml-dsa", feature = "hpke-10-ke")))]
+            Params::AKP(_) => Err(SecretsResolverError::KeyError(
+                "AKP JWK needs the `ml-dsa` or `hpke-10-ke` feature".to_string(),
             )),
             // `Params` is `#[non_exhaustive]`; reject unknown future kinds.
             _ => Err(SecretsResolverError::KeyError(
