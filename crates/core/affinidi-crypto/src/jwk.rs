@@ -66,6 +66,8 @@ impl JWK {
                 "ML-DSA-65" => KeyType::MlDsa65,
                 #[cfg(feature = "ml-dsa")]
                 "ML-DSA-87" => KeyType::MlDsa87,
+                #[cfg(feature = "hpke-10-ke")]
+                "HPKE-10-KE" => KeyType::Hpke10Ke,
                 _ => KeyType::Unknown,
             },
         }

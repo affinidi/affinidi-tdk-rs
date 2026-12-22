@@ -62,6 +62,12 @@ pub enum KeyType {
     /// [`crate::mlkem768_x25519`].
     #[cfg(feature = "mlkem768-x25519")]
     MlKem768X25519,
+    /// JOSE `HPKE-10-KE` (MLKEM1024-P384, SHAKE256, AES-256-GCM): a 32-byte seed
+    /// and a 1665-byte public key, published as an AKP JWK. Not claimed CNSA 2.0
+    /// compliant: ML-KEM-1024 is the CNSA 2.0 parameter set, the P-384 half and
+    /// the SHAKE256 KDF (fixed by the draft) are not. See [`crate::hpke_10_ke`].
+    #[cfg(feature = "hpke-10-ke")]
+    Hpke10Ke,
 }
 
 impl TryFrom<&str> for KeyType {
@@ -90,6 +96,8 @@ impl TryFrom<&str> for KeyType {
             "ML-KEM-1024" => Ok(KeyType::MlKem1024),
             #[cfg(feature = "mlkem768-x25519")]
             "MLKEM768-X25519" => Ok(KeyType::MlKem768X25519),
+            #[cfg(feature = "hpke-10-ke")]
+            "HPKE-10-KE" => Ok(KeyType::Hpke10Ke),
             _ => Err(CryptoError::UnsupportedKeyType(value.to_string())),
         }
     }
@@ -119,6 +127,8 @@ impl fmt::Display for KeyType {
             KeyType::MlKem1024 => write!(f, "ML-KEM-1024"),
             #[cfg(feature = "mlkem768-x25519")]
             KeyType::MlKem768X25519 => write!(f, "MLKEM768-X25519"),
+            #[cfg(feature = "hpke-10-ke")]
+            KeyType::Hpke10Ke => write!(f, "HPKE-10-KE"),
             KeyType::Unknown => write!(f, "Unknown"),
         }
     }
@@ -166,6 +176,9 @@ impl KeyType {
             // TSP's hybrid KEM: HPKE, not JOSE ECDH.
             #[cfg(feature = "mlkem768-x25519")]
             KeyType::MlKem768X25519 => None,
+            // HPKE key encryption, not JOSE ECDH.
+            #[cfg(feature = "hpke-10-ke")]
+            KeyType::Hpke10Ke => None,
         }
     }
 }

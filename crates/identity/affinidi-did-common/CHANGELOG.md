@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.8] - 2026-12-21
+
+Read an `HPKE-10-KE` key from a DID document, behind `post-quantum`
+
+- **Added: `key_negotiation::select_hpke_10_ke_key`.** The first listed `keyAgreement` key
+  whose `publicKeyJwk` is `{kty: AKP, alg: HPKE-10-KE, pub}`, decoded and validated; a JWK
+  carrying `priv` or a malformed `pub` is skipped. No service accept profile is defined for
+  it, so none is checked.
+- `post-quantum` now also enables `affinidi-crypto/hpke-10-ke`. Requires `affinidi-crypto` 0.5.7.
+
 ## [0.6.7] - 2026-12-20
 
 did:peer:2 carries and resolves ML-KEM and MLKEM768-X25519 key-agreement keys

@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-crypto"
-version = "0.5.6"
+version = "0.5.7"
 description = "Cryptographic primitives and JWK types for Affinidi TDK"
 edition.workspace = true
 authors.workspace = true
@@ -22,7 +22,7 @@ ed25519 = ["dep:ed25519-dalek"]
 # Post-quantum cryptography (experimental — W3C di-quantum-safe v0.3).
 # `post-quantum` is the umbrella flag; `ml-dsa` and `slh-dsa` can be enabled
 # individually. Off by default.
-post-quantum = ["ml-dsa", "slh-dsa", "ml-kem", "mlkem768-x25519"]
+post-quantum = ["ml-dsa", "slh-dsa", "ml-kem", "mlkem768-x25519", "hpke-10-ke"]
 ml-dsa = ["dep:ml-dsa"]
 # ML-KEM-768 and ML-KEM-1024 (FIPS 203) key encapsulation, for the opt-in hybrid PQ DIDComm
 # envelope. With `jose` it also adds `jose::hybrid`.
@@ -31,6 +31,11 @@ slh-dsa = ["dep:slh-dsa"]
 # The `MLKEM768-X25519` hybrid KEM key of TSP (keys/_shared/0.5 §10): minting and
 # checking the key only; affinidi-tsp seals and opens.
 mlkem768-x25519 = ["dep:hpke", "ml-kem"]
+# JOSE `HPKE-10-KE` (draft-ietf-jose-hpke-pq): HPKE key encryption with MLKEM1024-P384,
+# SHAKE256 and AES-256-GCM, plus the key's AKP JWK. `hpke/nistp` and `hpke/aes` are enabled
+# only here. ML-KEM-1024 is the CNSA 2.0 parameter set; the P-384 half and the SHAKE256 KDF
+# (fixed by the draft) are not, so the suite is not claimed CNSA 2.0 compliant.
+hpke-10-ke = ["dep:hpke", "hpke/nistp", "hpke/aes"]
 # JOSE primitives (#327): ECDH-ES / ECDH-1PU Concat KDF, A256KW key wrap,
 # A256CBC-HS512 content encryption, EdDSA signing, and ECDH key agreement
 # (`jose::key_agreement`). Pulls in EdDSA via the `ed25519` feature.

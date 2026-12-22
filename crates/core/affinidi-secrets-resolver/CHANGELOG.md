@@ -1,5 +1,18 @@
 # Affinidi Secrets Manager
 
+## [0.7.6] - 2026-12-21
+
+`HPKE-10-KE` key-encryption secrets, behind the new `hpke-10-ke` feature
+
+- **Added: `Secret::generate_hpke_10_ke(kid, seed)`, `Secret::from_hpke_10_ke_seed(kid, seed)`
+  and `Secret::to_hpke_10_ke_jwk()`.** `get_private_bytes` is the 32-byte seed,
+  `get_public_bytes` the 1665-byte MLKEM1024-P384 public key. `Secret::from_jwk` loads a
+  `{kty: AKP, alg: HPKE-10-KE, pub, priv}` JWK.
+  - No multicodec is registered, so `get_public_keymultibase` and `get_private_keymultibase`
+    are errors; the key is published as a JWK.
+- **New feature `hpke-10-ke`**, included in `post-quantum`.
+- Requires `affinidi-crypto` 0.5.7.
+
 ## [0.7.5] - 2026-12-16
 
 `MLKEM768-X25519` TSP encryption-key secrets, behind the new `mlkem768-x25519` feature
