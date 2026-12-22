@@ -901,14 +901,10 @@ impl ATM {
                 // profile's mediator (`next` = recipient) so it lands in the
                 // recipient's mailbox — the standard DIDComm delivery path,
                 // mirroring TSP's mediator-relative delivery. v1's single-mediator
-                // scope means the recipient shares this mediator.
+                // scope means the recipient shares this mediator. A message for
+                // the mediator itself is sent to it without the `forward`.
                 let (packed, _meta) = self.pack_encrypted(message, to, from, sign_by).await?;
-                let (_, mediator_did) = profile.dids()?;
-                let (fwd_id, fwd) = self
-                    .routing()
-                    .forward_message(profile, false, &packed, mediator_did, to, None, None)
-                    .await?;
-                self.send_message(profile, &fwd, &fwd_id, false, false)
+                self.send_via_own_mediator(profile, packed, &message.id, to)
                     .await?;
             }
         }

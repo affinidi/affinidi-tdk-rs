@@ -127,36 +127,16 @@ impl MessageTransport for DidCommTransport {
         // same-DID self-send, which is why this went unnoticed until a real
         // cross-DID round trip.) Fire-and-forget: the delivery layer's outbox
         // owns end-to-end confirmation, so we don't wait for a response.
-        // `forward_and_send_message` is truthful — `Err` if the frame wasn't
-        // written.
+        // `send_via_own_mediator` is truthful — `Err` if the frame wasn't
+        // written. It skips the forward when `dest` is our own mediator.
         let msg_id = uuid::Uuid::new_v4().to_string();
-        let mediator_did = self
-            .profile
-            .inner
-            .mediator
-            .as_ref()
-            .as_ref()
-            .map(|m| m.did.clone())
-            .ok_or_else(|| {
-                MessagingError::Transport("profile has no mediator to forward through".to_string())
-            })?;
         // `hop_id` correlates a later outbox-drain confirmation (§5a). It is the
         // `sha256` of the inner packed frame; the outbox-drain path must key on
         // the same value the mediator exposes in `Folder::Outbox` for a forwarded
         // message (re-validate before Guaranteed/outbox-drain relies on it).
         let hop_id = digest(packed.as_str());
         self.atm
-            .forward_and_send_message(
-                &self.profile,
-                false,
-                &packed,
-                Some(&msg_id),
-                &mediator_did,
-                dest,
-                None,
-                None,
-                false,
-            )
+            .send_via_own_mediator(&self.profile, packed, &msg_id, dest)
             .await
             .map(|_| SendReceipt {
                 via: TransportKind::Didcomm,
