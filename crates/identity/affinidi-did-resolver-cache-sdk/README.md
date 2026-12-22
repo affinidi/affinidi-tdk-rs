@@ -69,11 +69,11 @@ length, and only ML-DSA keys have those lengths.
 A `did:peer:2` may carry an ML-KEM-512/768/1024 or `MLKEM768-X25519` key under
 purpose `E` (the hybrid post-quantum DIDComm and TSP key); its multikey is 1097
 to 2145 characters. In every build (no feature needed: the key needs no crypto
-to resolve) the guard also does not count the first such key under `E` of a
-`did:peer:2`, one per DID. A second KEM-shaped key, or one under another
-purpose, counts in full. A `did:peer:2` that passes is therefore at most
-`max_did_size_in_bytes` + 3544 + 2145 bytes with the `ml-dsa` feature, and
-`max_did_size_in_bytes` + 2145 without it.
+to resolve) the guard also does not count the first ML-KEM key (DIDComm) and the first
+`MLKEM768-X25519` key (TSP) under `E` of a `did:peer:2`. A second key of the
+same kind, or one under another purpose, counts in full. A `did:peer:2` that
+passes is therefore at most `max_did_size_in_bytes` + 3544 + 2145 + 1667 bytes
+with the `ml-dsa` feature, and `max_did_size_in_bytes` + 2145 + 1667 without it.
 
 ### The cache is bounded in bytes as well as entries
 
@@ -83,8 +83,8 @@ of each document's JSON serialisation; whichever is reached first evicts. A
 document's size is chosen by whoever chose the DID — a `did:peer:2` document
 repeats the whole DID in every verification method and reference — so an entry
 count alone does not bound memory. At the default guard settings the largest
-locally resolved document is about 280 KB (a `did:peer:2` of one ML-DSA-87 key,
-one ML-KEM-1024 key and nine classical keys); an ML-DSA-87 `did:key` document is
+locally resolved document is about 350 KB (a `did:peer:2` of one ML-DSA-87 key,
+one ML-KEM-1024 key, one `MLKEM768-X25519` key and eight classical keys); an ML-DSA-87 `did:key` document is
 about 46 KB and a classical one about 1 KB. The budget is the operator's, with no
 maximum; at `build()` a budget below 384 KiB (`config::MIN_CACHE_MAX_BYTES`, room for that
 largest document) is raised to it, and a capacity of 0 is raised to 1.
