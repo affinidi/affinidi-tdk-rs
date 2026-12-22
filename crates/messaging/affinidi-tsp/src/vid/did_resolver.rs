@@ -139,8 +139,10 @@ pub enum PublishedEncryptionKey {
 /// A hybrid key that fails its checks (§10.2) is an error, never a reason to
 /// fall back to X25519: the receiver asked for the post-quantum KEM, and a
 /// document altered so that the key fails would otherwise downgrade every
-/// message to it unseen. `Ok(None)` means the document publishes no TSP
-/// encryption key.
+/// message to it unseen. With `pq` that covers a `publicKeyMultibase` under
+/// `keyAgreement` that cannot be decoded at all: it may have been the hybrid
+/// key, so where no hybrid key is found it is an error too. `Ok(None)` means
+/// the document publishes no TSP encryption key.
 ///
 /// With `require_pq` (the sender's policy, or the receiver's effective posture
 /// is `pq`), only an `MLKEM768-X25519` key is acceptable: a document that
@@ -152,6 +154,11 @@ pub fn tsp_encryption_key(
     doc: &Document,
     require_pq: bool,
 ) -> Result<Option<PublishedEncryptionKey>, TspError> {
+    // The first Multikey whose key type could not be read. A method in another
+    // form (a JWK of a type not handled here, `publicKeyBase58`) cannot be an
+    // `MLKEM768-X25519` key, and is skipped.
+    #[cfg(feature = "pq")]
+    let mut undecodable: Option<String> = None;
     let listed: Vec<(String, u64, Vec<u8>)> = doc
         .key_agreement
         .iter()
@@ -161,8 +168,16 @@ pub fn tsp_encryption_key(
                 VerificationRelationship::Reference(id) => doc.get_verification_method(id)?,
                 _ => return None,
             };
-            let (codec, bytes) = vm.decode_public_key().ok()?;
-            Some((vm.id.to_string(), codec, bytes))
+            match vm.decode_public_key() {
+                Ok((codec, bytes)) => Some((vm.id.to_string(), codec, bytes)),
+                Err(_) => {
+                    #[cfg(feature = "pq")]
+                    if undecodable.is_none() && vm.property_set.contains_key("publicKeyMultibase") {
+                        undecodable = Some(vm.id.to_string());
+                    }
+                    None
+                }
+            }
         })
         .collect();
 
@@ -205,6 +220,13 @@ pub fn tsp_encryption_key(
     #[cfg(feature = "pq")]
     if let Some((id, _, bytes)) = listed.iter().find(|(_, c, _)| *c == MLKEM768_X25519_PUB) {
         return hybrid_key(&doc.id, id, bytes).map(Some);
+    }
+    #[cfg(feature = "pq")]
+    if let Some(id) = undecodable {
+        return Err(TspError::DidResolution(format!(
+            "{}: keyAgreement key {id} cannot be decoded, so it cannot be ruled out as the post-quantum key",
+            doc.id
+        )));
     }
     if require_pq {
         return Err(TspError::PqRequired(format!(
@@ -1094,6 +1116,74 @@ mod tests {
                 Err(TspError::DidResolution(_))
             ));
         }
+    }
+
+    /// `tsp_doc` of an X25519 key and a second method whose key members are
+    /// replaced by `member`.
+    #[cfg(feature = "pq")]
+    fn x25519_and(member: &str, value: serde_json::Value, named: Option<&str>) -> Document {
+        let keys = [(X25519_PUB, vec![1; 32]), (X25519_PUB, vec![2; 32])];
+        let mut doc = serde_json::to_value(tsp_doc(&keys, named)).unwrap();
+        let vm = doc["verificationMethod"][1].as_object_mut().unwrap();
+        vm.remove("publicKeyMultibase");
+        vm.insert(member.to_string(), value);
+        serde_json::from_value(doc).unwrap()
+    }
+
+    /// A key too damaged to read its type may have been the hybrid key.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn an_undecodable_multikey_is_an_error_not_a_downgrade() {
+        let hybrid = encode_multikey(
+            MLKEM768_X25519_PUB,
+            &crate::crypto::hpke_pq::public_key_from_private(&[5; 32]).unwrap()[..],
+        );
+        // `0` is not in the base58 alphabet; `Q` is not a multibase prefix here.
+        for damaged in [
+            format!("{}0", &hybrid[..hybrid.len() - 1]),
+            format!("Q{}", &hybrid[1..]),
+            String::new(),
+        ] {
+            let doc = x25519_and("publicKeyMultibase", damaged.clone().into(), None);
+            for require_pq in [false, true] {
+                let err = tsp_encryption_key(&doc, require_pq).unwrap_err();
+                assert!(matches!(err, TspError::DidResolution(_)), "got: {err}");
+                assert!(err.to_string().contains("#k1"), "got: {err}");
+            }
+            // The receiver named its key, so the damaged one is not in play.
+            let doc = x25519_and("publicKeyMultibase", damaged.into(), Some("#k0"));
+            assert!(matches!(
+                tsp_encryption_key(&doc, false).unwrap(),
+                Some(PublishedEncryptionKey::X25519 { .. })
+            ));
+        }
+    }
+
+    /// A readable hybrid key is used whatever else is listed, and a method that
+    /// cannot be a hybrid key does not stand in the way of X25519.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn a_method_that_cannot_be_the_hybrid_key_is_skipped() {
+        let jwk = serde_json::json!({"kty": "OKP", "crv": "X448", "x": "AAAA"});
+        for (member, value) in [("publicKeyJwk", jwk), ("publicKeyBase58", "2222".into())] {
+            let doc = x25519_and(member, value, None);
+            assert!(matches!(
+                tsp_encryption_key(&doc, false).unwrap(),
+                Some(PublishedEncryptionKey::X25519 { ref id, .. }) if id == "did:web:kem.example#k0"
+            ));
+        }
+
+        let hybrid = crate::crypto::hpke_pq::public_key_from_private(&[5; 32])
+            .unwrap()
+            .to_vec();
+        let keys = [(X25519_PUB, vec![1; 32]), (MLKEM768_X25519_PUB, hybrid)];
+        let mut doc = serde_json::to_value(tsp_doc(&keys, None)).unwrap();
+        doc["verificationMethod"][0]["publicKeyMultibase"] = "z0".into();
+        let doc: Document = serde_json::from_value(doc).unwrap();
+        assert!(matches!(
+            tsp_encryption_key(&doc, false).unwrap(),
+            Some(PublishedEncryptionKey::MlKem768X25519 { .. })
+        ));
     }
 
     #[test]
