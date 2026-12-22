@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.59.3] - 2026-12-22
+
+- **Fixed (send behaviour):** `forward_and_send_message` sends the message as is when `next_did`
+  is `target_did` itself, instead of wrapped in a `forward` the mediator refuses (#1265). 0.59.2
+  fixed this only for the SDK's own callers; code that calls this function to answer a peer that
+  may be its mediator now needs no check of its own. `expires_time` and `delay_milli` do not
+  apply to such a send. Any other `next_did` is forwarded as before.
+
 ## [0.59.2] - 2026-12-22
 
 - **Fixed (send behaviour):** `DidCommTransport::send` and `ATM::send_to` send a message
