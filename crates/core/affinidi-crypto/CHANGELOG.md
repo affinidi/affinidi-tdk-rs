@@ -15,6 +15,8 @@ JOSE `HPKE-10-KE` key encryption (MLKEM1024-P384, SHAKE256, AES-256-GCM), behind
     `decode_public_akp`).
   - Checked against the draft's Appendix A.6 vector: the seed derives its `pub` and the
     JWE opens.
+  - `seal_cek` and `unwrap_cek` check the CEK length against `enc` (`A256CBC-HS512` 64 bytes,
+    `A256GCM` and `XC20P` 32) and refuse any other `enc`, so a wrong-length key is never used.
   - Tests pin that a malformed P-384 part of `ek` (off-curve, point at infinity, compressed,
     unknown tag) is refused by `hpke` 0.15.3 before decapsulation, and that these and a tampered
     ML-KEM part (implicit rejection, then the AEAD fails) all return the same generic error.

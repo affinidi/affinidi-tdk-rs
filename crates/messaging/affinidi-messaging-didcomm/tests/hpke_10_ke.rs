@@ -161,20 +161,11 @@ fn test_decrypt_bound_pq_refuses_it() {
 }
 
 #[test]
-fn test_wrong_size_cek_is_refused() {
+fn test_seal_refuses_a_wrong_size_cek() {
     let bob = PrivateKey::generate();
-    let jwe = pack(&bob);
-    // A valid HPKE envelope whose CEK is 32 bytes, not the 64 `A256CBC-HS512` needs.
-    let sealed = hpke_10_ke::seal_cek("A256CBC-HS512", &[7u8; 32], &bob.public_key()).unwrap();
-    let short = mutate(&jwe, |v| {
-        v["recipients"][0]["header"]["ek"] = json!(Base64UrlUnpadded::encode_string(&sealed.ek));
-        v["recipients"][0]["encrypted_key"] =
-            json!(Base64UrlUnpadded::encode_string(&sealed.encrypted_key));
-    });
-    assert!(matches!(
-        decrypt_hpke_10_ke(&short, BOB, &bob),
-        Err(DIDCommError::KeyWrap(_))
-    ));
+    // A 32-byte CEK is not the 64 `A256CBC-HS512` needs: sealing refuses it, and
+    // `unwrap_cek` refuses an envelope sealed that way (covered in affinidi-crypto).
+    assert!(hpke_10_ke::seal_cek("A256CBC-HS512", &[7u8; 32], &bob.public_key()).is_err());
 }
 
 #[test]

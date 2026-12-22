@@ -45,6 +45,15 @@ const MAX_ENCRYPTED_KEY_LEN: usize = 1024;
 
 type Kem = MlKem1024P384;
 
+/// The CEK length a JWE content encryption `enc` needs (DIDComm v2 set); `None` for any other.
+fn cek_len(enc: &str) -> Option<usize> {
+    match enc {
+        "A256CBC-HS512" => Some(64),
+        "A256GCM" | "XC20P" => Some(32),
+        _ => None,
+    }
+}
+
 /// The key type this module's keys have.
 pub const KEY_TYPE: KeyType = KeyType::Hpke10Ke;
 
@@ -158,9 +167,14 @@ pub struct SealedCek {
 }
 
 /// Seal `cek` to `recipient` for a JWE whose content encryption is `enc`.
+/// `cek` must be the length `enc` needs, and `enc` one of `A256CBC-HS512`,
+/// `A256GCM` or `XC20P`.
 ///
 /// HPKE base mode: the sender is anonymous, so a recipient cannot tell who sealed it.
 pub fn seal_cek(enc: &str, cek: &[u8], recipient: &PublicKey) -> Result<SealedCek> {
+    if cek_len(enc) != Some(cek.len()) {
+        return Err(CryptoError::KeyWrap("HPKE-10-KE seal failed".into()));
+    }
     let pk = <Kem as KemTrait>::PublicKey::from_bytes(recipient.0.as_slice())
         .map_err(|_| CryptoError::KeyError("invalid HPKE-10-KE public key".into()))?;
     let (encapped, encrypted_key) = single_shot_seal_with_rng::<AesGcm256, KdfShake256, Kem>(
@@ -182,8 +196,9 @@ pub fn seal_cek(enc: &str, cek: &[u8], recipient: &PublicKey) -> Result<SealedCe
 /// values, `ek` and `encrypted_key` the decoded per-recipient `ek` and JWE
 /// Encrypted Key.
 ///
-/// Any failure (wrong `alg`, sizes, key, tampering) is the same generic
-/// error, so a caller cannot tell them apart.
+/// Any failure (wrong `alg`, sizes, key, tampering, or an opened key whose
+/// length does not match `enc`) is the same generic error, so a caller cannot
+/// tell them apart.
 ///
 /// HPKE base mode: success does not show who sealed the key.
 pub fn unwrap_cek(
@@ -195,6 +210,7 @@ pub fn unwrap_cek(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let fail = || CryptoError::KeyWrap("HPKE-10-KE unwrap failed".into());
     if alg != ALG
+        || cek_len(enc).is_none()
         || ek.len() != ENC_LEN
         || encrypted_key.len() < TAG_LEN
         || encrypted_key.len() > MAX_ENCRYPTED_KEY_LEN
@@ -211,7 +227,11 @@ pub fn unwrap_cek(
         &[],
     )
     .map_err(|_| fail())?;
-    Ok(Zeroizing::new(cek))
+    let cek = Zeroizing::new(cek);
+    if cek_len(enc) != Some(cek.len()) {
+        return Err(fail());
+    }
+    Ok(cek)
 }
 
 /// A decoded `HPKE-10-KE` AKP JWK.
@@ -474,6 +494,59 @@ mod tests {
             let encapped = <Kem as KemTrait>::EncappedKey::from_bytes(&with_t(&t))
                 .expect("well-formed uncompressed point parses");
             assert!(<Kem as KemTrait>::decap(&key.kem_key(), None, &encapped).is_err());
+        }
+    }
+
+    #[test]
+    fn test_cek_length_must_match_enc() {
+        let key = PrivateKey::generate();
+        let pk = key.public_key();
+        // Sealing refuses a wrong length and an unknown `enc`.
+        for (enc, len) in [
+            ("A256CBC-HS512", 32),
+            ("A256GCM", 64),
+            ("A256GCM", 0),
+            ("XC20P", 31),
+        ] {
+            assert!(seal_cek(enc, &vec![7u8; len], &pk).is_err(), "{enc} {len}");
+        }
+        assert!(seal_cek("A128GCM", &[7u8; 16], &pk).is_err());
+        // The three accepted pairs round-trip.
+        for (enc, len) in [("A256CBC-HS512", 64), ("A256GCM", 32), ("XC20P", 32)] {
+            let cek = vec![7u8; len];
+            let s = seal_cek(enc, &cek, &pk).expect("seal");
+            let opened = unwrap_cek(ALG, enc, &s.ek, &s.encrypted_key, &key).expect("open");
+            assert_eq!(opened.as_slice(), cek.as_slice());
+        }
+        // A sender who sealed a wrong-length CEK with the raw HPKE call is refused on open.
+        let pk_h = <Kem as KemTrait>::PublicKey::from_bytes(pk.0.as_slice()).unwrap();
+        let (encapped, ct) = single_shot_seal_with_rng::<AesGcm256, KdfShake256, Kem>(
+            &OpModeS::Base,
+            &pk_h,
+            &recipient_info("A256CBC-HS512"),
+            &[7u8; 32],
+            &[],
+            &mut rand_10::rng(),
+        )
+        .unwrap();
+        match unwrap_cek(ALG, "A256CBC-HS512", &encapped.to_bytes(), &ct, &key) {
+            Err(CryptoError::KeyWrap(m)) => assert_eq!(m, "HPKE-10-KE unwrap failed"),
+            other => panic!("expected the generic error, got {other:?}"),
+        }
+
+        // An envelope for an `enc` outside the accepted set is refused, even when it opens.
+        let (encapped, ct) = single_shot_seal_with_rng::<AesGcm256, KdfShake256, Kem>(
+            &OpModeS::Base,
+            &pk_h,
+            &recipient_info("A128GCM"),
+            &[7u8; 16],
+            &[],
+            &mut rand_10::rng(),
+        )
+        .unwrap();
+        match unwrap_cek(ALG, "A128GCM", &encapped.to_bytes(), &ct, &key) {
+            Err(CryptoError::KeyWrap(m)) => assert_eq!(m, "HPKE-10-KE unwrap failed"),
+            other => panic!("expected the generic error, got {other:?}"),
         }
     }
 
