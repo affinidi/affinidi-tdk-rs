@@ -223,6 +223,34 @@ impl SharedState {
 
                 Ok((packed, metadata))
             } else {
+                // `HPKE-10-KE` first, when the recipient advertises it; it needs
+                // no classical key, so it is chosen before one is selected.
+                #[cfg(feature = "post-quantum")]
+                if let Some((hpke_kid, hpke_pub)) =
+                    affinidi_did_common::key_negotiation::recipient_hpke_10_ke_key(
+                        &recipient_doc.doc,
+                        &recipient_ka_kids,
+                    )
+                {
+                    debug!("pack_encrypted: HPKE-10-KE anoncrypt to {hpke_kid}");
+                    let packed = affinidi_messaging_didcomm::jwe::encrypt::anoncrypt_hpke_10_ke(
+                        &plaintext(message, signed.as_deref())?,
+                        &[(hpke_kid, &hpke_pub)],
+                    )
+                    .map_err(|e| {
+                        ATMError::DidcommError(
+                            "SDK".to_string(),
+                            format!("pack_encrypted() anoncrypt failed. Reason: {e}"),
+                        )
+                    })?;
+                    let metadata = PackEncryptedMetadata {
+                        from_kid: None,
+                        sign_by_kid: sign_by_kid.clone(),
+                        to_kids: vec![hpke_kid.to_string()],
+                    };
+                    return Ok((packed, metadata));
+                }
+
                 // Anoncrypt: pick the first advertised key-agreement key that
                 // resolves to a supported curve (skipping undecodable codecs),
                 // rather than blindly taking `first()`.
