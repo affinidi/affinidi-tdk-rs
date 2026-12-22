@@ -810,7 +810,7 @@ impl SharedState {
                 if !bound {
                     if tolerate {
                         warn!(
-                            kid = %kid,
+                            kid = ?kid,
                             "tolerating a signature whose kid is only in the unprotected \
                              header and does not match the message `from` \
                              (allow_invalid_signatures is enabled); it was NOT resolved or \
@@ -836,7 +836,7 @@ impl SharedState {
                 Err(why) => {
                     if tolerate {
                         warn!(
-                            kid = %kid,
+                            kid = ?kid,
                             reason = ?why,
                             "tolerating a signature whose verification key could not be \
                              produced (allow_invalid_signatures is enabled); it is recorded \
@@ -887,7 +887,7 @@ impl SharedState {
                     // `VerificationFailed` variant) rather than re-queuing.
                     if tolerate {
                         warn!(
-                            kid = %kid,
+                            kid = ?kid,
                             error = %e,
                             "tolerating a signature that FAILED cryptographic verification \
                              (allow_invalid_signatures is enabled); it is recorded in \

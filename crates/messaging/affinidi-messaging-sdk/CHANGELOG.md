@@ -16,6 +16,9 @@ Send and open `HPKE-10-KE` (MLKEM1024-P384) anoncrypt envelopes, beside the hybr
 - A recipient that advertises the profile must also accept anoncrypt in its `UnpackPolicy`
   (`AnoncryptPlaintext`, `AnoncryptSignPlaintext`); the default policy accepts only authcrypt
   wrappings, so it refuses every `HPKE-10-KE` envelope.
+- **Fixed (log injection, CWE-117):** with `allow_invalid_signatures`, the warnings about a
+  tolerated signature log its sender-controlled `kid` escaped, so control characters in it
+  cannot forge log lines.
 - Requires `affinidi-did-common` 0.6.9.
 
 ## [0.59.0] - 2026-12-20
