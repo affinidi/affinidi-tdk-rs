@@ -1640,6 +1640,15 @@ mod tests {
             assert_eq!(doc.key_agreement.len(), 2);
         }
 
+        // With a TSP key as well, for a client reachable over both protocols.
+        let tsp = affinidi_encoding::encode_multikey(
+            affinidi_did_common::posture::MLKEM768_X25519_PUB,
+            &[6u8; 1216],
+        );
+        let did = format!("did:peer:2.V{ed25519}.E{x25519}.E{ml_kem}.E{tsp}.{service}");
+        let doc = client.resolve(&did).await.unwrap().doc;
+        assert_eq!(doc.key_agreement.len(), 3);
+
         // Two ML-KEM-1024 keys: refused by the guard as oversized.
         let did = format!("did:peer:2.V{ed25519}.E{ml_kem}.E{ml_kem}");
         let err = client.resolve(&did).await.unwrap_err().to_string();
@@ -1652,8 +1661,8 @@ mod tests {
     }
 
     /// The largest document the guard admits for local resolution, at the
-    /// defaults: a did:peer:2 of one ML-DSA-87 `V` key, one ML-KEM-1024 `E`
-    /// key and nine classical `V` keys (each `V` key is two references, each
+    /// defaults: a did:peer:2 of one ML-DSA-87 `V` key, one ML-KEM-1024 and
+    /// one `MLKEM768-X25519` `E` key and eight classical `V` keys (each `V` key is two references, each
     /// repeating the whole DID). `with_cache_max_bytes` documents this bound;
     /// 0.10.3 admitted about 1.8 MB.
     #[cfg(feature = "ml-dsa")]
@@ -1665,8 +1674,14 @@ mod tests {
         let ml_kem =
             affinidi_encoding::encode_multikey(affinidi_encoding::ML_KEM_1024_PUB, &[5u8; 1568]);
         let ed25519 = "Vz6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
-        let mut parts = vec![format!("V{ml_dsa}"), format!("E{ml_kem}")];
-        parts.extend((0..9).map(|_| ed25519.to_string()));
+        let tsp = affinidi_encoding::encode_multikey(
+            affinidi_did_common::posture::MLKEM768_X25519_PUB,
+            &[5u8; 1216],
+        );
+        let kems = [format!("E{ml_kem}"), format!("E{tsp}")];
+        let mut parts = vec![format!("V{ml_dsa}")];
+        parts.extend(kems.clone());
+        parts.extend((0..8).map(|_| ed25519.to_string()));
         let did = format!("did:peer:2.{}", parts.join("."));
         let size = document_size(&client.resolve(&did).await.unwrap().doc);
         // `MIN_CACHE_MAX_BYTES` is sized so this document fits.
@@ -1674,7 +1689,7 @@ mod tests {
 
         // The same with the counted budget filled to the byte: one classical
         // key traded for a service whose endpoint pads the DID to the cap.
-        let counted = |did: &str| did.len() - ml_dsa.len() - ml_kem.len();
+        let counted = |did: &str| did.len() - ml_dsa.len() - ml_kem.len() - tsp.len();
         let service = |pad: usize| {
             let json = format!(
                 r#"{{"t":"dm","s":{{"uri":"https://{}"}}}}"#,
@@ -1686,8 +1701,9 @@ mod tests {
             )
         };
         let padded = |pad: usize| {
-            let mut parts = vec![format!("V{ml_dsa}"), format!("E{ml_kem}")];
-            parts.extend((0..8).map(|_| ed25519.to_string()));
+            let mut parts = vec![format!("V{ml_dsa}")];
+            parts.extend(kems.clone());
+            parts.extend((0..7).map(|_| ed25519.to_string()));
             parts.push(service(pad));
             format!("did:peer:2.{}", parts.join("."))
         };

@@ -31,8 +31,9 @@ use wasm_bindgen::prelude::*;
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The smallest byte budget of the document cache: room for the largest
-/// document the default size guard admits (about 280 KB, a `did:peer:2` of one
-/// ML-DSA-87 key, one ML-KEM-1024 key and nine classical keys), so one of any
+/// document the default size guard admits (about 350 KB, a `did:peer:2` of one
+/// ML-DSA-87 key, one ML-KEM-1024 key, one `MLKEM768-X25519` key and eight
+/// classical keys), so one of any
 /// locally resolved document fits. A smaller budget is raised to this at
 /// [`DIDCacheConfigBuilder::build`]. 256 KiB until 0.11.4, which admits the
 /// ML-KEM key.
@@ -167,7 +168,8 @@ impl DIDCacheConfigBuilder {
     /// ([`with_max_did_size_in_bytes`](Self::with_max_did_size_in_bytes) at
     /// its default of 1000, and `max_did_parts` 12) the largest locally
     /// resolved document is a `did:peer:2` of one ML-DSA-87 key, one
-    /// ML-KEM-1024 key and nine classical keys, about 280 KB serialised; a
+    /// ML-KEM-1024 key, one `MLKEM768-X25519` key and eight classical keys,
+    /// about 350 KB serialised; a
     /// classical `did:key` is about 1 KB and an ML-DSA-87 `did:key` about
     /// 46 KB. A document larger than the whole budget is returned but not
     /// cached.

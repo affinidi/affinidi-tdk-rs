@@ -1,5 +1,20 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.5] - 2026-12-22
+
+A post-quantum client's did:peer:2 with a key for DIDComm and one for TSP passes the default size guard
+
+- **Changed (behaviour): the DID size guard leaves one key-encapsulation key of each
+  kind per `did:peer:2` uncounted**: the first ML-KEM-512, -768 or -1024 key under `E`
+  (DIDComm) and the first `MLKEM768-X25519` key under `E` (TSP). It left only one of
+  the two uncounted, so a client reachable over both protocols was refused at the
+  default `max_did_size_in_bytes` of 1000. A second key of the same kind, or one under
+  any other purpose, still counts in full. The guard now admits a did:peer:2 of up to
+  `max_did_size_in_bytes` + 3544 + 2145 + 1667 bytes (with `ml-dsa`; + 2145 + 1667
+  without), the new overall bound. Only DIDs that were refused before are affected.
+- The largest document the default guard admits is about 350 KB (was about 280 KB),
+  still inside `config::MIN_CACHE_MAX_BYTES` (384 KiB), which is unchanged.
+
 ## [0.11.4] - 2026-12-20
 
 A post-quantum client's did:peer:2 with an ML-KEM key-agreement key passes the default size guard
