@@ -869,8 +869,8 @@ impl SharedState {
                         // deterministic or the pickup drain will re-queue it
                         // every cycle.
                         KeyResolutionError::Unusable => Err(ATMError::VerificationFailed(format!(
-                            "signer '{kid}': no verification key usable by this build (missing \
-                             verification method, undecodable key material, or an unsupported \
+                            "signer '{kid}': no verification key usable by this build (no such key \
+                             under the document's authentication, undecodable key material, or an unsupported \
                              curve such as P-384/P-521)"
                         ))),
                     };
@@ -921,8 +921,9 @@ impl SharedState {
 
     /// Resolve a signer's public verification key for a `kid` by resolving its
     /// DID document, returning it tagged by curve family so the correct
-    /// signature algorithm is used. Looks in the `authentication` relationship
-    /// first (where DIDComm signing keys live), then any verification method.
+    /// signature algorithm is used. Only a key the document lists under
+    /// `authentication` is accepted (DIDComm v2.1 §"Verification Keys"): a key it
+    /// lists for another purpose, or for none, does not speak for the DID here.
     /// Supports Ed25519 (`EdDSA`), P-256 (`ES256`), and secp256k1 (`ES256K`).
     ///
     /// Failure is reported as [`KeyResolutionError`] rather than a bare `None`
@@ -974,16 +975,19 @@ impl SharedState {
             .doc
             .authentication
             .iter()
-            .filter_map(|a| match a {
+            .find_map(|a| match a {
                 VerificationRelationship::VerificationMethod(vm)
                     if affinidi_did_common::scid::same_reference(vm.id.as_str(), lookup_kid) =>
                 {
                     Some(vm.as_ref())
                 }
+                VerificationRelationship::Reference(id)
+                    if affinidi_did_common::scid::same_reference(id.as_str(), lookup_kid) =>
+                {
+                    doc.doc.get_verification_method(lookup_kid)
+                }
                 _ => None,
             })
-            .next()
-            .or_else(|| doc.doc.get_verification_method(lookup_kid))
             .ok_or(KeyResolutionError::Unusable)?;
 
         let (codec, bytes) = vm
@@ -3738,6 +3742,49 @@ mod tests {
             assert_eq!(meta.wrapping, MessageWrappingType::SignedPlaintext);
             assert_eq!(meta.signers, vec![signer_kid.clone()]);
             assert_eq!(meta.sign_from.as_deref(), Some(signer_kid.as_str()));
+        }
+    }
+
+    /// A signature by a key the signer's DID document lists only under
+    /// `assertionMethod` is refused, deterministically, however valid it is; the
+    /// same key under `authentication` is accepted. By fragment in both cases.
+    #[tokio::test]
+    async fn a_signature_by_a_key_not_under_authentication_is_refused() {
+        let (key_did, secret) = generate_peer_did_signing(PeerKeyType::Ed25519);
+        let signing = key_did
+            .strip_prefix("did:peer:2.V")
+            .and_then(|rest| rest.split('.').next())
+            .expect("a did:peer:2 whose first key is the signing key");
+        let (_, other_ed, _) = generate_peer_did_full();
+        let other = other_ed.get_public_keymultibase().unwrap();
+        let private: [u8; 32] = secret.get_private_bytes().try_into().unwrap();
+        let policy = UnpackPolicy {
+            expected: vec![MessageWrappingType::SignedPlaintext],
+            validate_addressing_consistency: true,
+            max_signatures: 1,
+            max_recipients: 2,
+        };
+        let recipient = create_atm_with_policy(vec![], policy).await;
+
+        for (purpose, accepted) in [("V", true), ("A", false)] {
+            // `#key-1` is the signer; the DID has another authentication key.
+            let did = format!("did:peer:2.{purpose}{signing}.V{other}");
+            let kid = format!("{did}#key-1");
+            let signed = sign_multi(
+                build_plaintext(&did, "did:example:recipient").as_bytes(),
+                &[JwsSigner::Ed25519 {
+                    kid: &kid,
+                    private: &private,
+                }],
+            )
+            .unwrap();
+            let result = recipient.unpack(&signed).await;
+            if accepted {
+                assert_eq!(result.unwrap().1.signers, vec![kid]);
+            } else {
+                let err = result.unwrap_err();
+                assert!(matches!(err, ATMError::VerificationFailed(_)), "{err:?}");
+            }
         }
     }
 
