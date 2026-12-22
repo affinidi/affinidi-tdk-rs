@@ -1,5 +1,19 @@
 # Affinidi TSP Changelog
 
+## [0.7.6] - 2026-12-22
+
+A damaged post-quantum key no longer lets a sender fall back to X25519 unseen
+
+- **Fixed (behaviour, `pq`): `tsp_encryption_key` refuses a document with a
+  `publicKeyMultibase` under `keyAgreement` that cannot be decoded**, where the
+  `TSPTransport` service names no key and no readable `MLKEM768-X25519` key is listed.
+  The damaged key may have been the hybrid one. A hybrid key of the wrong length was
+  already an error, but one too damaged to read its type was skipped, and the message
+  was sealed to the X25519 key with no error. `vid_keys` and resolution through
+  `DidVidResolver`, which use it, refuse such a document too. Methods in another form
+  are still skipped. This does not detect a hybrid key *removed* from a document: a
+  sender that must not downgrade still has to pass `require_pq`.
+
 ## [0.7.5] - 2026-12-20
 
 Open hybrid TSP through the shared receive path, and seal a routed layer to a hybrid key
