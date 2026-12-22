@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.47.1] - 2026-12-22
+
+- **Fixed (send behaviour):** a message addressed to the profile's own mediator is sent to it
+  directly instead of wrapped in a `forward` whose next hop is that same mediator, which the
+  mediator refuses (#1265). Applies to replies (`send_response`, `send_problem_report`) and to
+  `DIDCommService::send_message`; a push gateway's answer to its own mediator's `push/wake` now
+  arrives. Messages to any other recipient are forwarded as before.
+
 ## [0.47.0] - 2026-12-20
 
 - **Changed:** affinidi-messaging-sdk 0.59 (hybrid post-quantum TSP; TSP send and

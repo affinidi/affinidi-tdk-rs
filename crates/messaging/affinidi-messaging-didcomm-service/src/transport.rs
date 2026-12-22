@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use affinidi_messaging_didcomm::Message;
 use affinidi_messaging_sdk::ATM;
+use affinidi_messaging_sdk::errors::ATMError;
 use affinidi_messaging_sdk::profiles::ATMProfile;
 use serde_json::Value;
 use tracing::{trace, warn};
@@ -81,20 +82,15 @@ pub async fn send_response(
         .mediator
         .ok_or_else(|| DIDCommServiceError::MissingMediator(ctx.profile.inner.alias.clone()))?;
 
-    let sending_result = ctx
-        .atm
-        .forward_and_send_message(
-            &ctx.profile,
-            false,
-            &packed_msg,
-            Some(&message_id),
-            &mediator_did,
-            recipient,
-            None,
-            None,
-            false,
-        )
-        .await;
+    let sending_result = send_via_mediator(
+        &ctx.atm,
+        &ctx.profile,
+        &mediator_did,
+        recipient,
+        packed_msg,
+        &message_id,
+    )
+    .await;
 
     if let Err(sending_error) = sending_result {
         warn!(profile = %ctx.profile.inner.alias, error = ?sending_error, "Failed to send response");
@@ -103,6 +99,42 @@ pub async fn send_response(
 
     trace!(profile = %ctx.profile.inner.alias, "Response sent successfully");
     Ok(())
+}
+
+/// Sends `packed`, already encrypted to `recipient`, over the profile's
+/// connection to `mediator_did`.
+async fn send_via_mediator(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    mediator_did: &str,
+    recipient: &str,
+    packed: String,
+    message_id: &str,
+) -> Result<(), ATMError> {
+    let frame = mediator_frame(atm, profile, mediator_did, recipient, packed).await?;
+    atm.send_message(profile, &frame, message_id, false, true)
+        .await?;
+    Ok(())
+}
+
+/// The frame to hand the profile's mediator: `packed` wrapped in a `forward`
+/// to `recipient`, or `packed` itself when `recipient` is that mediator. A
+/// mediator refuses a forward whose next hop is its own DID (#1265).
+async fn mediator_frame(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    mediator_did: &str,
+    recipient: &str,
+    packed: String,
+) -> Result<String, ATMError> {
+    if affinidi_did_common::scid::same_reference(recipient, mediator_did) {
+        return Ok(packed);
+    }
+    let (_, forward) = atm
+        .routing()
+        .forward_message(profile, false, &packed, mediator_did, recipient, None, None)
+        .await?;
+    Ok(forward)
 }
 
 /// Builds and sends a problem report to the message's sender. See
@@ -164,19 +196,15 @@ pub(crate) async fn send_message(
         .mediator
         .ok_or_else(|| DIDCommServiceError::MissingMediator(profile.inner.alias.clone()))?;
 
-    let sending_result = atm
-        .forward_and_send_message(
-            profile,
-            false,
-            &packed_msg,
-            Some(&message_id),
-            &mediator_did,
-            recipient_did,
-            None,
-            None,
-            false,
-        )
-        .await;
+    let sending_result = send_via_mediator(
+        atm,
+        profile,
+        &mediator_did,
+        recipient_did,
+        packed_msg,
+        &message_id,
+    )
+    .await;
 
     if let Err(sending_error) = sending_result {
         warn!(profile = %profile.inner.alias, error = ?sending_error, "Failed to send message");
@@ -189,6 +217,11 @@ pub(crate) async fn send_message(
 
 #[cfg(test)]
 mod tests {
+    use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+    use affinidi_messaging_sdk::config::ATMConfig;
+    use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
+    use affinidi_tdk_common::{TDKSharedState, config::TDKConfig};
+
     use super::*;
 
     #[test]
@@ -208,37 +241,32 @@ mod tests {
         ));
     }
 
+    // A did:peer with an Ed25519 signing key and an X25519 key-agreement
+    // key; returns the DID and its key-agreement secret only.
+    fn peer() -> (String, Secret) {
+        let ed25519 = Secret::generate_ed25519(None, None);
+        let mut x25519 = Secret::generate_x25519(None, None).unwrap();
+        let keys = [
+            PeerCreateKey::from_multibase(
+                PeerKeyPurpose::Verification,
+                ed25519.get_public_keymultibase().unwrap(),
+            ),
+            PeerCreateKey::from_multibase(
+                PeerKeyPurpose::Encryption,
+                x25519.get_public_keymultibase().unwrap(),
+            ),
+        ];
+        let did = DID::generate_peer(&keys, None).unwrap().0.to_string();
+        x25519.id = format!("{did}#key-2");
+        (did, x25519)
+    }
+
     /// `sign_messages` decides whether a reply is signed: off (the default),
     /// the reply is authcrypted only, so a profile with no signing secret
     /// packs it and fails later only for want of a mediator; on, the same
     /// profile fails at signing, before anything is sent.
     #[tokio::test]
     async fn sign_messages_decides_whether_a_reply_is_signed() {
-        use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
-        use affinidi_messaging_sdk::config::ATMConfig;
-        use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
-        use affinidi_tdk_common::{TDKSharedState, config::TDKConfig};
-
-        // A did:peer with an Ed25519 signing key and an X25519 key-agreement
-        // key; returns the DID and its key-agreement secret only.
-        fn peer() -> (String, Secret) {
-            let ed25519 = Secret::generate_ed25519(None, None);
-            let mut x25519 = Secret::generate_x25519(None, None).unwrap();
-            let keys = [
-                PeerCreateKey::from_multibase(
-                    PeerKeyPurpose::Verification,
-                    ed25519.get_public_keymultibase().unwrap(),
-                ),
-                PeerCreateKey::from_multibase(
-                    PeerKeyPurpose::Encryption,
-                    x25519.get_public_keymultibase().unwrap(),
-                ),
-            ];
-            let did = DID::generate_peer(&keys, None).unwrap().0.to_string();
-            x25519.id = format!("{did}#key-2");
-            (did, x25519)
-        }
-
         let (service, service_x25519) = peer();
         let (requester, _) = peer();
         let tdk = TDKSharedState::new(TDKConfig::headless().unwrap())
@@ -282,5 +310,54 @@ mod tests {
                 && signed.to_string().contains("signing"),
             "{signed:?}"
         );
+    }
+
+    /// #1265: a message for the profile's own mediator goes to it directly, as
+    /// the mediator refuses a forward to itself; any other recipient is still
+    /// reached through a forward.
+    #[tokio::test]
+    async fn only_a_message_for_another_recipient_is_forwarded() {
+        let (service, service_x25519) = peer();
+        let (mediator, mediator_x25519) = peer();
+        let (other, _) = peer();
+        // One ATM holds both keys, so it can open what the mediator receives.
+        let tdk = TDKSharedState::new(TDKConfig::headless().unwrap())
+            .await
+            .unwrap();
+        tdk.secrets_resolver().insert(service_x25519).await;
+        tdk.secrets_resolver().insert(mediator_x25519).await;
+        let config = ATMConfig::builder()
+            .with_unpack_forwards(false)
+            .build()
+            .unwrap();
+        let atm = ATM::new(config, Arc::new(tdk)).await.unwrap();
+        let profile = Arc::new(
+            ATMProfile::new(&atm, None, service.clone(), None)
+                .await
+                .unwrap(),
+        );
+
+        for (recipient, forwarded) in [(&mediator, false), (&other, true)] {
+            let reply = Message::build("r-1", "example/v1", serde_json::json!({}))
+                .from(service.clone())
+                .to(recipient.clone())
+                .finalize();
+            let (packed, _) = atm
+                .pack_encrypted(&reply, recipient, Some(&service), None)
+                .await
+                .unwrap();
+            let frame = mediator_frame(&atm, &profile, &mediator, recipient, packed)
+                .await
+                .unwrap();
+            // Either way the outermost envelope is one the mediator can open.
+            let (received, _) = atm.unpack(&frame).await.unwrap();
+            if forwarded {
+                assert_eq!(received.typ, "https://didcomm.org/routing/2.0/forward");
+                assert_eq!(received.body["next"], recipient.as_str());
+            } else {
+                assert_eq!(received.typ, "example/v1");
+                assert_eq!(received.id, "r-1");
+            }
+        }
     }
 }
