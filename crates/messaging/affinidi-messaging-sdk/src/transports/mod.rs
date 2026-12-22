@@ -311,6 +311,10 @@ impl ATM {
     /// - delay_milli: The time to wait before delivering the message
     ///   NOTE: If negative, picks a random delay between 0 and the absolute value
     /// - wait_for_response: Whether to wait for a message response from the mediator
+    ///
+    /// When `next_did` is `target_did` itself, `message` is sent to it as is: a
+    /// mediator refuses a forward whose next hop is its own DID. `expires_time`
+    /// and `delay_milli` belong to the forward, so they do not apply then.
     #[allow(clippy::too_many_arguments)]
     pub async fn forward_and_send_message(
         &self,
@@ -324,10 +328,8 @@ impl ATM {
         delay_milli: Option<i64>,
         wait_for_response: bool,
     ) -> Result<SendMessageResponse, ATMError> {
-        // Wrap the message in a forward message
-        let forwarded_message = self
-            .routing()
-            .forward_message(
+        let (frame_id, frame) = self
+            .forward_frame(
                 profile,
                 anonymous,
                 message,
@@ -337,21 +339,39 @@ impl ATM {
                 delay_milli,
             )
             .await?;
+        let msg_id = msg_id.unwrap_or(&frame_id);
 
-        let msg_id = if let Some(msg_id) = msg_id {
-            msg_id
-        } else {
-            forwarded_message.0.as_str()
-        };
+        self.send_message(profile, &frame, msg_id, wait_for_response, true)
+            .await
+    }
 
-        self.send_message(
-            profile,
-            &forwarded_message.1,
-            msg_id,
-            wait_for_response,
-            true,
-        )
-        .await
+    /// The frame to hand `target_did`, and its id: `message` wrapped in a
+    /// `forward` to `next_did`, or `message` itself when both are the same DID.
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_frame(
+        &self,
+        profile: &Arc<ATMProfile>,
+        anonymous: bool,
+        message: &str,
+        target_did: &str,
+        next_did: &str,
+        expires_time: Option<u64>,
+        delay_milli: Option<i64>,
+    ) -> Result<(String, String), ATMError> {
+        if affinidi_did_common::scid::same_reference(next_did, target_did) {
+            return Ok((uuid::Uuid::new_v4().to_string(), message.to_owned()));
+        }
+        self.routing()
+            .forward_message(
+                profile,
+                anonymous,
+                message,
+                target_did,
+                next_did,
+                expires_time,
+                delay_milli,
+            )
+            .await
     }
 
     /// Sends `packed`, already encrypted to `recipient`, by way of the
@@ -364,31 +384,18 @@ impl ATM {
         recipient: &str,
     ) -> Result<SendMessageResponse, ATMError> {
         let (_, mediator_did) = profile.dids()?;
-        let frame = self
-            .own_mediator_frame(profile, mediator_did, packed, recipient)
-            .await?;
-        self.send_message(profile, &frame, msg_id, false, false)
-            .await
-    }
-
-    /// The frame to hand the profile's mediator: `packed` wrapped in a
-    /// `forward` to `recipient`, or `packed` itself when `recipient` is that
-    /// mediator, which refuses a forward whose next hop is its own DID.
-    async fn own_mediator_frame(
-        &self,
-        profile: &Arc<ATMProfile>,
-        mediator_did: &str,
-        packed: String,
-        recipient: &str,
-    ) -> Result<String, ATMError> {
-        if affinidi_did_common::scid::same_reference(recipient, mediator_did) {
-            return Ok(packed);
-        }
-        let (_, forward) = self
-            .routing()
-            .forward_message(profile, false, &packed, mediator_did, recipient, None, None)
-            .await?;
-        Ok(forward)
+        self.forward_and_send_message(
+            profile,
+            false,
+            &packed,
+            Some(msg_id),
+            mediator_did,
+            recipient,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// send_didcomm_message
@@ -499,8 +506,8 @@ mod tests {
                 .pack_encrypted(&message, recipient, Some(&me), None)
                 .await
                 .unwrap();
-            let frame = atm
-                .own_mediator_frame(&profile, &mediator, packed, recipient)
+            let (_, frame) = atm
+                .forward_frame(&profile, false, &packed, &mediator, recipient, None, None)
                 .await
                 .unwrap();
             let (received, _) = atm.unpack(&frame).await.unwrap();
