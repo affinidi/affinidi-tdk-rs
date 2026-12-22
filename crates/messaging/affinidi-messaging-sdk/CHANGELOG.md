@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.59.2] - 2026-12-22
+
+- **Fixed (send behaviour):** `DidCommTransport::send` and `ATM::send_to` send a message
+  addressed to the profile's own mediator to it directly, instead of wrapped in a `forward`
+  whose next hop is that same mediator, which the mediator refuses (#1265). Messages to any
+  other recipient are forwarded as before.
+- **Fixed:** `unpack` and `unpack_forward` open a forward whose base64 attachment is unpadded,
+  which is what `forward_message` writes. Only padded base64 was accepted, so about two in
+  three forwards built by this SDK were refused. Padded attachments still open.
+
 ## [0.59.1] - 2026-12-21
 
 Send and open `HPKE-10-KE` (MLKEM1024-P384) anoncrypt envelopes, beside the hybrid and classical ones (`post-quantum`).

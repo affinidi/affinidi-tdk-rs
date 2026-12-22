@@ -1367,7 +1367,7 @@ impl TrustTasksOps<'_> {
         msg_ids: &[String],
         urgency: Option<wake::request::v0_1::PayloadUrgency>,
     ) -> Result<(), ATMError> {
-        let (profile_did, own_mediator) = profile.dids()?;
+        let (profile_did, _) = profile.dids()?;
         let ids = wake_msg_ids(msg_ids)?;
         let addressee = wake::request::v0_1::PayloadAddressee::from_str(addressee)
             .map_err(|e| ATMError::MsgSendError(format!("invalid addressee: {e}")))?;
@@ -1404,25 +1404,9 @@ impl TrustTasksOps<'_> {
             .await
             .map_err(|e| ATMError::MsgSendError(format!("couldn't pack Trust Task: {e}")))?;
 
-        if affinidi_did_common::scid::same_reference(mediator_did, own_mediator) {
-            self.atm
-                .send_message(profile, &packed, &msg_id, false, false)
-                .await?;
-        } else {
-            self.atm
-                .forward_and_send_message(
-                    profile,
-                    false,
-                    &packed,
-                    Some(&msg_id),
-                    own_mediator,
-                    mediator_did,
-                    None,
-                    None,
-                    false,
-                )
-                .await?;
-        }
+        self.atm
+            .send_via_own_mediator(profile, packed, &msg_id, mediator_did)
+            .await?;
         Ok(())
     }
 

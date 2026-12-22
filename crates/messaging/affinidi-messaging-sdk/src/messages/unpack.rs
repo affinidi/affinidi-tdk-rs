@@ -1,11 +1,21 @@
 use crate::{ATM, SharedState, errors::ATMError, messages::compat::UnpackMetadata};
 use affinidi_messaging_didcomm::message::Message;
 use affinidi_secrets_resolver::SecretsResolver;
-use base64::{Engine, prelude::BASE64_URL_SAFE};
+use base64::{
+    Engine, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
 use tracing::{Instrument, Level, debug, span, warn};
 
 use crate::config::UnpackPolicy;
 use crate::messages::wrapping::{CryptoLayer, EncLayerKind, MessageWrappingType};
+
+/// Decodes a forward's base64url attachment with or without padding:
+/// `forward_message` writes none (DIDComm v2.1 base64url), other senders may.
+const FORWARD_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 impl ATM {
     pub async fn unpack(&self, message: &str) -> Result<(Message, UnpackMetadata), ATMError> {
@@ -1182,7 +1192,7 @@ impl SharedState {
                         ))
                     })
                 } else if let Some(base64_value) = &attachment.data.base64 {
-                    let bytes = BASE64_URL_SAFE.decode(base64_value).map_err(|e| {
+                    let bytes = FORWARD_BASE64.decode(base64_value).map_err(|e| {
                         ATMError::MsgReceiveError(format!(
                             "Attachment data is in Base64 format, but cannot be decoded: {e}"
                         ))
@@ -2195,7 +2205,7 @@ mod tests {
 
     /// Wraps inner_json in a forward envelope with a Base64 attachment.
     fn wrap_in_forward_base64(inner_json: &str, expires_time: Option<u64>) -> Message {
-        let encoded = BASE64_URL_SAFE.encode(inner_json.as_bytes());
+        let encoded = FORWARD_BASE64.encode(inner_json.as_bytes());
         let attachment = Attachment::base64(encoded)
             .id("fwd-1".to_string())
             .finalize();
@@ -2478,7 +2488,7 @@ mod tests {
     #[test]
     fn extract_forward_payload_base64_invalid_utf8() {
         let invalid_utf8: [u8; 4] = [0xFF, 0xFE, 0xFD, 0xFC];
-        let encoded = BASE64_URL_SAFE.encode(invalid_utf8);
+        let encoded = FORWARD_BASE64.encode(invalid_utf8);
         let attachment = Attachment::base64(encoded)
             .id("fwd-bad-utf8".to_string())
             .finalize();

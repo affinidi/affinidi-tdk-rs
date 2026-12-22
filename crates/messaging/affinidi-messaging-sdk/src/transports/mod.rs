@@ -354,6 +354,43 @@ impl ATM {
         .await
     }
 
+    /// Sends `packed`, already encrypted to `recipient`, by way of the
+    /// profile's own mediator, without waiting for a reply.
+    pub(crate) async fn send_via_own_mediator(
+        &self,
+        profile: &Arc<ATMProfile>,
+        packed: String,
+        msg_id: &str,
+        recipient: &str,
+    ) -> Result<SendMessageResponse, ATMError> {
+        let (_, mediator_did) = profile.dids()?;
+        let frame = self
+            .own_mediator_frame(profile, mediator_did, packed, recipient)
+            .await?;
+        self.send_message(profile, &frame, msg_id, false, false)
+            .await
+    }
+
+    /// The frame to hand the profile's mediator: `packed` wrapped in a
+    /// `forward` to `recipient`, or `packed` itself when `recipient` is that
+    /// mediator, which refuses a forward whose next hop is its own DID.
+    async fn own_mediator_frame(
+        &self,
+        profile: &Arc<ATMProfile>,
+        mediator_did: &str,
+        packed: String,
+        recipient: &str,
+    ) -> Result<String, ATMError> {
+        if affinidi_did_common::scid::same_reference(recipient, mediator_did) {
+            return Ok(packed);
+        }
+        let (_, forward) = self
+            .routing()
+            .forward_message(profile, false, &packed, mediator_did, recipient, None, None)
+            .await?;
+        Ok(forward)
+    }
+
     /// send_didcomm_message
     /// - msg: Packed DIDComm message that we want to send
     /// - return_response: Whether to return the response from the API
@@ -410,7 +447,104 @@ impl ATM {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ATMConfig;
+    use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+    use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
+    use affinidi_tdk_common::{TDKSharedState, config::TDKConfig};
     use serde_json::json;
+
+    /// A did:peer with an X25519 key-agreement key, and that key's secret.
+    fn peer() -> (String, Secret) {
+        let mut key = Secret::generate_x25519(None, None).unwrap();
+        let create = PeerCreateKey::from_multibase(
+            PeerKeyPurpose::Encryption,
+            key.get_public_keymultibase().unwrap(),
+        );
+        let did = DID::generate_peer(&[create], None).unwrap().0.to_string();
+        key.id = format!("{did}#key-1");
+        (did, key)
+    }
+
+    async fn atm_with(keys: Vec<Secret>, unpack_forwards: bool) -> ATM {
+        let tdk = TDKSharedState::new(TDKConfig::headless().unwrap())
+            .await
+            .unwrap();
+        for key in keys {
+            tdk.secrets_resolver().insert(key).await;
+        }
+        let config = ATMConfig::builder()
+            .with_unpack_forwards(unpack_forwards)
+            .build()
+            .unwrap();
+        ATM::new(config, Arc::new(tdk)).await.unwrap()
+    }
+
+    /// A message for the profile's own mediator goes to it directly, as the
+    /// mediator refuses a forward to itself; any other recipient is still
+    /// reached through a forward (#1265).
+    #[tokio::test]
+    async fn only_a_message_for_another_recipient_is_forwarded() {
+        let (me, my_key) = peer();
+        let (mediator, mediator_key) = peer();
+        let (other, _) = peer();
+        // One ATM holds both keys, so it can open what the mediator receives.
+        let atm = atm_with(vec![my_key, mediator_key], false).await;
+        let profile = Arc::new(ATMProfile::new(&atm, None, me.clone(), None).await.unwrap());
+        for (recipient, forwarded) in [(&mediator, false), (&other, true)] {
+            let message = Message::build("m-1", "example/v1", json!({}))
+                .from(me.clone())
+                .to(recipient.clone())
+                .finalize();
+            let (packed, _) = atm
+                .pack_encrypted(&message, recipient, Some(&me), None)
+                .await
+                .unwrap();
+            let frame = atm
+                .own_mediator_frame(&profile, &mediator, packed, recipient)
+                .await
+                .unwrap();
+            let (received, _) = atm.unpack(&frame).await.unwrap();
+            if forwarded {
+                assert_eq!(received.typ, "https://didcomm.org/routing/2.0/forward");
+                assert_eq!(received.body["next"], recipient.as_str());
+            } else {
+                assert_eq!(received.typ, "example/v1");
+            }
+        }
+    }
+
+    /// `unpack` opens a forward `forward_message` built, whatever the length of
+    /// the message inside: its base64 is unpadded, so three consecutive
+    /// lengths cover every padding.
+    #[tokio::test]
+    async fn a_forward_the_sdk_built_unpacks_at_every_length() {
+        let (me, my_key) = peer();
+        let atm = atm_with(vec![my_key], true).await;
+        let profile = Arc::new(ATMProfile::new(&atm, None, me.clone(), None).await.unwrap());
+        // Authcrypted base64url grows unevenly, so take one packed message and
+        // pad its JSON with whitespace to reach each length.
+        let message = Message::build("m-1", "example/v1", json!({}))
+            .from(me.clone())
+            .to(me.clone())
+            .finalize();
+        let (packed, _) = atm
+            .pack_encrypted(&message, &me, Some(&me), None)
+            .await
+            .unwrap();
+        for extra in 0..3 {
+            let inner = format!("{packed}{}", " ".repeat(extra));
+            let (_, forward) = atm
+                .routing()
+                .forward_message(&profile, false, &inner, &me, &me, None, None)
+                .await
+                .unwrap();
+            let (received, _) = atm
+                .unpack(&forward)
+                .await
+                .unwrap_or_else(|e| panic!("length {}: {e}", inner.len()));
+            assert_eq!(received.id, "m-1");
+        }
+    }
 
     #[test]
     fn a_rest_reply_is_fetched_by_the_id_the_mediator_stored_it_under() {
