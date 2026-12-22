@@ -134,7 +134,7 @@ jobs:
       # Pin cargo-fuzz (SEC-3898): unpinned, this pulls the newest release on
       # every run, which is both non-reproducible and a supply-chain intake.
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-fuzz@0.13.2
 
