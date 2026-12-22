@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.17.5] - 2026-12-21
+
+Split `HPKE-10-KE` decrypt so the CEK can be unwrapped by a remote key holder, behind `post-quantum`
+
+- **Added: `hpke_10_ke_unwrap_request`, `Hpke10KeUnwrapRequest` and `decrypt_hpke_10_ke_with_cek`.** `decrypt_hpke_10_ke` is now these two steps around a local unwrap; its behaviour is unchanged.
+
 ## [0.17.4] - 2026-12-21
 
 JOSE `HPKE-10-KE` (MLKEM1024-P384) anoncrypt beside the hybrid envelope, behind `post-quantum`
