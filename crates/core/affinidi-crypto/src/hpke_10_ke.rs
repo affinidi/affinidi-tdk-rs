@@ -158,6 +158,8 @@ pub struct SealedCek {
 }
 
 /// Seal `cek` to `recipient` for a JWE whose content encryption is `enc`.
+///
+/// HPKE base mode: the sender is anonymous, so a recipient cannot tell who sealed it.
 pub fn seal_cek(enc: &str, cek: &[u8], recipient: &PublicKey) -> Result<SealedCek> {
     let pk = <Kem as KemTrait>::PublicKey::from_bytes(recipient.0.as_slice())
         .map_err(|_| CryptoError::KeyError("invalid HPKE-10-KE public key".into()))?;
@@ -182,6 +184,8 @@ pub fn seal_cek(enc: &str, cek: &[u8], recipient: &PublicKey) -> Result<SealedCe
 ///
 /// Any failure (wrong `alg`, sizes, key, tampering) is the same generic
 /// error, so a caller cannot tell them apart.
+///
+/// HPKE base mode: success does not show who sealed the key.
 pub fn unwrap_cek(
     alg: &str,
     enc: &str,
@@ -371,6 +375,119 @@ mod tests {
             &sealed.encrypted_key,
             &PrivateKey::generate()
         ));
+    }
+
+    /// `ek` is `ct_pq (1568) || ct_t`, ct_t a 97-byte SEC1 P-384 point.
+    const CT_PQ_LEN: usize = ENC_LEN - 97;
+
+    /// Every malformed `ek` must give the one generic error, never a distinct one.
+    fn assert_generic_refusal(ek: &[u8], sealed: &SealedCek, key: &PrivateKey) {
+        match unwrap_cek(ALG, CEK_ENC, ek, &sealed.encrypted_key, key) {
+            Err(CryptoError::KeyWrap(m)) => assert_eq!(m, "HPKE-10-KE unwrap failed"),
+            other => panic!("expected the generic unwrap error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_unwrap_refuses_malformed_p384_part_with_generic_error() {
+        let key = PrivateKey::generate();
+        let sealed = seal_for(&key, &[1u8; 64]);
+        assert_eq!(sealed.ek[CT_PQ_LEN], 0x04, "uncompressed SEC1 point");
+
+        let with_t = |t: &[u8]| {
+            let mut ek = sealed.ek[..CT_PQ_LEN].to_vec();
+            ek.extend_from_slice(t);
+            assert_eq!(ek.len(), ENC_LEN);
+            ek
+        };
+        let valid_t = &sealed.ek[CT_PQ_LEN..];
+
+        // Off-curve: y flipped.
+        let mut t = valid_t.to_vec();
+        t[96] ^= 1;
+        assert_generic_refusal(&with_t(&t), &sealed, &key);
+
+        // Point at infinity (SEC1 0x00) padded to length.
+        assert_generic_refusal(&with_t(&[0u8; 97]), &sealed, &key);
+
+        // Compressed form (0x02 || x) padded to length.
+        let mut t = vec![0x02];
+        t.extend_from_slice(&valid_t[1..49]);
+        t.resize(97, 0);
+        assert_generic_refusal(&with_t(&t), &sealed, &key);
+
+        // Hybrid / unknown prefixes.
+        for tag in [0x05u8, 0x06, 0x07, 0xff] {
+            let mut t = valid_t.to_vec();
+            t[0] = tag;
+            assert_generic_refusal(&with_t(&t), &sealed, &key);
+        }
+
+        // Coordinates >= the field prime p (all 0xff, and x = p exactly).
+        assert_generic_refusal(
+            &with_t(&[&[0x04u8][..], &[0xffu8; 96]].concat()),
+            &sealed,
+            &key,
+        );
+        let p384: [u8; 48] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut t = vec![0x04];
+        t.extend_from_slice(&p384);
+        t.extend_from_slice(&valid_t[49..]);
+        assert_generic_refusal(&with_t(&t), &sealed, &key);
+
+        // All-zero point body with the uncompressed tag: (0, 0) is off-curve.
+        let mut t = vec![0u8; 97];
+        t[0] = 0x04;
+        assert_generic_refusal(&with_t(&t), &sealed, &key);
+    }
+
+    /// Pins that the library, not only the AEAD, refuses a bad P-384 part before any ECDH.
+    #[test]
+    fn test_library_refuses_bad_p384_part_before_decapsulation() {
+        let key = PrivateKey::generate();
+        let sealed = seal_for(&key, &[1u8; 64]);
+        let valid_t = sealed.ek[CT_PQ_LEN..].to_vec();
+        let with_t = |t: &[u8]| [&sealed.ek[..CT_PQ_LEN], t].concat();
+
+        // Rejected when parsing: infinity (SEC1 0x00 identity), compressed, unknown tag.
+        let mut compressed = vec![0x02];
+        compressed.extend_from_slice(&valid_t[1..49]);
+        let mut unknown = valid_t.clone();
+        unknown[0] = 0x06;
+        for t in [vec![0u8], compressed, unknown] {
+            let mut ek = with_t(&[]);
+            ek.extend_from_slice(&t);
+            assert!(<Kem as KemTrait>::EncappedKey::from_bytes(&ek).is_err());
+        }
+
+        // Rejected by decap's on-curve check: off-curve y, and (0, 0).
+        let mut off_curve = valid_t.clone();
+        off_curve[96] ^= 1;
+        let mut zero = vec![0u8; 97];
+        zero[0] = 0x04;
+        for t in [off_curve, zero] {
+            let encapped = <Kem as KemTrait>::EncappedKey::from_bytes(&with_t(&t))
+                .expect("well-formed uncompressed point parses");
+            assert!(<Kem as KemTrait>::decap(&key.kem_key(), None, &encapped).is_err());
+        }
+    }
+
+    #[test]
+    fn test_unwrap_refuses_tampered_mlkem_part_with_generic_error() {
+        let key = PrivateKey::generate();
+        let sealed = seal_for(&key, &[1u8; 64]);
+        // ML-KEM implicit rejection yields a random secret, so AEAD open fails.
+        for i in [0, 1, CT_PQ_LEN / 2, CT_PQ_LEN - 1] {
+            let mut ek = sealed.ek.clone();
+            ek[i] ^= 0x80;
+            assert_generic_refusal(&ek, &sealed, &key);
+        }
+        assert_generic_refusal(&[0u8; ENC_LEN], &sealed, &key);
     }
 
     #[test]
