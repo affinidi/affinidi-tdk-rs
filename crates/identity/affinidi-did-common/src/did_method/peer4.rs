@@ -38,6 +38,10 @@ const SHA2_256_MULTIHASH: [u8; 2] = [0x12, 0x20];
 /// about 6.4 KiB) with room to spare.
 pub const MAX_ENCODED_DOCUMENT_LEN: usize = 16 * 1024;
 
+/// The longest hash segment a did:peer:4 can carry: a base58btc sha2-256
+/// multihash is at most 48 characters with its multibase prefix.
+pub const MAX_HASH_LEN: usize = 48;
+
 /// The verification relationships whose entries are references or embedded
 /// verification methods.
 const RELATIONSHIPS: [&str; 5] = [
@@ -68,6 +72,14 @@ pub(crate) fn parse(identifier: &str) -> Result<Peer4<'_>, DIDError> {
         Some((hash, document)) => (hash, Some(document)),
         None => (rest, None),
     };
+    // A sha2-256 multihash is 34 bytes: at most 47 base58 characters plus the
+    // multibase prefix. Bound the segment before decoding it, since base58
+    // decoding costs grow with the square of the input.
+    if hash.len() > MAX_HASH_LEN {
+        return Err(DIDError::InvalidMethodSpecificId(format!(
+            "did:peer:4 hash is longer than {MAX_HASH_LEN} characters"
+        )));
+    }
     let digest = affinidi_encoding::decode_base58btc(hash)
         .map_err(|e| DIDError::InvalidMethodSpecificId(format!("invalid did:peer:4 hash: {e}")))?;
     if digest.len() != 34 || digest[..2] != SHA2_256_MULTIHASH {
@@ -193,6 +205,7 @@ pub(crate) fn resolve(did: &str, identifier: &str) -> Result<Document, DIDError>
 
 #[cfg(test)]
 mod tests {
+    use super::parse;
     use crate::{DID, DIDError};
 
     /// `alice` of TSP Release 1.0 Appendix A: a long-form did:peer:4 with an
@@ -218,6 +231,15 @@ mod tests {
         assert_eq!(value["service"][0]["id"], format!("{ALICE_LONG}#tsp"));
         assert_eq!(doc.service[0].type_, vec!["tsp".to_string()]);
         assert_eq!(value["service"][0]["serviceEndpoint"]["uri"], "tsp://");
+    }
+
+    #[test]
+    fn an_overlong_hash_is_refused_before_it_is_decoded() {
+        let long = format!("4z{}", "1".repeat(100_000));
+        let error = parse(&long).err().expect("an overlong hash is refused");
+        assert!(error.to_string().contains("longer than"), "{error}");
+        let long_form = format!("{long}:z1");
+        assert!(parse(&long_form).is_err());
     }
 
     #[test]

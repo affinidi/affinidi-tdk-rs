@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.6.11] - 2026-12-23
+
+did:peer numalgo 4: the hash segment is length-bounded before it is decoded
+
+- **Fixed: unbounded base58 decode of a did:peer:4 hash.** `parse` decoded the hash segment in
+  full before any size check, so a crafted identifier with a very long hash cost quadratic
+  time. A hash longer than the new `MAX_HASH_LEN` (48 characters, a base58btc sha2-256
+  multihash with its multibase prefix) is now refused before decoding.
+
 ## [0.6.10] - 2026-12-22
 
 did:peer numalgo 4: the long form resolves, checked against its hash; the short form is refused with its own error
