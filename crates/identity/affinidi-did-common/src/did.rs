@@ -127,6 +127,11 @@ pub enum DIDError {
     InvalidUrl(String),
     /// Error during DID resolution
     ResolutionError(String),
+    /// A `did:peer:4` short form was given to resolve. It is a hash of a
+    /// document, not the document: only the long form resolves, and a short
+    /// form resolves only where the caller holds the long form it came from.
+    /// Holds the short-form DID.
+    PeerShortForm(String),
 }
 
 impl std::error::Error for DIDError {}
@@ -144,6 +149,10 @@ impl fmt::Display for DIDError {
             DIDError::InvalidFragment(msg) => write!(f, "Invalid fragment: {msg}"),
             DIDError::InvalidUrl(msg) => write!(f, "Invalid URL: {msg}"),
             DIDError::ResolutionError(msg) => write!(f, "Resolution error: {msg}"),
+            DIDError::PeerShortForm(did) => write!(
+                f,
+                "{did} is a did:peer:4 short form, which carries no document: resolve its long form"
+            ),
         }
     }
 }

@@ -19,7 +19,8 @@
 //! - [`receipt`] — `messaging/receipt/0.1` delivery receipts: consumed by every
 //!   [`MessagingService`], emitted by one built
 //!   [`with_receipts`](MessagingService::with_receipts) over a
-//!   [`ReceiptPacker`].
+//!   [`ReceiptPacker`], and only to senders a [`ReceiptPolicy`] gives
+//!   standing ([`MessagingService::with_receipt_policy`]; none without one).
 //! - [`reap`] — [`reap_loop`] / [`reap_terminal`] remove settled entries once
 //!   their retention has passed.
 //! - [`service`] — [`MessagingService`], the front-end: `send` / `request` /
@@ -47,7 +48,7 @@
 //! use affinidi_messaging_core::MessageTransport;
 //! use affinidi_messaging_delivery::{
 //!     Escalation, ExpiryEscalator, InMemoryOutboxStore, MessagingService, OutboxEntry,
-//!     OutboxStore, ReceiptPacker, TERMINAL_RETENTION, confirmation_loop_with_reach,
+//!     OutboxStore, ReceiptPacker, ReceiptPolicy, TERMINAL_RETENTION, confirmation_loop_with_reach,
 //!     drain_loop, outbox_drain_loop, reap_loop,
 //! };
 //!
@@ -65,9 +66,13 @@
 //! fn start(
 //!     transport: Arc<dyn MessageTransport>,
 //!     packer: Arc<dyn ReceiptPacker>,
+//!     // The node's own view of who has standing (access control entries,
+//!     // relationships) and of their resource bounds.
+//!     standing: Arc<dyn ReceiptPolicy>,
 //! ) -> MessagingService {
 //!     let store: Arc<dyn OutboxStore> = Arc::new(InMemoryOutboxStore::new());
-//!     let svc = MessagingService::with_receipts(transport, store.clone(), packer);
+//!     let svc = MessagingService::with_receipts(transport, store.clone(), packer)
+//!         .with_receipt_policy(standing);
 //!
 //!     // Send queued entries over whatever transport is primary.
 //!     tokio::spawn(drain_loop(store.clone(), svc.primary_handle(), Duration::from_secs(1)));
@@ -148,7 +153,7 @@ pub use outbox::{
 pub use reach::ReceiptReach;
 pub use reap::{ReapReport, TERMINAL_RETENTION, reap_loop, reap_terminal};
 pub use receipt::{
-    PackedReceipt, RECEIPT_TASK_TYPE, RECEIPT_TYPE, Receipt, ReceiptPacker, ReceiptRequest,
-    receipt_key, receipt_of,
+    PackedReceipt, RECEIPT_POLICY_TIMEOUT, RECEIPT_TASK_TYPE, RECEIPT_TYPE, Receipt, ReceiptPacker,
+    ReceiptPolicy, ReceiptRequest, receipt_key, receipt_of,
 };
 pub use service::{Delivery, MessagingService, MessagingStatus, Sent};

@@ -748,27 +748,34 @@ async fn resolve_scid(
     // choice, and could serve a copy of the log it took before a rotation, or
     // a fork signed with a leaked update key. Check what the known sources
     // serve now: the presented log must contain it.
+    //
+    // Every known source, not the first that answers (VTI-KEY-162: "MUST also
+    // check what they serve"). The book keeps at most `MAX_SOURCES`, most
+    // recent first, and the most recent is not necessarily the most current:
+    // a former host still answering with the pre-move log would otherwise
+    // vouch for a presented copy that the identity's current host has moved
+    // past. A source that does not answer vouches for nothing either way.
     if let Some(presented) = presented
         && !known.is_empty()
         && !known.contains(&presented)
     {
         for src in &known {
-            if let Ok(current) = did_scid::resolve_scid(
+            let Ok(current) = did_scid::resolve_scid(
                 &key,
                 Some(did_scid::ScidMethod::WebVH(src.clone())),
                 options.clone(),
             )
             .await
-            {
-                if let Err(e) = ScidSourceBook::below_floor(
-                    Some(&(current.version_number, current.version_id.clone())),
-                    &key,
-                    &resolution,
-                ) {
-                    error!("did:scid resolution refused: {e}");
-                    return Some(Err(e));
-                }
-                break;
+            else {
+                continue;
+            };
+            if let Err(e) = ScidSourceBook::below_floor(
+                Some(&(current.version_number, current.version_id.clone())),
+                &key,
+                &resolution,
+            ) {
+                error!("did:scid resolution refused: {e}");
+                return Some(Err(e));
             }
         }
     }

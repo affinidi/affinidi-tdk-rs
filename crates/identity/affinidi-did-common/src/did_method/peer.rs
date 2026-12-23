@@ -13,7 +13,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::one_or_many::OneOrMany;
 
 /// Peer DID algorithm number (numalgo)
+///
+/// `#[non_exhaustive]` (ADR 0003): match with a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PeerNumAlgo {
     /// Type 0: Inception key (wraps a did:key)
     InceptionKey = 0,
@@ -21,6 +24,10 @@ pub enum PeerNumAlgo {
     GenesisDoc = 1,
     /// Type 2: Multiple inline keys
     MultipleKeys = 2,
+    /// Type 4: a hash of an encoded document (short form), optionally
+    /// followed by the document itself (long form,
+    /// `did:peer:4<hash>:<document>`). Only the long form resolves.
+    HashedDocument = 4,
 }
 
 impl PeerNumAlgo {
@@ -30,6 +37,7 @@ impl PeerNumAlgo {
             '0' => Some(PeerNumAlgo::InceptionKey),
             '1' => Some(PeerNumAlgo::GenesisDoc),
             '2' => Some(PeerNumAlgo::MultipleKeys),
+            '4' => Some(PeerNumAlgo::HashedDocument),
             _ => None,
         }
     }
@@ -40,6 +48,7 @@ impl PeerNumAlgo {
             PeerNumAlgo::InceptionKey => '0',
             PeerNumAlgo::GenesisDoc => '1',
             PeerNumAlgo::MultipleKeys => '2',
+            PeerNumAlgo::HashedDocument => '4',
         }
     }
 }
@@ -110,7 +119,7 @@ pub enum PeerError {
     #[error("Syntax error in service definition: {0}")]
     ServiceSyntaxError(String),
 
-    #[error("Unsupported numalgo. Only 0 and 2 are supported")]
+    #[error("Unsupported numalgo. Only 0, 2 and 4 are supported")]
     UnsupportedNumalgo,
 
     #[error("Key parsing error: {0}")]
@@ -520,11 +529,16 @@ mod tests {
         assert_eq!(PeerNumAlgo::from_char('0'), Some(PeerNumAlgo::InceptionKey));
         assert_eq!(PeerNumAlgo::from_char('1'), Some(PeerNumAlgo::GenesisDoc));
         assert_eq!(PeerNumAlgo::from_char('2'), Some(PeerNumAlgo::MultipleKeys));
+        assert_eq!(
+            PeerNumAlgo::from_char('4'),
+            Some(PeerNumAlgo::HashedDocument)
+        );
     }
 
     #[test]
     fn numalgo_from_char_invalid() {
         assert_eq!(PeerNumAlgo::from_char('3'), None);
+        assert_eq!(PeerNumAlgo::from_char('5'), None);
         assert_eq!(PeerNumAlgo::from_char('x'), None);
     }
 
@@ -537,7 +551,7 @@ mod tests {
 
     #[test]
     fn numalgo_roundtrip() {
-        for c in ['0', '1', '2'] {
+        for c in ['0', '1', '2', '4'] {
             let algo = PeerNumAlgo::from_char(c).unwrap();
             assert_eq!(algo.to_char(), c);
         }

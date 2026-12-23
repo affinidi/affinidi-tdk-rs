@@ -1,5 +1,12 @@
 # Affinidi Messaging Core Changelog
 
+## [0.1.16] - 2026-12-22
+
+Documentation: delivery ids cite TSP binding 0.3 (TSP Release 1.0)
+
+Doc comments only. No API or behaviour change. `MAX_DELIVERY_ID_LEN` (256) is the same
+under TSP binding 0.3 §2.1 as under 0.2.
+
 ## [0.1.15] - 2026-11-15
 
 `RelationshipChange` is `#[must_use]` (AgenticSec #528)

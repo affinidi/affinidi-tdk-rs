@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.10] - 2026-12-22
+
+did:peer numalgo 4: the long form resolves, checked against its hash; the short form is refused with its own error
+
+- **Added: did:peer numalgo 4.** `did:peer:4<hash>:<document>` (long form) parses only if
+  `<hash>` is the sha2-256 multihash of the encoded document's characters and the document
+  is multicodec-`json` JSON. It resolves offline to that document with `id` set to the long
+  form, the short form in `alsoKnownAs`, each method's `controller` defaulted to the DID,
+  and relative references (`#key-1`) made absolute against the DID. An encoded document
+  longer than `MAX_ENCODED_DOCUMENT_LEN` (16 KiB) is refused before it is decoded.
+  `did:peer:4<hash>` (short form) parses. Resolving it fails with the new
+  `DIDError::PeerShortForm`, because it carries no document. Needed for TSP identifiers and
+  shared-connect links (VTI-LNK-152).
+- **Added: `PeerNumAlgo::HashedDocument` (`4`). `PeerNumAlgo` is now `#[non_exhaustive]`**
+  (ADR 0003). This is technically breaking for a downstream exhaustive `match`, so it ships as
+  a patch per ADR 0003 point 3, because affinidi-did-common is pinned externally. No crate in
+  the workspace or the local registry matches on it.
+- **Added: `DIDError::PeerShortForm`.** `DIDError` is already `#[non_exhaustive]`.
+- **Dependency:** `sha2` (workspace version, already in the graph through affinidi-crypto) is
+  now named directly.
+
 ## [0.6.9] - 2026-12-21
 
 Service accept profile for `HPKE-10-KE`, behind `post-quantum`

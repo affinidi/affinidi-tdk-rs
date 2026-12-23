@@ -1,5 +1,26 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.6] - 2026-12-22
+
+A presented did:scid source is checked against every known source, and a did:scid document is cached for at most a day (VTI-KEY-162)
+
+- **Fixed (behaviour): a `did:scid` DID URL whose `src` is new is checked against
+  every source the `ScidSourceBook` holds for the SCID**, not only the first that
+  answers. A former host still serving the pre-move log could vouch for a
+  presented copy that the identity's current host had already moved past.
+  VTI-KEY-162 says a node "MUST also check what they serve". A source that does
+  not answer is skipped, as before. A resolution is refused (`behind`, or
+  `forks`) when any source that answers serves a later version, or one the
+  presented log does not contain. Resolving with a new `src` now fetches from
+  every known source (at most `ScidSourceBook::MAX_SOURCES`, 4), where it
+  stopped at the first that answered.
+- **Changed (behaviour): a resolved `did:scid` document is cached for at most 24
+  hours**, however long `cache_ttl` is set (VTI-KEY-162 bounds a first-contact
+  resolution by VTI-KEY-134). The default `cache_ttl` (300 s) is unaffected.
+  Not yet done: expiring a did:scid entry at the log's own `ttl` parameter when
+  that is shorter. The cache keeps a bare `Document`, so it does not have the
+  log's `ttl`.
+
 ## [0.11.5] - 2026-12-22
 
 A post-quantum client's did:peer:2 with a key for DIDComm and one for TSP passes the default size guard

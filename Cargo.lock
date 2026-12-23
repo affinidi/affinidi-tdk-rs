@@ -184,13 +184,14 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.9"
+version = "0.6.10"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
  "base64 0.23.1",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "url",
  "x25519-dalek",
@@ -239,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -481,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -495,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-delivery"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -536,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm-service"
-version = "0.47.1"
+version = "0.48.0"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -623,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.59.4"
+version = "0.60.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -868,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.61.0"
+version = "0.62.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -987,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -2383,7 +2384,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.7",
+ "syn 1.0.109",
 ]
 
 [[package]]

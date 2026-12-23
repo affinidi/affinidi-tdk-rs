@@ -4,7 +4,7 @@
 //! - **Asking for a receipt.** A sender stamps a delivery id on what it sends:
 //!   [`request_receipt`] for a DIDComm message (the `delivery_id` header,
 //!   DIDComm binding 0.2 §2.1), [`tsp_envelope`] for a Trust Task carried over
-//!   TSP (the envelope's `deliveryId`, TSP binding 0.2 §2.1). Use the outbox
+//!   TSP Release 1.0 (the envelope's `deliveryId`, TSP binding 0.3 §2.1). Use the outbox
 //!   entry's idempotency key as the id, so a receipt settles that entry.
 //! - **Reading a request.** [`DidCommTransport`](crate::DidCommTransport)
 //!   surfaces the stamped id as `Inbound::delivery_id`, for DIDComm and TSP
@@ -36,8 +36,9 @@ use crate::{ATM, errors::ATMError, profiles::ATMProfile};
 pub const DELIVERY_ID_HEADER: &str = "delivery_id";
 
 /// The `type` of the TSP binding's envelope object, which carries a Trust Task
-/// as `document` and, to ask for a receipt, a `deliveryId` (TSP binding 0.2
-/// §2).
+/// as `document` and, to ask for a receipt, a `deliveryId` (TSP binding 0.3
+/// §2). The envelope `type` still names `binding/tsp/0.1`: binding 0.3 keeps
+/// it.
 pub const TSP_ENVELOPE_TYPE: &str = "https://trusttasks.org/binding/tsp/0.1/envelope";
 
 /// Ask for a delivery receipt for `message` by stamping `delivery_id` on it as
@@ -66,7 +67,7 @@ pub fn request_receipt(mut message: Message, delivery_id: &str) -> Result<Messag
 
 /// The TSP binding envelope carrying `document`, as the bytes to seal into a
 /// TSP message: `{type, document}`, plus `deliveryId` when `delivery_id` asks
-/// for a receipt (TSP binding 0.2 §2.1).
+/// for a receipt (TSP binding 0.3 §2.1).
 ///
 /// `Err` for a delivery id the binding does not allow (1 to 256 characters).
 pub fn tsp_envelope(document: &Value, delivery_id: Option<&str>) -> Result<Vec<u8>, ATMError> {

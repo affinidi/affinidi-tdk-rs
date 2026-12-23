@@ -1451,3 +1451,44 @@ mod trial_decryption {
         assert!(matches!(err, TspError::PqRequired(_)), "{err}");
     }
 }
+
+/// Each identifier's long-form `did:peer:4` resolves through
+/// affinidi-did-common, with no network, to a document whose `alsoKnownAs` is
+/// the short form the vectors use as its `id`, and whose Ed25519 key is the
+/// one the vectors give it. The `tsp` service the documents carry names
+/// `tsp://`, which is not a relay URL, so no relay is read from it.
+#[cfg(feature = "did-resolver")]
+#[test]
+fn each_long_form_did_peer_4_resolves_to_its_identifiers_keys() {
+    use affinidi_did_common::DID;
+    use affinidi_tsp::vid::{tsp_relays, vid_keys};
+    let v = Vectors::load();
+    for id in ["alice", "bob", "nested_alice", "nested_bob", "p", "q"] {
+        let long = v.id(id, "longForm");
+        let did: DID = long.parse().unwrap_or_else(|e| panic!("{id}: {e}"));
+        let doc = did
+            .method()
+            .resolve(&did)
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(doc.also_known_as, vec![v.id(id, "id")], "{id}");
+        let keys = vid_keys(&long, &doc).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(
+            keys.ed25519.map(|k| k.to_vec()),
+            Some(qb64(&v.id(id, "pkS"))),
+            "{id}"
+        );
+        assert!(tsp_relays(&doc).is_empty(), "{id}");
+
+        let short: DID = v.id(id, "id").parse().unwrap();
+        assert!(matches!(
+            short.method().resolve(&short),
+            Err(affinidi_did_common::DIDError::PeerShortForm(_))
+        ));
+    }
+    // The post-quantum identifiers' long forms (about 6.4 KiB) resolve too.
+    for id in ["pq_alice", "pq_bob"] {
+        let did: DID = v.id(id, "longForm").parse().unwrap();
+        let doc = did.method().resolve(&did).unwrap();
+        assert_eq!(doc.also_known_as, vec![v.id(id, "id")], "{id}");
+    }
+}

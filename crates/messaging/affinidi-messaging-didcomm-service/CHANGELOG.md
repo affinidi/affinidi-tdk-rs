@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.48.0] - 2026-12-22
+
+- **Changed:** affinidi-messaging-sdk 0.60, which requires affinidi-messaging-delivery 0.4.
+  With that release a delivery service sends receipts only to senders a `ReceiptPolicy`
+  gives standing (VTI-TRN-061). No source change in this crate.
+
 ## [0.47.1] - 2026-12-22
 
 - **Fixed (send behaviour):** a message addressed to the profile's own mediator is sent to it
