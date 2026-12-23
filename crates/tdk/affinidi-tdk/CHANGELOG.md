@@ -1,5 +1,11 @@
 # Changelog — `affinidi-tdk`
 
+## [0.62.0] - 2026-12-22
+
+- **Changed:** affinidi-messaging-sdk 0.60, re-exported here. It requires
+  affinidi-messaging-delivery 0.4, under which a delivery service receipts only senders a
+  `ReceiptPolicy` gives standing (VTI-TRN-061).
+
 ## [0.61.0] - 2026-12-20
 
 - **Changed:** affinidi-messaging-sdk 0.59 (hybrid post-quantum TSP; TSP send and

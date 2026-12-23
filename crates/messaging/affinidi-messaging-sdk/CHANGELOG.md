@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.60.0] - 2026-12-22
+
+requires affinidi-messaging-delivery 0.4 (receipts only to senders with standing)
+
+Breaking: `AtmReceiptPacker` implements affinidi-messaging-delivery's `ReceiptPacker`, so
+the delivery crate's major is part of this crate's API. A service must use
+affinidi-messaging-delivery 0.4 alongside this release.
+
+- **Behaviour (R3.6), from affinidi-messaging-delivery 0.4.0:** a `MessagingService` built
+  `with_receipts(…, AtmReceiptPacker)` sends no receipts until
+  `with_receipt_policy` installs a `ReceiptPolicy` that gives the sender standing (an access
+  control entry or a counted relationship, VTI-TRN-061). See that crate's changelog for
+  migrating and for restoring the old behaviour.
+- No source change in this crate.
+
 ## [0.59.5] - 2026-12-22
 
 Documentation: the receipt and envelope helpers cite TSP binding 0.3 (TSP Release 1.0)
