@@ -182,6 +182,7 @@ fn resolve_peer(did: &DID, numalgo: &PeerNumAlgo, identifier: &str) -> Result<Do
             resolve_key(&did.base_url()?, key_multibase, codec, key_multibase)
         }
         PeerNumAlgo::MultipleKeys => resolve_peer_2(did, identifier),
+        PeerNumAlgo::HashedDocument => super::peer4::resolve(did.base_url()?.as_str(), identifier),
         PeerNumAlgo::GenesisDoc => Err(DIDError::ResolutionError(
             "did:peer numalgo 1 (genesis doc) is not supported".to_string(),
         )),

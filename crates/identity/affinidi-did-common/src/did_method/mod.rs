@@ -7,6 +7,7 @@ pub(crate) mod identifier;
 pub mod key;
 pub(crate) mod parse;
 pub(crate) mod peer;
+pub(crate) mod peer4;
 pub(crate) mod resolve;
 
 use crate::did_method::peer::PeerNumAlgo;

@@ -142,6 +142,11 @@ fn parse_peer(identifier: &str) -> Result<DIDMethod, DIDError> {
                 "did:peer type 1 (genesis doc) is not supported".into(),
             ));
         }
+        PeerNumAlgo::HashedDocument => {
+            // Type 4: a hash, and for the long form the document it hashes,
+            // which must match it.
+            super::peer4::parse(identifier)?;
+        }
         PeerNumAlgo::MultipleKeys => {
             // Type 2: validate structure
             if identifier.len() < 2 || !identifier[1..].starts_with('.') {
