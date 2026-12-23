@@ -43,9 +43,12 @@ pub enum SecretTaskCommand {
         tx: oneshot::Sender<Vec<String>>,
     },
 
-    /// Every secret held for a verification method of `did` (`did#fragment`)
+    /// The secrets of `key_types` held for a verification method of `did`
+    /// (`did#fragment`). A release surface: see
+    /// [`SecretsResolver::secrets_for_did`](crate::SecretsResolver::secrets_for_did).
     SecretsForDid {
         did: String,
+        key_types: Vec<crate::secrets::KeyType>,
         tx: oneshot::Sender<Vec<Secret>>,
     },
 
@@ -117,11 +120,11 @@ fn _handle_msg(
                     .collect(),
             );
         }
-        Some(SecretTaskCommand::SecretsForDid { did, tx }) => {
+        Some(SecretTaskCommand::SecretsForDid { did, key_types, tx }) => {
             let _ = tx.send(
                 secrets_cache
                     .values()
-                    .filter(|secret| crate::is_secret_of_did(&secret.id, &did))
+                    .filter(|secret| crate::is_secret_of_did(secret, &did, &key_types))
                     .cloned()
                     .collect(),
             );

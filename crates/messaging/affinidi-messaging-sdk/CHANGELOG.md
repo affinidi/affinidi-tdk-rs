@@ -13,13 +13,21 @@ TSP opens with every X25519 and MLKEM768-X25519 key held for the profile's DID, 
     hold ends;
   - a key staged before the update that publishes it.
 
-  Receive now opens with every X25519 and `MLKEM768-X25519` secret the secrets resolver holds
-  under the profile's DID (`SecretsResolver::secrets_for_did`), whether or not the document
-  lists it, read afresh for each message. **The secrets resolver now decides which keys open
-  TSP messages:** a key stops being tried when its secret is removed, so a service must
-  remove a retiring key's secret when its hold ends and must never insert a revoked key's.
-  A service that left retired secrets in the resolver will now open messages sealed to them.
-  DIDComm is unchanged: it already looked keys up by `kid`.
+  Receive now opens with the union of the keys it used before (every X25519 and
+  `MLKEM768-X25519` key the document lists under `keyAgreement` whose secret `get_secret`
+  returns) and every secret of those types the resolver releases for the profile's DID
+  (`ThreadedSecretsResolver::try_secrets_for_did`). The same key reached both ways is
+  passed once. The set is read afresh for each message.
+- **Behaviour: the secrets resolver now decides which keys open TSP messages.** A key stops
+  being tried only when the resolver stops releasing it. With the built-in resolvers, that
+  means removing its secret: a service must remove a retiring key's secret when its hold
+  ends and must never insert a revoked key's. A service that left retired secrets in a
+  built-in resolver will now open messages sealed to them. A resolver task that keeps
+  retired keys and refuses them at `GetSecret` must refuse them at `SecretsForDid` too.
+- **A resolver that cannot answer fails the receive** with `ATMError::SecretsError`. It is
+  never read as "no keys held".
+- Private keys gathered for TSP are copied straight into buffers that are wiped on drop,
+  into vectors sized once, so no copy is left behind in a reallocation.
 - **Unchanged: outbound.** The signing key and the posture a message is sealed under still
   come from the first keys the document lists.
 - **Added: `ATM::profile_keys_changed(profile)`** drops the profile's own DID document from

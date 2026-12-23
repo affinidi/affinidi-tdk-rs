@@ -63,6 +63,11 @@ jobs:
             features: ml-dsa
           - crate: affinidi-mdoc
             features: es384,mdl
+          # `tsp` is off by default, so the SDK's TSP tests
+          # (`tsp_post_quantum.rs`, `tsp_key_rotation.rs`, and the unit tests
+          # behind the feature) compiled to nothing in the default test run.
+          - crate: affinidi-messaging-sdk
+            features: tsp,post-quantum
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

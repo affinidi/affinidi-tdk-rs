@@ -42,6 +42,7 @@ use affinidi_tsp::vid::VidKeys;
 use affinidi_tsp::{DidVidResolver, MessageType, MetaEnvelope};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use tokio::sync::RwLock;
+use zeroize::Zeroizing;
 
 use crate::ATM;
 use crate::errors::ATMError;
@@ -3547,7 +3548,7 @@ impl TspOps<'_> {
         qb2: &[u8],
     ) -> Result<affinidi_tsp::receive::Verified, ATMError> {
         let own = self.own_tsp_keys(profile_did).await?;
-        let held = self.held_decryption_keys(profile_did).await;
+        let held = self.held_decryption_keys(profile_did).await?;
         let policy = self.atm.inner.config.tsp_key_state_policy();
         let receive_policy = self.atm.inner.config.tsp_receive_policy();
         let sources = ReceiveSources {
@@ -3705,9 +3706,12 @@ impl TspOps<'_> {
         Ok(keys)
     }
 
-    /// Every TSP decryption key held for `did`: each X25519 and
-    /// `MLKEM768-X25519` secret the secrets resolver holds under it, whether
-    /// or not the DID document currently lists it.
+    /// Every TSP decryption key held for `did`: the X25519 and
+    /// `MLKEM768-X25519` keys its document lists under `keyAgreement` whose
+    /// secrets the resolver holds, as before, together with every secret of
+    /// those types the resolver releases for the DID
+    /// ([`try_secrets_for_did`](affinidi_secrets_resolver::ThreadedSecretsResolver::try_secrets_for_did)),
+    /// listed or not. The same key reached both ways is passed once.
     ///
     /// A receiver has to open what senders sealed to any key it still holds,
     /// not only the first its document lists:
@@ -3720,41 +3724,92 @@ impl TspOps<'_> {
     /// - **Staged key.** A key is held before the document update that
     ///   publishes it, so the first messages sealed to it open.
     ///
-    /// The secrets resolver is therefore what decides which keys open TSP
-    /// messages: a key stops being tried when its secret is removed, and a
-    /// revoked key's secret must never be inserted. Outbound is unaffected:
-    /// [`own_tsp_keys`](Self::own_tsp_keys) still signs with, and advertises,
-    /// the first key the document lists.
+    /// The secrets resolver therefore decides which keys open TSP messages:
+    /// `secrets_for_did` is a release surface, and a resolver must leave out a
+    /// retired key whose hold has ended and every revoked key, exactly as its
+    /// `get_secret` does. The listed keys are still fetched one by one through
+    /// `get_secret`, so a verification method named under another DID, or by
+    /// a DID spelled differently, opens as it did before.
+    ///
+    /// Outbound is unaffected: [`own_tsp_keys`](Self::own_tsp_keys) still
+    /// signs with, and advertises, the first key the document lists.
     ///
     /// Read on every receive, so a secret inserted or removed takes effect on
     /// the next message without a restart.
-    async fn held_decryption_keys(&self, did: &str) -> HeldDecryptionKeys {
-        let mut held = HeldDecryptionKeys::default();
-        for secret in self
+    ///
+    /// # Errors
+    ///
+    /// [`ATMError::DIDError`] when the profile's own DID does not resolve, and
+    /// [`ATMError::SecretsError`] when the secrets resolver cannot answer: an
+    /// unanswered listing is never read as "no keys held".
+    async fn held_decryption_keys(&self, did: &str) -> Result<HeldDecryptionKeys, ATMError> {
+        let doc = self
             .atm
             .inner
             .tdk_common
-            .secrets_resolver()
-            .secrets_for_did(did)
+            .did_resolver()
+            .resolve(did)
             .await
-        {
-            let Ok(bytes) = <[u8; 32]>::try_from(secret.get_private_bytes()) else {
-                continue;
-            };
-            match secret.get_key_type() {
-                KeyType::X25519 => held.x25519.push(bytes),
-                #[cfg(feature = "post-quantum")]
-                KeyType::MlKem768X25519 => held.hybrid.push(bytes),
-                _ => {}
+            .map_err(|e| ATMError::DIDError(format!("couldn't resolve own DID {did}: {e}")))?
+            .doc;
+        let resolver = self.atm.inner.tdk_common.secrets_resolver();
+        let types = [
+            KeyType::X25519,
+            #[cfg(feature = "post-quantum")]
+            KeyType::MlKem768X25519,
+        ];
+
+        let mut secrets = Vec::new();
+        for kid in doc.find_key_agreement(None) {
+            if let Some(secret) = resolver.get_secret(kid).await
+                && types.contains(&secret.get_key_type())
+            {
+                secrets.push(secret);
             }
         }
-        held
+        secrets.extend(
+            resolver
+                .try_secrets_for_did(did, &types)
+                .await
+                .map_err(|e| {
+                    ATMError::SecretsError(format!(
+                        "couldn't list the TSP decryption keys held for {did}: {e}"
+                    ))
+                })?,
+        );
+
+        // Sized once, so no key is left behind in a freed allocation by a
+        // growing vector; each key is copied straight into its slot.
+        let mut held = HeldDecryptionKeys::with_capacity(secrets.len());
+        for secret in &secrets {
+            let private = secret.get_private_bytes();
+            if private.len() != 32 {
+                continue;
+            }
+            let keys = match secret.get_key_type() {
+                KeyType::X25519 => &mut held.x25519,
+                #[cfg(feature = "post-quantum")]
+                KeyType::MlKem768X25519 => &mut held.hybrid,
+                _ => continue,
+            };
+            if keys.iter().any(|key| key[..] == *private) {
+                continue;
+            }
+            keys.push([0u8; 32]);
+            if let Some(slot) = keys.last_mut() {
+                slot.copy_from_slice(private);
+            }
+        }
+        Ok(held)
     }
 
     /// Extract this profile's TSP private keys `(signing_key, decryption_key)`:
     /// the Ed25519 key from its `authentication` relationship and the X25519 key
     /// from its `keyAgreement`, pulled from the secrets resolver.
-    async fn profile_tsp_keys(&self, did: &str) -> Result<([u8; 32], [u8; 32]), ATMError> {
+    async fn profile_tsp_keys(
+        &self,
+        did: &str,
+    ) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), ATMError> {
         let doc = self
             .atm
             .inner
@@ -3781,8 +3836,12 @@ impl TspOps<'_> {
     }
 
     /// First verification-method `kid` whose secret is of `want` type, as a raw
-    /// 32-byte private key.
-    async fn first_private_key(&self, kids: Vec<&str>, want: KeyType) -> Option<[u8; 32]> {
+    /// 32-byte private key, copied straight into a buffer wiped on drop.
+    async fn first_private_key(
+        &self,
+        kids: Vec<&str>,
+        want: KeyType,
+    ) -> Option<Zeroizing<[u8; 32]>> {
         for kid in kids {
             if let Some(secret) = self
                 .atm
@@ -3792,9 +3851,11 @@ impl TspOps<'_> {
                 .get_secret(kid)
                 .await
                 && secret.get_key_type() == want
-                && let Ok(bytes) = <[u8; 32]>::try_from(secret.get_private_bytes())
+                && secret.get_private_bytes().len() == 32
             {
-                return Some(bytes);
+                let mut key = Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(secret.get_private_bytes());
+                return Some(key);
             }
         }
         None
@@ -3804,31 +3865,19 @@ impl TspOps<'_> {
 /// A profile's own TSP private keys, and its DID's effective posture.
 struct OwnTspKeys {
     /// Ed25519, from `authentication`.
-    signing_key: [u8; 32],
+    signing_key: Zeroizing<[u8; 32]>,
     /// `vta/dids/_shared/0.5` §21: `pq` requires post-quantum protection on
     /// every TSP message this profile seals or opens.
     posture: CryptoPosture,
     /// The ML-DSA-65 seed, when the profile holds one.
     #[cfg(feature = "post-quantum")]
-    ml_dsa_65_seed: Option<[u8; 32]>,
+    ml_dsa_65_seed: Option<Zeroizing<[u8; 32]>>,
     /// The first listed `MLKEM768-X25519` seed, when the profile holds one.
     /// Read only to warn when a `pq` profile holds no post-quantum key;
     /// receive opens with every held key
     /// ([`TspOps::held_decryption_keys`]).
     #[cfg(feature = "post-quantum")]
-    hybrid_decryption_key: Option<[u8; 32]>,
-}
-
-impl Drop for OwnTspKeys {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.signing_key.zeroize();
-        #[cfg(feature = "post-quantum")]
-        {
-            self.ml_dsa_65_seed.zeroize();
-            self.hybrid_decryption_key.zeroize();
-        }
-    }
+    hybrid_decryption_key: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl OwnTspKeys {
@@ -3845,14 +3894,13 @@ impl OwnTspKeys {
 
     fn ml_dsa_65_seed(&self) -> Option<&[u8; 32]> {
         #[cfg(feature = "post-quantum")]
-        return self.ml_dsa_65_seed.as_ref();
+        return self.ml_dsa_65_seed.as_deref();
         #[cfg(not(feature = "post-quantum"))]
         None
     }
 }
 
 /// Every TSP decryption key a profile holds ([`TspOps::held_decryption_keys`]).
-#[derive(Default)]
 struct HeldDecryptionKeys {
     x25519: Vec<[u8; 32]>,
     #[cfg(feature = "post-quantum")]
@@ -3869,6 +3917,14 @@ impl Drop for HeldDecryptionKeys {
 }
 
 impl HeldDecryptionKeys {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            x25519: Vec::with_capacity(capacity),
+            #[cfg(feature = "post-quantum")]
+            hybrid: Vec::with_capacity(capacity),
+        }
+    }
+
     /// Every held key, hybrid first then X25519, the order §10.3 tries them
     /// in ([`affinidi_tsp::message::direct::unpack_trying`] keeps it anyway).
     fn decryption_keys(&self) -> Vec<DecryptionKey<'_>> {
@@ -3928,7 +3984,7 @@ fn seal_keys<'a>(
     };
     let signer = affinidi_tsp::vid::sender_signing_key(
         posture,
-        Some(&own.signing_key),
+        Some(&*own.signing_key),
         own.ml_dsa_65_seed(),
     )
     .map_err(|e| {
