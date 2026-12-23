@@ -47,6 +47,16 @@ use crate::vid::resolver::VidResolver;
 /// OpenWallet Foundation Labs `tsp` reference resolver.
 pub const TSP_SERVICE_TYPE: &str = "TSPTransport";
 
+/// The DID-document service `type` of a TSP relay in the spelling the TSP
+/// reference implementation uses: its `serviceEndpoint` is an object whose
+/// `uri` member is the relay's URL (`{"uri": "wss://relay.example"}`).
+///
+/// A different spelling from [`TSP_SERVICE_TYPE`], kept apart from it
+/// (draft VTI-LNK-153): a `TSPTransport` endpoint is a URL this workspace's
+/// mediators extend with `/inbound`, or a mediator DID, while a `tsp` relay URL
+/// is used exactly as published. Read it with [`tsp_relays`].
+pub const TSP_RELAY_SERVICE_TYPE: &str = "tsp";
+
 /// How many times `resolve_did` fetches a DID that `refresh` keeps evicting
 /// while the fetch is in flight before it gives up.
 const MAX_RESOLVE_ATTEMPTS: usize = 3;
@@ -808,6 +818,42 @@ struct TspServices {
     mediators: Vec<String>,
 }
 
+/// The TSP relays `doc` publishes under [`TSP_RELAY_SERVICE_TYPE`] (`tsp`), in
+/// document order: the `uri` of each endpoint object, where it is an `https`
+/// or `wss` URL.
+///
+/// Each URL is the relay itself, to be used exactly as published: no path is
+/// added to it, and none is guessed from a mediator DID (draft VTI-LNK-153).
+/// An endpoint that is not an object with a `uri` (a bare URL string, or a
+/// DID) is not a relay in this spelling and is skipped, as is any other scheme
+/// (`http`, `ws`, `tsp`): the relay is reached over TLS. A `TSPTransport`
+/// service is not read here (see [`ResolvedVid::endpoints`] and
+/// [`ResolvedVid::mediators`]).
+///
+/// This checks the form of the URL only. A caller contacting a relay from an
+/// untrusted document still applies its own host rules, such as VTI-LNK-060
+/// and VTI-LNK-061, before connecting.
+///
+/// A `did:peer:2` service abbreviated `t: "tsp"` is not found here, because
+/// affinidi-did-common expands that abbreviation to `TSPTransport` when it
+/// resolves the DID.
+///
+/// [`ResolvedVid::endpoints`]: crate::vid::ResolvedVid::endpoints
+/// [`ResolvedVid::mediators`]: crate::vid::ResolvedVid::mediators
+pub fn tsp_relays(doc: &Document) -> Vec<Url> {
+    use affinidi_did_common::service::Endpoint;
+    doc.service
+        .iter()
+        .filter(|service| service.type_.iter().any(|t| t == TSP_RELAY_SERVICE_TYPE))
+        .filter(|service| matches!(service.service_endpoint, Endpoint::Map(_)))
+        // `get_uris` reads the `uri` of an endpoint object, or of each object
+        // of an array of them, and nothing else from a map.
+        .flat_map(|service| service.service_endpoint.get_uris())
+        .filter_map(|uri| Url::parse(&uri).ok())
+        .filter(|url| matches!(url.scheme(), "https" | "wss"))
+        .collect()
+}
+
 /// Split the `TSPTransport` service endpoints of `doc` into transport URLs and
 /// mediator DIDs.
 ///
@@ -818,8 +864,10 @@ struct TspServices {
 /// request from it. A DID here is legitimate data (it says "I am mediated"), so
 /// it is kept, just not as something to connect to.
 ///
-/// Only the HTTP family is admitted as a URL: `/inbound` is appended to these,
-/// and any other scheme is something this library has no delivery rule for.
+/// Only the HTTP family is admitted as a URL: a forwarding mediator appends
+/// `/inbound` to these, and any other scheme is something this library has no
+/// delivery rule for. A relay published under the `tsp` spelling is not one
+/// of these; see [`tsp_relays`].
 fn tsp_endpoints(doc: &Document) -> TspServices {
     let mut out = TspServices::default();
     for uri in doc
@@ -841,6 +889,70 @@ fn tsp_endpoints(doc: &Document) -> TspServices {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    fn doc_with(services: serde_json::Value) -> Document {
+        serde_json::from_value(serde_json::json!({
+            "id": "did:web:relay.example",
+            "service": services,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_tsp_service_names_its_relay_exactly_as_published() {
+        let doc = doc_with(serde_json::json!([
+            {"id": "did:web:relay.example#a", "type": "tsp",
+             "serviceEndpoint": {"uri": "wss://relay.example/tsp"}},
+            {"id": "did:web:relay.example#b", "type": "tsp",
+             "serviceEndpoint": [{"uri": "https://relay.example"}]},
+        ]));
+        let relays: Vec<String> = tsp_relays(&doc).iter().map(Url::to_string).collect();
+        assert_eq!(
+            relays,
+            ["wss://relay.example/tsp", "https://relay.example/"],
+            "no path is added"
+        );
+    }
+
+    #[test]
+    fn only_tls_relay_urls_in_an_endpoint_object_are_relays() {
+        let doc = doc_with(serde_json::json!([
+            // A bare string is not the `tsp` form.
+            {"id": "did:web:relay.example#a", "type": "tsp",
+             "serviceEndpoint": "https://relay.example"},
+            // Not TLS, or not a URL a relay is reached at.
+            {"id": "did:web:relay.example#b", "type": "tsp",
+             "serviceEndpoint": {"uri": "ws://relay.example"}},
+            {"id": "did:web:relay.example#c", "type": "tsp",
+             "serviceEndpoint": {"uri": "http://relay.example"}},
+            {"id": "did:web:relay.example#d", "type": "tsp",
+             "serviceEndpoint": {"uri": "tsp://"}},
+            // A DID is never taken for a relay URL.
+            {"id": "did:web:relay.example#e", "type": "tsp",
+             "serviceEndpoint": {"uri": "did:web:mediator.example"}},
+            // The other spelling is not read here.
+            {"id": "did:web:relay.example#f", "type": "TSPTransport",
+             "serviceEndpoint": {"uri": "https://relay.example"}},
+        ]));
+        assert!(tsp_relays(&doc).is_empty());
+    }
+
+    #[test]
+    fn a_tsp_relay_is_not_a_tsptransport_endpoint() {
+        // The two spellings stay apart: a `tsp` relay does not become a URL
+        // a forwarding mediator would extend with `/inbound`.
+        let doc = doc_with(serde_json::json!([
+            {"id": "did:web:relay.example#a", "type": "tsp",
+             "serviceEndpoint": {"uri": "https://relay.example"}},
+        ]));
+        let services = tsp_endpoints(&doc);
+        assert!(services.urls.is_empty() && services.mediators.is_empty());
+    }
 }
 
 #[cfg(test)]

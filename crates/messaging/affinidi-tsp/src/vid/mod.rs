@@ -12,8 +12,9 @@ pub use did_resolver::MlDsa65VerifyingKey;
 #[cfg(feature = "did-resolver")]
 pub use did_resolver::{
     DidVidResolver, EncryptionKeyType, MLKEM768_X25519_PUB, PublishedEncryptionKey,
-    TSP_ENCRYPTION_KEY_MEMBER, TSP_SERVICE_TYPE, VidKeys, encryption_key_types, sender_signing_key,
-    sender_signing_scheme, tsp_encryption_key, vid_keys,
+    TSP_ENCRYPTION_KEY_MEMBER, TSP_RELAY_SERVICE_TYPE, TSP_SERVICE_TYPE, VidKeys,
+    encryption_key_types, sender_signing_key, sender_signing_scheme, tsp_encryption_key,
+    tsp_relays, vid_keys,
 };
 
 use serde::{Deserialize, Serialize};

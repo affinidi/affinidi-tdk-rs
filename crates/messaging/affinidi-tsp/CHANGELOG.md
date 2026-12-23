@@ -1,5 +1,22 @@
 # Affinidi TSP Changelog
 
+## [0.7.7] - 2026-12-22
+
+Read a TSP relay published under the `tsp` service spelling, as published, apart from `TSPTransport` (draft VTI-LNK-153)
+
+- **Added: `vid::tsp_relays(doc)` and `TSP_RELAY_SERVICE_TYPE` (`"tsp"`).** These return the
+  `https` or `wss` `uri` of each endpoint object of a `tsp` service, the spelling the TSP
+  reference implementation publishes. The URLs come back exactly as published: no
+  `/inbound` or other path is added, and no URL is guessed from a mediator DID. A bare URL
+  string, a DID, or any other scheme (`http`, `ws`, `tsp://`) is not a relay in this
+  spelling. The caller still applies its own host rules (VTI-LNK-060, VTI-LNK-061).
+- Behaviour: none for existing callers. `ResolvedVid::endpoints` and `mediators`,
+  `advertises_tsp`, and `vid_keys` still read `TSPTransport` services only. A `did:peer:2`
+  service abbreviated `t: "tsp"` is still expanded to `TSPTransport` by
+  affinidi-did-common, so it is not reported here.
+- Tests: the Appendix A long-form `did:peer:4` identifiers resolve offline through
+  affinidi-did-common 0.6.10 to their published keys.
+
 ## [0.7.6] - 2026-12-22
 
 A damaged post-quantum key no longer lets a sender fall back to X25519 unseen
