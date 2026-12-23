@@ -2,7 +2,7 @@
 
 ## [0.60.1] - 2026-12-23
 
-TSP opens with every X25519 and MLKEM768-X25519 key held for the profile's DID, so a key rotation drops no messages
+TSP opens with every listed key-agreement key and with keys the caller names, so a key rotation drops no messages
 
 - **Fixed (receive behaviour, R3.6):** TSP receive tried at most two keys: the first X25519
   and the first `MLKEM768-X25519` key the profile's DID document listed whose secret the
@@ -13,28 +13,29 @@ TSP opens with every X25519 and MLKEM768-X25519 key held for the profile's DID, 
     hold ends;
   - a key staged before the update that publishes it.
 
-  Receive now opens with the union of the keys it used before (every X25519 and
-  `MLKEM768-X25519` key the document lists under `keyAgreement` whose secret `get_secret`
-  returns) and every secret of those types the resolver releases for the profile's DID
-  (`ThreadedSecretsResolver::try_secrets_for_did`). The same key reached both ways is
-  passed once. The set is read afresh for each message.
-- **Behaviour: the secrets resolver now decides which keys open TSP messages.** A key stops
-  being tried only when the resolver stops releasing it. With the built-in resolvers, that
-  means removing its secret: a service must remove a retiring key's secret when its hold
-  ends and must never insert a revoked key's. A service that left retired secrets in a
-  built-in resolver will now open messages sealed to them. A resolver task that keeps
-  retired keys and refuses them at `GetSecret` must refuse them at `SecretsForDid` too.
-- **A resolver that cannot answer fails the receive** with `ATMError::SecretsError`. It is
-  never read as "no keys held".
-- Private keys gathered for TSP are copied straight into buffers that are wiped on drop,
-  into vectors sized once, so no copy is left behind in a reallocation.
+  Receive now opens with every X25519 and `MLKEM768-X25519` key the document lists under
+  `keyAgreement`, and with every key the caller names for the DID. Each key is fetched
+  through the secrets resolver's `get_secret`, so a resolver that refuses a retired or
+  revoked key keeps refusing it. The same key reached twice is tried once.
+- **Added: `ATM::profile_set_tsp_decryption_kids(profile, kids)`** (feature `tsp`) names the
+  extra key ids to decrypt with: a retiring key on hold, or a staged one. **Name only keys
+  usable now, never a revoked key,** and take a retiring key off the list when its hold
+  ends. A named key whose secret is missing, refused or not X25519 / `MLKEM768-X25519` is
+  skipped and logged at debug. The list is held per DID and dropped when the last profile
+  with that DID is removed. A rotation overlap needs no naming, because every listed key is
+  tried.
+- **A secrets resolver that fails to answer** a key lookup fails the receive with
+  `ATMError::SecretsError`. It is never read as "no key held".
 - **Unchanged: outbound.** The signing key and the posture a message is sealed under still
   come from the first keys the document lists.
 - **Added: `ATM::profile_keys_changed(profile)`** drops the profile's own DID document from
-  the resolver cache, so after a rotation (or on a reload) the next send signs with the newly
-  published key without a restart. `profile_add` still leaves the cache alone, since a caller
-  may have seeded it with a document that cannot be resolved.
-- Requires `affinidi-secrets-resolver` 0.7.7.
+  the resolver cache. After a rotation, or on a reload, the next send then signs with the
+  newly published key without a restart. `profile_add` still leaves the cache alone, since a
+  caller may have seeded it with a document that cannot be resolved.
+- Private keys gathered for TSP are copied straight into buffers that are wiped on drop, in
+  vectors sized once.
+- No change to `affinidi-secrets-resolver`. DIDComm is unchanged: it already looked keys up
+  by `kid`.
 
 ## [0.60.0] - 2026-12-22
 

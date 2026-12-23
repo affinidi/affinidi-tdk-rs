@@ -3706,42 +3706,31 @@ impl TspOps<'_> {
         Ok(keys)
     }
 
-    /// Every TSP decryption key held for `did`: the X25519 and
-    /// `MLKEM768-X25519` keys its document lists under `keyAgreement` whose
-    /// secrets the resolver holds, as before, together with every secret of
-    /// those types the resolver releases for the DID
-    /// ([`try_secrets_for_did`](affinidi_secrets_resolver::ThreadedSecretsResolver::try_secrets_for_did)),
-    /// listed or not. The same key reached both ways is passed once.
+    /// Every TSP decryption key `did` opens messages with: each X25519 and
+    /// `MLKEM768-X25519` key its document lists under `keyAgreement`, and each
+    /// key named for it by
+    /// [`ATM::profile_set_tsp_decryption_kids`](crate::ATM::profile_set_tsp_decryption_kids),
+    /// every one fetched through the secrets resolver's `get_secret`. The same
+    /// key reached twice is passed once.
     ///
-    /// A receiver has to open what senders sealed to any key it still holds,
-    /// not only the first its document lists:
+    /// Every listed key, not only the first: during a rotation overlap the
+    /// retiring key stays first in the document while senders already seal to
+    /// the new one listed after it. Named keys cover what the document does
+    /// not list: a retiring key on hold, and a staged key.
     ///
-    /// - **Rotation overlap.** The retiring key stays first in the document
-    ///   while senders already seal to the new one listed after it.
-    /// - **Retiring key on hold.** A key the document has dropped is still
-    ///   held, for decryption only, until its hold ends, for messages sealed
-    ///   to it before senders saw the change.
-    /// - **Staged key.** A key is held before the document update that
-    ///   publishes it, so the first messages sealed to it open.
-    ///
-    /// The secrets resolver therefore decides which keys open TSP messages:
-    /// `secrets_for_did` is a release surface, and a resolver must leave out a
-    /// retired key whose hold has ended and every revoked key, exactly as its
-    /// `get_secret` does. The listed keys are still fetched one by one through
-    /// `get_secret`, so a verification method named under another DID, or by
-    /// a DID spelled differently, opens as it did before.
+    /// Going through `get_secret` keeps a resolver's own refusals: a resolver
+    /// that refuses a retired or revoked key refuses it here too. A key that
+    /// is missing, refused or of another type is skipped (a named one is
+    /// logged at debug); the listed keys still apply.
     ///
     /// Outbound is unaffected: [`own_tsp_keys`](Self::own_tsp_keys) still
     /// signs with, and advertises, the first key the document lists.
     ///
-    /// Read on every receive, so a secret inserted or removed takes effect on
-    /// the next message without a restart.
-    ///
     /// # Errors
     ///
     /// [`ATMError::DIDError`] when the profile's own DID does not resolve, and
-    /// [`ATMError::SecretsError`] when the secrets resolver cannot answer: an
-    /// unanswered listing is never read as "no keys held".
+    /// [`ATMError::SecretsError`] when the secrets resolver fails to answer:
+    /// an unanswered lookup is never read as "no key held".
     async fn held_decryption_keys(&self, did: &str) -> Result<HeldDecryptionKeys, ATMError> {
         let doc = self
             .atm
@@ -3752,40 +3741,48 @@ impl TspOps<'_> {
             .await
             .map_err(|e| ATMError::DIDError(format!("couldn't resolve own DID {did}: {e}")))?
             .doc;
+        let named: Vec<String> = self
+            .atm
+            .inner
+            .tsp_decryption_kids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(did)
+            .cloned()
+            .unwrap_or_default();
+        let listed = doc.find_key_agreement(None);
         let resolver = self.atm.inner.tdk_common.secrets_resolver();
-        let types = [
-            KeyType::X25519,
-            #[cfg(feature = "post-quantum")]
-            KeyType::MlKem768X25519,
-        ];
 
-        let mut secrets = Vec::new();
-        for kid in doc.find_key_agreement(None) {
-            if let Some(secret) = resolver.get_secret(kid).await
-                && types.contains(&secret.get_key_type())
-            {
-                secrets.push(secret);
+        let mut secrets = Vec::with_capacity(listed.len() + named.len());
+        let kids = listed
+            .into_iter()
+            .map(|kid| (kid, false))
+            .chain(named.iter().map(|kid| (kid.as_str(), true)));
+        for (kid, is_named) in kids {
+            let secret = resolver.try_get_secret(kid).await.map_err(|e| {
+                ATMError::SecretsError(format!(
+                    "couldn't fetch TSP decryption key {kid} for {did}: {e}"
+                ))
+            })?;
+            match secret {
+                Some(secret) if is_decryption_key(&secret) => secrets.push(secret),
+                Some(_) if is_named => {
+                    tracing::debug!(
+                        "TSP decryption key {kid} for {did} is not X25519 or MLKEM768-X25519; skipped"
+                    )
+                }
+                None if is_named => {
+                    tracing::debug!("TSP decryption key {kid} for {did} is not held; skipped")
+                }
+                _ => {}
             }
         }
-        secrets.extend(
-            resolver
-                .try_secrets_for_did(did, &types)
-                .await
-                .map_err(|e| {
-                    ATMError::SecretsError(format!(
-                        "couldn't list the TSP decryption keys held for {did}: {e}"
-                    ))
-                })?,
-        );
 
         // Sized once, so no key is left behind in a freed allocation by a
         // growing vector; each key is copied straight into its slot.
         let mut held = HeldDecryptionKeys::with_capacity(secrets.len());
         for secret in &secrets {
             let private = secret.get_private_bytes();
-            if private.len() != 32 {
-                continue;
-            }
             let keys = match secret.get_key_type() {
                 KeyType::X25519 => &mut held.x25519,
                 #[cfg(feature = "post-quantum")]
@@ -3898,6 +3895,18 @@ impl OwnTspKeys {
         #[cfg(not(feature = "post-quantum"))]
         None
     }
+}
+
+/// Whether `secret` is a 32-byte X25519 or (with `post-quantum`)
+/// `MLKEM768-X25519` private key: the kinds a TSP message is sealed to.
+fn is_decryption_key(secret: &affinidi_secrets_resolver::secrets::Secret) -> bool {
+    let kind = match secret.get_key_type() {
+        KeyType::X25519 => true,
+        #[cfg(feature = "post-quantum")]
+        KeyType::MlKem768X25519 => true,
+        _ => false,
+    };
+    kind && secret.get_private_bytes().len() == 32
 }
 
 /// Every TSP decryption key a profile holds ([`TspOps::held_decryption_keys`]).

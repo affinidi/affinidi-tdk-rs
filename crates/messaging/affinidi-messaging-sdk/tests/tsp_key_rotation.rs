@@ -1,6 +1,7 @@
 //! TSP through a key rotation: a receiver opens what is sealed to any X25519
-//! or `MLKEM768-X25519` key it holds, listed in its DID document or not, and
-//! still signs and seals outbound with the keys its document lists first.
+//! or `MLKEM768-X25519` key its DID document lists, or that its caller names
+//! with `ATM::profile_set_tsp_decryption_kids`, and still signs and seals
+//! outbound with the keys its document lists first.
 //!
 //! A rotation leaves the receiver holding more than one key at a time:
 //!
@@ -71,7 +72,8 @@ fn generate(kind: Kind) -> Secret {
 }
 
 /// A party's keys: those its document lists, in order, and those it holds
-/// without listing them.
+/// without listing them (in the secrets resolver, but not named for receive
+/// until a test names them).
 struct Layout {
     listed: &'static [(&'static str, Kind)],
     held_only: &'static [(&'static str, Kind)],
@@ -247,6 +249,17 @@ impl Party {
             .unwrap()
     }
 
+    /// Name `fragments` as this party's extra TSP decryption keys.
+    fn name(&self, fragments: &[&str]) {
+        self.atm.profile_set_tsp_decryption_kids(
+            &self.profile,
+            fragments
+                .iter()
+                .map(|fragment| format!("{}#{fragment}", self.did))
+                .collect(),
+        );
+    }
+
     /// Open `wire` as this party, through the SDK's receive path.
     async fn open(&self, wire: &[u8]) -> Result<(Vec<u8>, String), String> {
         self.atm
@@ -340,10 +353,11 @@ async fn a_second_listed_hybrid_key_opens() {
 
 /// A retiring key the document no longer lists is still held, to decrypt
 /// only, until its hold ends: a message a sender sealed to it from the
-/// document it saw before the change opens. Once its secret is removed, the
+/// document it saw before the change opens once the key is named. Held but
+/// not named, it is not tried; taken off the list, or its secret removed, the
 /// hold is over and the same message no longer opens.
 #[tokio::test]
-async fn a_held_key_absent_from_the_document_opens() {
+async fn a_named_retiring_key_absent_from_the_document_opens() {
     let alice = party(SENDER).await;
     let bob = party(Layout {
         listed: &[
@@ -368,9 +382,22 @@ async fn a_held_key_absent_from_the_document_opens() {
     .unwrap()
     .bytes;
 
-    let (payload, _) = bob.open(&wire).await.expect("opens with the held key");
+    bob.open(&wire)
+        .await
+        .expect_err("a key held but neither listed nor named is not tried");
+
+    bob.name(&["key-hybrid-retiring"]);
+    let (payload, _) = bob.open(&wire).await.expect("opens with the named key");
     assert_eq!(payload, b"sealed before the change");
 
+    // The hold ends: taken off the list.
+    bob.name(&[]);
+    bob.open(&wire)
+        .await
+        .expect_err("a key taken off the list is no longer tried");
+
+    // Or named still, but its secret removed.
+    bob.name(&["key-hybrid-retiring"]);
     bob.atm
         .get_tdk()
         .secrets_resolver()
@@ -378,13 +405,14 @@ async fn a_held_key_absent_from_the_document_opens() {
         .await;
     bob.open(&wire)
         .await
-        .expect_err("a key whose secret is removed is no longer tried");
+        .expect_err("a named key whose secret is gone is skipped");
 }
 
-/// A key staged ahead of the update that publishes it: the first message a
-/// sender seals to it opens.
+/// A key staged ahead of the update that publishes it: once named, the first
+/// message a sender seals to it opens. A named id with no secret, or naming a
+/// signing key, is skipped without failing the receive.
 #[tokio::test]
-async fn a_staged_key_opens_before_it_is_published() {
+async fn a_named_staged_key_opens_before_it_is_published() {
     let alice = party(SENDER).await;
     let bob = party(Layout {
         listed: &[("key-ed", Kind::Ed25519), ("key-x", Kind::X25519)],
@@ -392,6 +420,7 @@ async fn a_staged_key_opens_before_it_is_published() {
         encryption_key: None,
     })
     .await;
+    bob.name(&["key-missing", "key-ed", "key-x-staged"]);
 
     let wire = direct::pack(
         b"to the staged key",
@@ -405,6 +434,19 @@ async fn a_staged_key_opens_before_it_is_published() {
     .bytes;
     let (payload, _) = bob.open(&wire).await.expect("opens with the staged key");
     assert_eq!(payload, b"to the staged key");
+
+    // The listed key still opens what is sealed to it.
+    let wire = direct::pack(
+        b"to the listed key",
+        MessageType::Direct,
+        &alice.did,
+        &bob.did,
+        &ed25519_private(&alice),
+        &bob.public_32("key-x"),
+    )
+    .unwrap()
+    .bytes;
+    bob.open(&wire).await.expect("opens with the listed key");
 }
 
 /// Classical overlap: two X25519 keys listed, the retiring one first, the

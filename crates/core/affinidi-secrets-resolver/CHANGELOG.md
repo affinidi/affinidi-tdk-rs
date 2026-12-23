@@ -1,29 +1,5 @@
 # Affinidi Secrets Manager
 
-## [0.7.7] - 2026-12-23
-
-`secrets_for_did`: the secrets of given key types usable now for one DID, listed in its document or not
-
-- **Added: `SecretsResolver::secrets_for_did(did, key_types)`** and
-  `ThreadedSecretsResolver::try_secrets_for_did(did, key_types)`. They return each secret of
-  one of `key_types` whose id is `did#fragment`, from the secrets held rather than any DID
-  document. That includes a key the document does not list yet (staged) and one it no
-  longer lists but which is held to decrypt while it retires. Only secrets of the asked-for
-  types cross the task's channel. Prefer `try_secrets_for_did`: the trait method cannot
-  report a failure and answers nothing instead.
-- **A release surface.** `affinidi-messaging-sdk` opens TSP messages with every key this
-  returns. An implementation must apply the rules its `get_secret` applies: leave out a
-  retired key whose hold has ended and every revoked key, and include a key held to decrypt
-  while its hold lasts. The built-in resolvers return every matching secret they hold, so
-  with them, removing a secret is what retires it.
-- **Default: nothing.** A resolver that does not implement it leaves callers to the keys a
-  document lists, fetched through `get_secret`.
-- **`SecretTaskCommand` gains `SecretsForDid` and becomes `#[non_exhaustive]`** (ADR 0003).
-  Constructing a command is unchanged. **Breaking for a task that serves the commands
-  itself:** a `match` on the enum outside this crate needs a new arm. The known one is
-  `vta-service`'s gated resolver (`serve_gated_sdk_resolver`), which must answer
-  `SecretsForDid` with the filters it applies to `GetSecret` and `FindSecrets`.
-
 ## [0.7.6] - 2026-12-21
 
 `HPKE-10-KE` key-encryption secrets, behind the new `hpke-10-ke` feature

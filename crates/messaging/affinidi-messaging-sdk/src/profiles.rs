@@ -543,17 +543,57 @@ impl ATM {
     /// too. Not for a DID whose document was seeded into the cache by hand
     /// and cannot be resolved: that document is dropped with the rest.
     ///
-    /// TSP receive needs no call to see a secret inserted or removed: it
-    /// opens with every X25519 and `MLKEM768-X25519` secret held for the DID
-    /// at the time of each message, listed in the document or not. What a
-    /// stale document still decides is outbound: the key a message is signed
-    /// with and the posture it is sealed under.
+    /// TSP receive fetches its keys from the secrets resolver for each
+    /// message, so a secret inserted or removed needs no call. What a stale
+    /// document still decides is which keys are listed: the key a message is
+    /// signed with, the posture it is sealed under, and the listed keys
+    /// receive tries beside those named by
+    /// [`profile_set_tsp_decryption_kids`](Self::profile_set_tsp_decryption_kids).
     pub async fn profile_keys_changed(&self, profile: &ATMProfile) {
         self.inner
             .tdk_common
             .did_resolver()
             .remove(&profile.inner.did)
             .await;
+    }
+
+    /// Name the extra key ids TSP receive decrypts with for `profile`'s DID,
+    /// beside the keys its DID document lists under `keyAgreement`. Replaces
+    /// any list set before; an empty list removes it.
+    ///
+    /// A key rotation leaves a receiver holding keys its document does not
+    /// list, and messages sealed to them must still open:
+    ///
+    /// - **Retiring, on hold.** A key the document has dropped is still held,
+    ///   to decrypt only, until its hold ends, for messages sealed to it
+    ///   before senders saw the change.
+    /// - **Staged.** A key held ahead of the document update that publishes
+    ///   it, so the first messages sealed to it open.
+    ///
+    /// **Name only keys usable now**, and never a revoked key: receive tries
+    /// each named key until it is taken off this list, so take a retiring key
+    /// off when its hold ends. Each key is still fetched through the secrets
+    /// resolver's `get_secret`, so a resolver that refuses a retired or revoked
+    /// key keeps refusing it here. Only X25519 and `MLKEM768-X25519` keys are
+    /// used; a named key whose secret is missing, refused or of another type
+    /// is skipped.
+    ///
+    /// Two keys listed in the document (a rotation overlap) need no naming:
+    /// receive already tries every listed key. Outbound is unaffected. The
+    /// list is held per DID, shared by every alias of it, and dropped when
+    /// the last profile with that DID is removed.
+    #[cfg(feature = "tsp")]
+    pub fn profile_set_tsp_decryption_kids(&self, profile: &ATMProfile, kids: Vec<String>) {
+        let mut named = self
+            .inner
+            .tsp_decryption_kids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kids.is_empty() {
+            named.remove(&profile.inner.did);
+        } else {
+            named.insert(profile.inner.did.clone(), kids);
+        }
     }
 
     /// Sign `profile`'s mediator login (a DIDComm signed message, JWS)
@@ -618,6 +658,12 @@ impl ATM {
                         .tdk_common
                         .authentication()
                         .set_login_signer(&profile.inner.did, None);
+                    #[cfg(feature = "tsp")]
+                    self.inner
+                        .tsp_decryption_kids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&profile.inner.did);
                 }
                 drop(profiles);
                 let _ = profile.stop_websocket().await;

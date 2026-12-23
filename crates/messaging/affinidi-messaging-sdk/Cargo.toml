@@ -96,7 +96,7 @@ affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-typ
 affinidi-did-authentication = { version = "0.7.0", path = "../../identity/affinidi-did-authentication" }
 affinidi-did-common = { version = "0.6.9", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
 affinidi-encoding = { version = "0.2.3", path = "../../core/affinidi-encoding" }
-affinidi-secrets-resolver = { version = "0.7.7", path = "../../core/affinidi-secrets-resolver" }
+affinidi-secrets-resolver = { version = "0.7.6", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
 affinidi-task-utils = { version = "0.2", path = "../../core/affinidi-task-utils" }
 
