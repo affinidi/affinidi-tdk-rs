@@ -284,6 +284,12 @@ pub(crate) struct SharedState {
     /// Per mediator: whether it answers `messaging/message/status` over TSP.
     #[cfg(feature = "tsp")]
     pub(crate) status_over_tsp: std::sync::Mutex<protocols::trust_task_versions::StatusOverTsp>,
+    /// Per profile DID: the extra key ids TSP receive decrypts with, beside
+    /// the keys the DID document lists
+    /// ([`ATM::profile_set_tsp_decryption_kids`]).
+    #[cfg(feature = "tsp")]
+    pub(crate) tsp_decryption_kids:
+        std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 /// Affinidi Trusted Messaging SDK
@@ -384,6 +390,8 @@ impl ATM {
             ),
             #[cfg(feature = "tsp")]
             status_over_tsp: std::sync::Mutex::new(Default::default()),
+            #[cfg(feature = "tsp")]
+            tsp_decryption_kids: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
 
         let atm = ATM {

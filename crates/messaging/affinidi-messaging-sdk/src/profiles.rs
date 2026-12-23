@@ -511,6 +511,11 @@ impl ATM {
     /// If `live_stream` is true and the websocket cannot be started, the
     /// profile is removed again and the websocket error is returned (see
     /// [`profile_enable_websocket`](Self::profile_enable_websocket)).
+    ///
+    /// Adding a profile leaves the resolver cache alone, since a caller may
+    /// have seeded it with a document that cannot be resolved. On a reload
+    /// after the profile's keys changed, call
+    /// [`profile_keys_changed`](Self::profile_keys_changed).
     pub async fn profile_add(
         &self,
         profile: &ATMProfile,
@@ -528,6 +533,102 @@ impl ATM {
             return Err(err);
         }
         Ok(_profile)
+    }
+
+    /// Tell the ATM that `profile`'s keys changed: secrets were inserted into
+    /// or removed from the secrets resolver, or its DID document was updated
+    /// (a key rotation). Drops the profile's own DID document from the
+    /// resolver cache, so the next send or receive resolves it afresh and a
+    /// newly published key is used without a restart. Call it on a reload
+    /// too. Not for a DID whose document was seeded into the cache by hand
+    /// and cannot be resolved: that document is dropped with the rest.
+    ///
+    /// TSP receive fetches its keys from the secrets resolver for each
+    /// message, so a secret inserted or removed needs no call. What a stale
+    /// document still decides is which keys are listed: the key a message is
+    /// signed with, the posture it is sealed under, and the listed keys
+    /// receive tries beside those named by
+    /// [`profile_set_tsp_decryption_kids`](Self::profile_set_tsp_decryption_kids).
+    pub async fn profile_keys_changed(&self, profile: &ATMProfile) {
+        self.inner
+            .tdk_common
+            .did_resolver()
+            .remove(&profile.inner.did)
+            .await;
+    }
+
+    /// Name the extra key ids TSP receive decrypts with for `profile`'s DID,
+    /// beside the keys its DID document lists under `keyAgreement`. Replaces
+    /// any list set before; an empty list removes it.
+    ///
+    /// A key rotation leaves a receiver holding keys its document does not
+    /// list, and messages sealed to them must still open:
+    ///
+    /// - **Retiring, on hold.** A key the document has dropped is still held,
+    ///   to decrypt only, until its hold ends, for messages sealed to it
+    ///   before senders saw the change.
+    /// - **Staged.** A key held ahead of the document update that publishes
+    ///   it, so the first messages sealed to it open.
+    ///
+    /// **Name only keys usable now**, and never a revoked key: receive tries
+    /// each named key until it is taken off this list, so take a retiring key
+    /// off when its hold ends. Each key is still fetched through the secrets
+    /// resolver's `get_secret`, so a resolver that refuses a retired or revoked
+    /// key keeps refusing it here. Only X25519 and `MLKEM768-X25519` keys are
+    /// used; a named key whose secret is missing, refused or of another type
+    /// is skipped.
+    ///
+    /// Two keys listed in the document (a rotation overlap) need no naming:
+    /// receive already tries every listed key. Outbound is unaffected. The
+    /// list is held per DID, shared by every alias of it, and dropped when
+    /// the last profile with that DID is removed.
+    ///
+    /// # Errors
+    ///
+    /// [`ATMError::ConfigError`], and nothing is changed, when:
+    ///
+    /// - a kid is not a key of the profile's own DID (`<did>#<fragment>`,
+    ///   matched exactly on the DID): a resolver shared by several identities
+    ///   must never let one open messages with another's key;
+    /// - no profile with that DID is registered with this ATM
+    ///   ([`profile_add`](Self::profile_add)).
+    #[cfg(feature = "tsp")]
+    pub async fn profile_set_tsp_decryption_kids(
+        &self,
+        profile: &ATMProfile,
+        kids: Vec<String>,
+    ) -> Result<(), ATMError> {
+        let did = &profile.inner.did;
+        if let Some(kid) = kids
+            .iter()
+            .find(|kid| !crate::protocols::tsp::is_key_of_did(kid, did))
+        {
+            return Err(ATMError::ConfigError(format!(
+                "TSP decryption key {kid} is not a key of {did}: name only keys of the \
+                 profile's own DID (<did>#<fragment>)"
+            )));
+        }
+        // Held across the update, as `profile_remove` holds it across its
+        // removal, so a list cannot outlive the last profile of its DID.
+        let profiles = self.inner.profiles.read().await;
+        if profiles.find_by_did(did).is_none() {
+            return Err(ATMError::ConfigError(format!(
+                "no profile with DID {did} is registered; add it with profile_add first"
+            )));
+        }
+        let mut named = self
+            .inner
+            .tsp_decryption_kids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kids.is_empty() {
+            named.remove(did);
+        } else {
+            named.insert(did.clone(), kids);
+        }
+        drop(named);
+        drop(profiles);
+        Ok(())
     }
 
     /// Sign `profile`'s mediator login (a DIDComm signed message, JWS)
@@ -592,6 +693,12 @@ impl ATM {
                         .tdk_common
                         .authentication()
                         .set_login_signer(&profile.inner.did, None);
+                    #[cfg(feature = "tsp")]
+                    self.inner
+                        .tsp_decryption_kids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&profile.inner.did);
                 }
                 drop(profiles);
                 let _ = profile.stop_websocket().await;

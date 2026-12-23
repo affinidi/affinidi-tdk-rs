@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.60.1] - 2026-12-23
+
+TSP opens with every listed key-agreement key and with keys the caller names, so a key rotation drops no messages
+
+- **Fixed (receive behaviour, R3.6):** TSP receive tried at most two keys: the first X25519
+  and the first `MLKEM768-X25519` key the profile's DID document listed whose secret the
+  resolver held. Anything sealed to another key the receiver holds failed to open:
+  - a second listed key during a rotation overlap, where the retiring key stays first in the
+    document while senders seal to the new one;
+  - a retiring key the document has dropped but which is held, to decrypt only, until its
+    hold ends;
+  - a key staged before the update that publishes it.
+
+  Receive now opens with every X25519 and `MLKEM768-X25519` key the document lists under
+  `keyAgreement`, and with every key the caller names for the DID. Each key is fetched
+  through the secrets resolver's `get_secret`, so a resolver that refuses a retired or
+  revoked key keeps refusing it. The same key reached twice is tried once.
+- **Added: `ATM::profile_set_tsp_decryption_kids(profile, kids)`** (async, feature `tsp`)
+  names the extra key ids to decrypt with: a retiring key on hold, or a staged one. **Name
+  only keys usable now, never a revoked key,** and take a retiring key off the list when its
+  hold ends.
+  - Refused with `ATMError::ConfigError`, changing nothing, when a kid is not a key of the
+    profile's own DID (`<did>#<fragment>`, matched exactly on the DID), so a resolver shared
+    by several identities never lets one open messages with another's key. Also refused
+    when no profile with that DID is registered.
+  - A named key whose secret is missing, refused or not X25519 / `MLKEM768-X25519` is
+    skipped and logged at debug.
+  - The list is held per DID and dropped when the last profile with that DID is removed.
+    The two cannot race.
+  - A rotation overlap needs no naming, because every listed key is tried.
+- **A secrets resolver that fails to answer** a key lookup fails the receive with
+  `ATMError::SecretsError`. It is never read as "no key held".
+- **Unchanged: outbound.** The signing key and the posture a message is sealed under still
+  come from the first keys the document lists.
+- **Added: `ATM::profile_keys_changed(profile)`** drops the profile's own DID document from
+  the resolver cache. After a rotation, or on a reload, the next send then signs with the
+  newly published key without a restart. `profile_add` still leaves the cache alone, since a
+  caller may have seeded it with a document that cannot be resolved.
+- Private keys gathered for TSP are copied straight into buffers that are wiped on drop, in
+  vectors sized once.
+- No change to `affinidi-secrets-resolver`. DIDComm is unchanged: it already looked keys up
+  by `kid`.
+
 ## [0.60.0] - 2026-12-22
 
 requires affinidi-messaging-delivery 0.4 (receipts only to senders with standing)
