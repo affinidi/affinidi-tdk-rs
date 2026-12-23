@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.4.0] - 2026-12-22
+
+Receipts go only to senders with standing, charged to their resource bound (VTI-TRN-061, VTI-TRN-029)
+
+Breaking (behaviour, R3.6): **a service built `with_receipts` sends no receipts until a
+`ReceiptPolicy` is installed.** Before this release it sent a receipt to any sender the
+transport authenticated. VTI-TRN-061 limits receipts to a sender that holds an access
+control entry at the receiver, or is a party with which the receiver or its principal holds
+a relationship VTI-NTF-030 or VTI-NTF-034 counts. A receipt tells its sender when this node
+is online, so a sender with no standing does not get one.
+
+- **Added: `ReceiptPolicy`** (`has_standing(sender)`, and `charge(sender)`, which accepts by
+  default), **`MessagingService::with_receipt_policy(policy)`** and
+  **`RECEIPT_POLICY_TIMEOUT`** (500 ms).
+  - The dispatcher asks the policy on the receipt's own task, after the message is held and
+    deduplicated and before anything is packed. It asks about the transport-authenticated
+    sender only.
+  - `has_standing` is asked first. For a sender with standing, `charge` then charges the
+    receipt to the VTI-TRN-029 bound on that sender, and a `false` declines it.
+  - No policy, a refusal, or no answer within the timeout means no receipt. The message is
+    still delivered and acked exactly as before.
+- **Added: `AllowList` implements `ReceiptPolicy`**: the senders on the list have standing,
+  compared exactly.
+- **Migrating.** Install a policy backed by the node's access control entries and
+  relationships:
+  `MessagingService::with_receipts(t, outbox, packer).with_receipt_policy(policy)`.
+  An allow-all policy restores the old behaviour, which VTI-TRN-061 no longer permits:
+
+  ```rust
+  struct AnySender;
+  #[async_trait::async_trait]
+  impl ReceiptPolicy for AnySender {
+      async fn has_standing(&self, _sender: &str) -> bool { true }
+  }
+  ```
+- A sender's outbox entries are not affected by this change. A peer that does not get a
+  receipt settles its entry by its own window (`Unconfirmed`, or whatever its escalator
+  decides).
+- Docs: receipt doc comments cite TSP binding 0.3 §2.1 (TSP Release 1.0) in place of 0.2.
+
 ## [0.3.5] - 2026-12-02
 
 moves to affinidi-did-common 0.6

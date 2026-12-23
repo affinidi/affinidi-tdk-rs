@@ -30,7 +30,7 @@ use crate::inbox::{
 };
 use crate::outbox::{Key, OutboxEntry, OutboxState, OutboxStore};
 use crate::reach::ReceiptReach;
-use crate::receipt::{self, PackedReceipt, ReceiptPacker, ReceiptRequest};
+use crate::receipt::{self, PackedReceipt, ReceiptPacker, ReceiptPolicy, ReceiptRequest};
 
 /// The delivery guarantee for a [`MessagingService::send`].
 #[derive(Debug, Clone)]
@@ -242,6 +242,10 @@ struct ServiceInner {
     /// Rate limit for the warning logged when the inbox refuses a record.
     refusal_log: Mutex<RateLimitedLog>,
     receipt_packer: Option<Arc<dyn ReceiptPacker>>,
+    /// Decides which senders are sent the receipts they ask for, and charges
+    /// the work to their bound ([`MessagingService::with_receipt_policy`]);
+    /// `None` sends no receipts (VTI-TRN-061).
+    receipt_policy: RwLock<Option<Arc<dyn ReceiptPolicy>>>,
     /// Recipients whose receipts have settled one of this service's deliveries
     /// — the recipients known to send receipts (VTI-TRN-064 item 1).
     reach: Arc<ReceiptReach>,
@@ -867,10 +871,15 @@ impl MessagingService {
     /// Installs `transport` as the `"default"` primary.
     ///
     /// A receipt is sent only for a message that asked, only to the sender the
-    /// transport authenticated, only once the message has been handed off — to
-    /// a `request` waiter, or into every subscriber's queue — and over the
-    /// transport it arrived on (VTI-TRN-061). A message that did not ask gets
-    /// nothing; one that nobody took is left unacked and gets no receipt.
+    /// transport authenticated, only to a sender the
+    /// [`ReceiptPolicy`] gives standing (and whose bound it charges), only once
+    /// the message has been handed off — to a `request` waiter, or into every
+    /// subscriber's queue — and over the transport it arrived on
+    /// (VTI-TRN-061). A message that did not ask gets nothing; one that nobody
+    /// took is left unacked and gets no receipt.
+    ///
+    /// **Install a policy with [`with_receipt_policy`](Self::with_receipt_policy):
+    /// until one is set, no receipt is sent.**
     ///
     /// An unsolicited message is recorded in the [`InboxStore`] before it is
     /// receipted, so with a durable inbox ([`with_inbox`](Self::with_inbox))
@@ -918,6 +927,7 @@ impl MessagingService {
             redeliveries: Mutex::new(HashMap::new()),
             refusal_log: Mutex::new(RateLimitedLog::default()),
             receipt_packer,
+            receipt_policy: RwLock::new(None),
             reach: Arc::new(ReceiptReach::new()),
             inbound_tx,
             fallback_conn,
@@ -1401,6 +1411,24 @@ impl MessagingService {
         self
     }
 
+    /// Send receipts only to the senders `policy` gives standing, charging
+    /// each receipt to the sender's bound first (VTI-TRN-061, VTI-TRN-029).
+    ///
+    /// Without a policy a service built
+    /// [`with_receipts`](Self::with_receipts) sends **no** receipts: being
+    /// authenticated by the transport does not, by itself, entitle a sender
+    /// to learn when this node is online. A policy that answers `true` for
+    /// every sender restores the behaviour before 0.4.0, which VTI-TRN-061 no
+    /// longer allows. [`AllowList`](crate::AllowList) is a fixed-set policy.
+    pub fn with_receipt_policy(self, policy: Arc<dyn ReceiptPolicy>) -> Self {
+        *self
+            .inner
+            .receipt_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(policy);
+        self
+    }
+
     /// The [`InboxStore`] this service records inbound messages in.
     pub fn inbox(&self) -> Arc<dyn InboxStore> {
         self.inner.inbox()
@@ -1863,11 +1891,17 @@ async fn settle_dispatch(inner: &Arc<ServiceInner>, ctx: DispatchCtx, handed_off
     // subscriber that has since appeared (or made room) collects it.
     match handed_off {
         Handoff::Ack(key) => {
-            // A receipt only once the message is held (VTI-TRN-061): a
-            // message nobody took is not held, and is redelivered and
-            // receipted then.
+            // A receipt only once the message is held and deduplicated
+            // (VTI-TRN-061): a message nobody took is not held, and is
+            // redelivered and receipted then. Whether its sender gets one at
+            // all is the receipt policy's to say, on the receipt's own task.
             if let (Some(request), Some(packer)) = (receipt_request, inner.receipt_packer.clone()) {
-                spawn_receipt(inner, packer, &src_id, request);
+                let policy = inner
+                    .receipt_policy
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                spawn_receipt(inner, packer, policy, &src_id, request);
             }
             ack_via_source(inner, &src_id, ack).await;
             // The mediator's copy is (being) deleted: the record is now the
@@ -2495,7 +2529,11 @@ async fn run_ack_retry(inner: Arc<ServiceInner>) {
 }
 
 /// Build and send a fire-and-forget receipt on a detached task, so a slow
-/// pack or send never stalls the dispatcher.
+/// policy, pack or send never stalls the dispatcher.
+///
+/// The receipt is sent only if `policy` gives the sender standing and accepts
+/// the charge for it (VTI-TRN-061, VTI-TRN-029), asked before anything is
+/// packed. With no policy nothing is sent.
 ///
 /// It goes back over the transport the receipted message arrived on (the
 /// binding it came by, `messaging/receipt` producer rule 4), or the current
@@ -2509,6 +2547,7 @@ async fn run_ack_retry(inner: Arc<ServiceInner>) {
 fn spawn_receipt(
     inner: &Arc<ServiceInner>,
     packer: Arc<dyn ReceiptPacker>,
+    policy: Option<Arc<dyn ReceiptPolicy>>,
     src_id: &str,
     request: ReceiptRequest,
 ) {
@@ -2520,6 +2559,9 @@ fn spawn_receipt(
         return;
     };
     tokio::spawn(async move {
+        if !receipt::receipt_allowed(policy.as_deref(), &request.to).await {
+            return;
+        }
         match packer.pack_receipt(&request).await {
             Ok(PackedReceipt::Packed(packed)) => {
                 if let Err(e) = transport.send(&request.to, packed).await {
@@ -2547,6 +2589,28 @@ mod tests {
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tokio::sync::mpsc;
+
+    /// Gives every sender standing and charges nothing: the receipt policy for
+    /// tests about everything else that decides a receipt.
+    struct AllowAll;
+
+    #[async_trait::async_trait]
+    impl ReceiptPolicy for AllowAll {
+        async fn has_standing(&self, _sender: &str) -> bool {
+            true
+        }
+    }
+
+    /// [`MessagingService::with_receipts`] with a policy that gives every
+    /// sender standing.
+    fn receipting(
+        transport: Arc<dyn MessageTransport>,
+        outbox: Arc<dyn OutboxStore>,
+        packer: Arc<dyn ReceiptPacker>,
+    ) -> MessagingService {
+        MessagingService::with_receipts(transport, outbox, packer)
+            .with_receipt_policy(Arc::new(AllowAll))
+    }
 
     /// A controllable transport: records sends + acks, feeds `inbound()` from an
     /// mpsc the test pushes into, and exposes a settable connection state.
@@ -3273,7 +3337,7 @@ mod tests {
     async fn a_message_that_asks_for_a_receipt_gets_one_from_the_addressee() {
         let h = mock();
         let packer = MockPacker::new();
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -3310,13 +3374,208 @@ mod tests {
         assert_eq!(receipt::receipt_key(body).as_deref(), Some("corr-key"));
     }
 
+    /// A receipt policy that records what it was asked, answering `standing`
+    /// and `charge` (after `delay`).
+    struct ScriptedPolicy {
+        standing: bool,
+        charge: bool,
+        delay: Duration,
+        asked: Mutex<Vec<&'static str>>,
+        senders: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedPolicy {
+        fn new(standing: bool, charge: bool) -> Arc<Self> {
+            Self::slow(standing, charge, Duration::ZERO)
+        }
+        fn slow(standing: bool, charge: bool, delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                standing,
+                charge,
+                delay,
+                asked: Mutex::new(Vec::new()),
+                senders: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReceiptPolicy for ScriptedPolicy {
+        async fn has_standing(&self, sender: &str) -> bool {
+            self.asked.lock().unwrap().push("standing");
+            self.senders.lock().unwrap().push(sender.to_string());
+            tokio::time::sleep(self.delay).await;
+            self.standing
+        }
+        async fn charge(&self, sender: &str) -> bool {
+            self.asked.lock().unwrap().push("charge");
+            self.senders.lock().unwrap().push(sender.to_string());
+            self.charge
+        }
+    }
+
+    /// Deliver one message asking for a receipt to `svc` and return once the
+    /// subscriber has it, the dispatcher has acked it, and the receipt task
+    /// has had time to run.
+    async fn deliver_one_asking_for_a_receipt(h: &MockHandles, svc: &MessagingService) {
+        let mut sub = svc.subscribe();
+        h.inbound_tx
+            .send(inbound("push-1", None, "q-push").with_delivery_id("corr-key"))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sub.next())
+            .await
+            .expect("subscribe yields the push")
+            .expect("stream item");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            h.transport
+                .acked
+                .lock()
+                .unwrap()
+                .contains(&"q-push".to_string()),
+            "the message is held and acked whatever the receipt decision"
+        );
+    }
+
+    /// Default-deny: a service with a packer but no receipt policy sends no
+    /// receipt, even to a transport-authenticated sender that asks
+    /// (VTI-TRN-061).
+    #[tokio::test]
+    async fn without_a_receipt_policy_no_receipt_is_sent() {
+        let h = mock();
+        let packer = MockPacker::new();
+        let svc = MessagingService::with_receipts(
+            h.transport.clone(),
+            Arc::new(InMemoryOutboxStore::new()),
+            packer.clone(),
+        );
+        deliver_one_asking_for_a_receipt(&h, &svc).await;
+        assert!(packer.packed_for.lock().unwrap().is_empty());
+        assert!(h.transport.sent.lock().unwrap().is_empty());
+    }
+
+    /// A sender without standing gets nothing, nothing is packed for it, and
+    /// no charge is made.
+    #[tokio::test]
+    async fn a_sender_without_standing_gets_no_receipt_and_is_not_charged() {
+        let h = mock();
+        let packer = MockPacker::new();
+        let policy = ScriptedPolicy::new(false, true);
+        let svc = MessagingService::with_receipts(
+            h.transport.clone(),
+            Arc::new(InMemoryOutboxStore::new()),
+            packer.clone(),
+        )
+        .with_receipt_policy(policy.clone());
+        deliver_one_asking_for_a_receipt(&h, &svc).await;
+        assert_eq!(policy.asked.lock().unwrap().as_slice(), ["standing"]);
+        assert_eq!(
+            policy.senders.lock().unwrap().as_slice(),
+            ["did:example:alice"],
+            "asked about the transport-authenticated sender"
+        );
+        assert!(packer.packed_for.lock().unwrap().is_empty());
+        assert!(h.transport.sent.lock().unwrap().is_empty());
+    }
+
+    /// A sender with standing is charged before the receipt is packed, and a
+    /// refused charge declines the receipt (VTI-TRN-029, VTI-TRN-061).
+    #[tokio::test]
+    async fn a_refused_charge_declines_the_receipt() {
+        let h = mock();
+        let packer = MockPacker::new();
+        let policy = ScriptedPolicy::new(true, false);
+        let svc = MessagingService::with_receipts(
+            h.transport.clone(),
+            Arc::new(InMemoryOutboxStore::new()),
+            packer.clone(),
+        )
+        .with_receipt_policy(policy.clone());
+        deliver_one_asking_for_a_receipt(&h, &svc).await;
+        assert_eq!(
+            policy.asked.lock().unwrap().as_slice(),
+            ["standing", "charge"]
+        );
+        assert!(packer.packed_for.lock().unwrap().is_empty());
+        assert!(h.transport.sent.lock().unwrap().is_empty());
+    }
+
+    /// Standing and an accepted charge: the receipt goes to the sender.
+    #[tokio::test]
+    async fn a_sender_with_standing_is_charged_then_receipted() {
+        let h = mock();
+        let packer = MockPacker::new();
+        let policy = ScriptedPolicy::new(true, true);
+        let svc = MessagingService::with_receipts(
+            h.transport.clone(),
+            Arc::new(InMemoryOutboxStore::new()),
+            packer.clone(),
+        )
+        .with_receipt_policy(policy.clone());
+        deliver_one_asking_for_a_receipt(&h, &svc).await;
+        assert_eq!(
+            policy.asked.lock().unwrap().as_slice(),
+            ["standing", "charge"]
+        );
+        assert_eq!(
+            packer.packed_for.lock().unwrap().as_slice(),
+            ["did:example:alice"]
+        );
+        assert_eq!(h.transport.sent.lock().unwrap().len(), 1);
+    }
+
+    /// A policy that does not answer in time is a refusal, and does not hold
+    /// up the message's delivery or ack.
+    #[tokio::test]
+    async fn a_policy_that_does_not_answer_in_time_declines_the_receipt() {
+        let h = mock();
+        let packer = MockPacker::new();
+        let policy = ScriptedPolicy::slow(
+            true,
+            true,
+            receipt::RECEIPT_POLICY_TIMEOUT + Duration::from_millis(200),
+        );
+        let svc = MessagingService::with_receipts(
+            h.transport.clone(),
+            Arc::new(InMemoryOutboxStore::new()),
+            packer.clone(),
+        )
+        .with_receipt_policy(policy.clone());
+        deliver_one_asking_for_a_receipt(&h, &svc).await;
+        tokio::time::sleep(receipt::RECEIPT_POLICY_TIMEOUT + Duration::from_millis(400)).await;
+        assert_eq!(policy.asked.lock().unwrap().as_slice(), ["standing"]);
+        assert!(packer.packed_for.lock().unwrap().is_empty());
+        assert!(h.transport.sent.lock().unwrap().is_empty());
+    }
+
+    /// An [`AllowList`](crate::AllowList) is a receipt policy: the senders on
+    /// it have standing, and no one else does.
+    #[tokio::test]
+    async fn an_allow_list_gives_standing_to_its_senders_only() {
+        for (list, receipted) in [
+            (vec!["did:example:alice"], true),
+            (vec!["did:example:carol"], false),
+        ] {
+            let h = mock();
+            let packer = MockPacker::new();
+            let svc = MessagingService::with_receipts(
+                h.transport.clone(),
+                Arc::new(InMemoryOutboxStore::new()),
+                packer.clone(),
+            )
+            .with_receipt_policy(Arc::new(crate::AllowList::new(list)));
+            deliver_one_asking_for_a_receipt(&h, &svc).await;
+            assert_eq!(!packer.packed_for.lock().unwrap().is_empty(), receipted);
+        }
+    }
+
     /// Requested, never automatic: a thread id is not a request, so a message
     /// that asked for nothing gets nothing (VTI-TRN-061).
     #[tokio::test]
     async fn a_message_that_does_not_ask_gets_no_receipt() {
         let h = mock();
         let packer = MockPacker::new();
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -3341,7 +3600,7 @@ mod tests {
     async fn a_message_with_no_consumer_is_not_receipted() {
         let h = mock();
         let packer = MockPacker::new();
-        let _svc = MessagingService::with_receipts(
+        let _svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -3359,7 +3618,7 @@ mod tests {
     async fn a_reply_to_a_request_is_not_receipted() {
         let h = mock();
         let packer = MockPacker::new();
-        let svc = Arc::new(MessagingService::with_receipts(
+        let svc = Arc::new(receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -3436,8 +3695,7 @@ mod tests {
         let outbox = Arc::new(InMemoryOutboxStore::new());
         sent_entry(&outbox, "thid-x").await;
         let packer = MockPacker::new();
-        let svc =
-            MessagingService::with_receipts(h.transport.clone(), outbox.clone(), packer.clone());
+        let svc = receipting(h.transport.clone(), outbox.clone(), packer.clone());
         let _sub = svc.subscribe();
 
         h.inbound_tx
@@ -3623,7 +3881,7 @@ mod tests {
     async fn no_receipt_is_emitted_to_an_unauthenticated_sender() {
         let h = mock();
         let packer = MockPacker::new();
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -3982,7 +4240,7 @@ mod tests {
     async fn a_subscriber_that_stops_reading_gets_backpressure_not_loss() {
         let h = mock();
         let packer = MockPacker::new();
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -4384,7 +4642,7 @@ mod tests {
     async fn a_resent_message_is_acked_and_receipted_but_not_redelivered() {
         let h = mock();
         let packer = MockPacker::new();
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -4485,7 +4743,7 @@ mod tests {
     async fn a_message_the_inbox_cannot_record_is_not_acked_or_receipted() {
         let h = mock();
         let packer = MockPacker::new();
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -4535,7 +4793,7 @@ mod tests {
             inbox: inbox.clone(),
             recorded_first: Mutex::new(Vec::new()),
         });
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),
@@ -4746,7 +5004,7 @@ mod tests {
             max_pending_per_sender: 1,
             ..Default::default()
         };
-        let svc = MessagingService::with_receipts(
+        let svc = receipting(
             h.transport.clone(),
             Arc::new(InMemoryOutboxStore::new()),
             packer.clone(),

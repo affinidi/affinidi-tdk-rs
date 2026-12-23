@@ -50,8 +50,11 @@ sources:
 - **Delivery receipts** (`messaging/receipt/0.1`). A sender asks for one by
   stamping the entry's idempotency key as the binding's delivery id (DIDComm
   `delivery_id` header, TSP envelope `deliveryId`). A `MessagingService` built
-  `with_receipts` sends one for each message that asks, and every service
-  settles an entry on a receipt from that entry's recipient. The earlier
+  `with_receipts` sends one for each message that asks, but only to a sender
+  its `ReceiptPolicy` (`with_receipt_policy`) gives standing: an access control
+  entry, or a relationship the node counts (VTI-TRN-061). Without a policy it
+  sends none. Every service settles an entry on a receipt from that entry's
+  recipient. The earlier
   `https://affinidi.com/delivery/1.0/receipt` body is still read.
 - **Protocol replies** in the thread of a sent message.
 - **Mediator status** (`messaging/message/status`), only for an entry whose

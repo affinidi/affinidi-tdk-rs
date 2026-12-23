@@ -2,7 +2,8 @@
 //!
 //! A sender that wants to know a message arrived **asks** for a receipt by
 //! stamping a delivery id on it: the DIDComm binding's `delivery_id` header, or
-//! the TSP binding envelope's `deliveryId` (DIDComm / TSP binding 0.2 §2.1).
+//! the TSP binding envelope's `deliveryId` (DIDComm binding 0.2 §2.1, TSP binding
+//! 0.3 §2.1, which carries TSP Release 1.0 messages).
 //! The recipient's delivery layer, once it holds the message, sends back the
 //! `messaging/receipt/0.1` Trust Task whose `confirms` echoes the id, and the
 //! sender settles the matching outbox entry `Sent → Delivered`. It is the only
@@ -13,8 +14,20 @@
 //!
 //! A receipt tells its sender when the recipient came online, so a receiver
 //! sends one only for a message that asked ([`Inbound::delivery_id`]), only to
-//! the sender the transport authenticated, and only after handing the message
-//! off. A message that asked for nothing gets nothing, in either form.
+//! the sender the transport authenticated, only to a sender with **standing**
+//! at this node, and only after handing the message off. A message that asked
+//! for nothing gets nothing, in either form.
+//!
+//! Standing is the embedding node's to decide, through a [`ReceiptPolicy`]
+//! ([`MessagingService::with_receipt_policy`]): the sender holds an access
+//! control entry here, or is a party with which this node or its principal
+//! holds a relationship of the kind VTI-NTF-030 or VTI-NTF-034 counts. It is
+//! asked before a receipt is packed, and the policy is charged for the work
+//! against the sender's resource bound (VTI-TRN-029) before it is done.
+//! **Without a policy no receipt is sent**: a transport-authenticated sender
+//! is not, by that alone, a party this node owes evidence of its presence.
+//!
+//! [`MessagingService::with_receipt_policy`]: crate::MessagingService::with_receipt_policy
 //!
 //! "Handing off" an unsolicited message includes recording it in the
 //! receiver's [`InboxStore`](crate::inbox::InboxStore) first, so with a
@@ -356,6 +369,78 @@ pub trait ReceiptPacker: Send + Sync {
     /// the sender runs an escalator that re-sends.
     async fn pack_receipt(&self, request: &ReceiptRequest)
     -> Result<PackedReceipt, MessagingError>;
+}
+
+/// How long the dispatcher's receipt task waits for each [`ReceiptPolicy`]
+/// call before treating the answer as a refusal.
+pub const RECEIPT_POLICY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Decides which senders are sent the receipts they ask for (VTI-TRN-061), and
+/// charges the work to their resource bound (VTI-TRN-029).
+///
+/// The embedding node supplies it with
+/// [`MessagingService::with_receipt_policy`](crate::MessagingService::with_receipt_policy),
+/// because only that node knows its access control entries and
+/// relationships. A [`MessagingService`](crate::MessagingService) without one
+/// sends no receipts. A call that does not answer within
+/// [`RECEIPT_POLICY_TIMEOUT`] counts as a refusal.
+///
+/// Both methods run on the receipt's own task, after the message is held and
+/// deduplicated, never on the dispatcher. `sender` is the message's sender as
+/// its transport authenticated it ([`ReceiptRequest::to`]). It is never an
+/// issuer the message merely names.
+#[async_trait::async_trait]
+pub trait ReceiptPolicy: Send + Sync {
+    /// Whether `sender` has standing here: it holds an access control entry
+    /// at this node, or is a party with which this node, or its principal,
+    /// holds a relationship of the kind VTI-NTF-030 or VTI-NTF-034 counts.
+    /// `false` means no receipt, with no answer to the sender.
+    ///
+    /// A node that also wants the cost of this lookup counted against the
+    /// budget of peers without standing (VTI-TRN-029) does that here.
+    async fn has_standing(&self, sender: &str) -> bool;
+
+    /// Charge the work of one receipt to the bound VTI-TRN-029 places on
+    /// `sender`, before the receipt is packed. It is called only for a sender
+    /// with standing. `false` declines this receipt (VTI-TRN-061 lets a
+    /// receiver decline), for example because the sender's bound is spent.
+    ///
+    /// The default charges nothing and accepts.
+    async fn charge(&self, sender: &str) -> bool {
+        let _ = sender;
+        true
+    }
+}
+
+/// A fixed set of senders with standing, compared exactly (as
+/// [`SenderClassifier`](crate::SenderClassifier) compares them). It enforces
+/// no resource bound of its own.
+#[async_trait::async_trait]
+impl ReceiptPolicy for crate::inbox::AllowList {
+    async fn has_standing(&self, sender: &str) -> bool {
+        self.contains(sender)
+    }
+}
+
+/// Whether `policy` lets a receipt go to `sender`: standing, then the charge,
+/// each within [`RECEIPT_POLICY_TIMEOUT`]. No policy, a refusal, or no answer
+/// in time is `false`.
+pub(crate) async fn receipt_allowed(policy: Option<&dyn ReceiptPolicy>, sender: &str) -> bool {
+    let Some(policy) = policy else {
+        tracing::debug!(to = %sender, "no receipt policy is set; declining the receipt (VTI-TRN-061)");
+        return false;
+    };
+    let standing = tokio::time::timeout(RECEIPT_POLICY_TIMEOUT, policy.has_standing(sender));
+    if !standing.await.unwrap_or(false) {
+        tracing::debug!(to = %sender, "receipt declined: the sender has no standing here");
+        return false;
+    }
+    let charged = tokio::time::timeout(RECEIPT_POLICY_TIMEOUT, policy.charge(sender));
+    if !charged.await.unwrap_or(false) {
+        tracing::debug!(to = %sender, "receipt declined: the sender's resource bound refused it");
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
