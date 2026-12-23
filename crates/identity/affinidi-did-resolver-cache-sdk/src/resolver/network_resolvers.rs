@@ -759,6 +759,7 @@ async fn resolve_scid(
         && !known.is_empty()
         && !known.contains(&presented)
     {
+        let mut answered = false;
         for src in &known {
             let Ok(current) = did_scid::resolve_scid(
                 &key,
@@ -769,6 +770,7 @@ async fn resolve_scid(
             else {
                 continue;
             };
+            answered = true;
             if let Err(e) = ScidSourceBook::below_floor(
                 Some(&(current.version_number, current.version_id.clone())),
                 &key,
@@ -777,6 +779,17 @@ async fn resolve_scid(
                 error!("did:scid resolution refused: {e}");
                 return Some(Err(e));
             }
+        }
+        // Deliberately not a refusal: a source book cannot forget a retired
+        // host, so refusing here would lock an identity out for good once its
+        // former hosts are gone. The persisted floor below still refuses any
+        // log behind the last version verified.
+        if !answered {
+            tracing::warn!(
+                did = %key,
+                presented = %presented,
+                "did:scid: no known source answered, so the presented source could only be checked against the persisted floor"
+            );
         }
     }
 

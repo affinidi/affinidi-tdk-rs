@@ -1,5 +1,14 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.7] - 2026-12-23
+
+did:scid: warn when no known source answers the cross-check
+
+- **Changed: a warning when no known source answers.** When a DID URL presents a source the
+  book does not know and none of the known sources answers, the presented log is still
+  checked only against the persisted floor (refusing would lock an identity out for good once
+  its former hosts retire), and this is now logged at `warn` so operators can see it.
+
 ## [0.11.6] - 2026-12-22
 
 A presented did:scid source is checked against every known source, and a did:scid document is cached for at most a day (VTI-KEY-162)
