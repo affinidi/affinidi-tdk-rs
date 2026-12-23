@@ -3547,6 +3547,7 @@ impl TspOps<'_> {
         qb2: &[u8],
     ) -> Result<affinidi_tsp::receive::Verified, ATMError> {
         let own = self.own_tsp_keys(profile_did).await?;
+        let held = self.held_decryption_keys(profile_did).await;
         let policy = self.atm.inner.config.tsp_key_state_policy();
         let receive_policy = self.atm.inner.config.tsp_receive_policy();
         let sources = ReceiveSources {
@@ -3564,7 +3565,7 @@ impl TspOps<'_> {
             &ctx,
             &receive_policy,
             profile_did,
-            &own.decryption_keys(),
+            &held.decryption_keys(),
             own.require_pq(),
             qb2,
         )
@@ -3653,8 +3654,9 @@ impl TspOps<'_> {
     /// Ed25519 and X25519 are required, as they always were. With
     /// `post-quantum`, the first ML-DSA-65 key under `authentication` and the
     /// first `MLKEM768-X25519` key under `keyAgreement` whose private halves
-    /// the secrets resolver holds come too. Only keys the document lists are
-    /// read, so a retired key is never tried (`keys/_shared/0.5` §10.3).
+    /// the secrets resolver holds come too. These choose what this profile
+    /// signs and seals with; receive opens with every key held for the DID
+    /// instead ([`held_decryption_keys`](Self::held_decryption_keys)).
     async fn own_tsp_keys(&self, did: &str) -> Result<OwnTspKeys, ATMError> {
         let doc = self
             .atm
@@ -3671,15 +3673,19 @@ impl TspOps<'_> {
             .ok_or_else(|| {
                 ATMError::SecretsError(format!("no Ed25519 authentication key for {did}"))
             })?;
-        let decryption_key = self
+        // Still required, as it always was, though receive now opens with
+        // every held key ([`held_decryption_keys`](Self::held_decryption_keys)).
+        if self
             .first_private_key(doc.find_key_agreement(None), KeyType::X25519)
             .await
-            .ok_or_else(|| {
-                ATMError::SecretsError(format!("no X25519 keyAgreement key for {did}"))
-            })?;
+            .is_none()
+        {
+            return Err(ATMError::SecretsError(format!(
+                "no X25519 keyAgreement key for {did}"
+            )));
+        }
         let keys = OwnTspKeys {
             signing_key,
-            decryption_key,
             posture: affinidi_did_common::posture::crypto_posture(&doc).effective,
             #[cfg(feature = "post-quantum")]
             ml_dsa_65_seed: self
@@ -3697,6 +3703,52 @@ impl TspOps<'_> {
             );
         }
         Ok(keys)
+    }
+
+    /// Every TSP decryption key held for `did`: each X25519 and
+    /// `MLKEM768-X25519` secret the secrets resolver holds under it, whether
+    /// or not the DID document currently lists it.
+    ///
+    /// A receiver has to open what senders sealed to any key it still holds,
+    /// not only the first its document lists:
+    ///
+    /// - **Rotation overlap.** The retiring key stays first in the document
+    ///   while senders already seal to the new one listed after it.
+    /// - **Retiring key on hold.** A key the document has dropped is still
+    ///   held, for decryption only, until its hold ends, for messages sealed
+    ///   to it before senders saw the change.
+    /// - **Staged key.** A key is held before the document update that
+    ///   publishes it, so the first messages sealed to it open.
+    ///
+    /// The secrets resolver is therefore what decides which keys open TSP
+    /// messages: a key stops being tried when its secret is removed, and a
+    /// revoked key's secret must never be inserted. Outbound is unaffected:
+    /// [`own_tsp_keys`](Self::own_tsp_keys) still signs with, and advertises,
+    /// the first key the document lists.
+    ///
+    /// Read on every receive, so a secret inserted or removed takes effect on
+    /// the next message without a restart.
+    async fn held_decryption_keys(&self, did: &str) -> HeldDecryptionKeys {
+        let mut held = HeldDecryptionKeys::default();
+        for secret in self
+            .atm
+            .inner
+            .tdk_common
+            .secrets_resolver()
+            .secrets_for_did(did)
+            .await
+        {
+            let Ok(bytes) = <[u8; 32]>::try_from(secret.get_private_bytes()) else {
+                continue;
+            };
+            match secret.get_key_type() {
+                KeyType::X25519 => held.x25519.push(bytes),
+                #[cfg(feature = "post-quantum")]
+                KeyType::MlKem768X25519 => held.hybrid.push(bytes),
+                _ => {}
+            }
+        }
+        held
     }
 
     /// Extract this profile's TSP private keys `(signing_key, decryption_key)`:
@@ -3753,15 +3805,16 @@ impl TspOps<'_> {
 struct OwnTspKeys {
     /// Ed25519, from `authentication`.
     signing_key: [u8; 32],
-    /// X25519, from `keyAgreement`.
-    decryption_key: [u8; 32],
     /// `vta/dids/_shared/0.5` §21: `pq` requires post-quantum protection on
     /// every TSP message this profile seals or opens.
     posture: CryptoPosture,
     /// The ML-DSA-65 seed, when the profile holds one.
     #[cfg(feature = "post-quantum")]
     ml_dsa_65_seed: Option<[u8; 32]>,
-    /// The `MLKEM768-X25519` seed, when the profile holds one.
+    /// The first listed `MLKEM768-X25519` seed, when the profile holds one.
+    /// Read only to warn when a `pq` profile holds no post-quantum key;
+    /// receive opens with every held key
+    /// ([`TspOps::held_decryption_keys`]).
     #[cfg(feature = "post-quantum")]
     hybrid_decryption_key: Option<[u8; 32]>,
 }
@@ -3770,7 +3823,6 @@ impl Drop for OwnTspKeys {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.signing_key.zeroize();
-        self.decryption_key.zeroize();
         #[cfg(feature = "post-quantum")]
         {
             self.ml_dsa_65_seed.zeroize();
@@ -3797,18 +3849,42 @@ impl OwnTspKeys {
         #[cfg(not(feature = "post-quantum"))]
         None
     }
+}
 
-    /// The active decryption keys, in the order §10.3 tries them: the hybrid
-    /// first, then X25519.
+/// Every TSP decryption key a profile holds ([`TspOps::held_decryption_keys`]).
+#[derive(Default)]
+struct HeldDecryptionKeys {
+    x25519: Vec<[u8; 32]>,
+    #[cfg(feature = "post-quantum")]
+    hybrid: Vec<[u8; 32]>,
+}
+
+impl Drop for HeldDecryptionKeys {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.x25519.zeroize();
+        #[cfg(feature = "post-quantum")]
+        self.hybrid.zeroize();
+    }
+}
+
+impl HeldDecryptionKeys {
+    /// Every held key, hybrid first then X25519, the order §10.3 tries them
+    /// in ([`affinidi_tsp::message::direct::unpack_trying`] keeps it anyway).
     fn decryption_keys(&self) -> Vec<DecryptionKey<'_>> {
         #[allow(unused_mut)]
-        let mut keys = Vec::with_capacity(2);
+        let mut keys = Vec::with_capacity(self.len());
         #[cfg(feature = "post-quantum")]
-        if let Some(k) = &self.hybrid_decryption_key {
-            keys.push(DecryptionKey::MlKem768X25519(k));
-        }
-        keys.push(DecryptionKey::X25519(&self.decryption_key));
+        keys.extend(self.hybrid.iter().map(DecryptionKey::MlKem768X25519));
+        keys.extend(self.x25519.iter().map(DecryptionKey::X25519));
         keys
+    }
+
+    fn len(&self) -> usize {
+        #[cfg(feature = "post-quantum")]
+        return self.x25519.len() + self.hybrid.len();
+        #[cfg(not(feature = "post-quantum"))]
+        self.x25519.len()
     }
 }
 

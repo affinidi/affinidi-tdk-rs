@@ -511,6 +511,11 @@ impl ATM {
     /// If `live_stream` is true and the websocket cannot be started, the
     /// profile is removed again and the websocket error is returned (see
     /// [`profile_enable_websocket`](Self::profile_enable_websocket)).
+    ///
+    /// Adding a profile leaves the resolver cache alone, since a caller may
+    /// have seeded it with a document that cannot be resolved. On a reload
+    /// after the profile's keys changed, call
+    /// [`profile_keys_changed`](Self::profile_keys_changed).
     pub async fn profile_add(
         &self,
         profile: &ATMProfile,
@@ -528,6 +533,27 @@ impl ATM {
             return Err(err);
         }
         Ok(_profile)
+    }
+
+    /// Tell the ATM that `profile`'s keys changed: secrets were inserted into
+    /// or removed from the secrets resolver, or its DID document was updated
+    /// (a key rotation). Drops the profile's own DID document from the
+    /// resolver cache, so the next send or receive resolves it afresh and a
+    /// newly published key is used without a restart. Call it on a reload
+    /// too. Not for a DID whose document was seeded into the cache by hand
+    /// and cannot be resolved: that document is dropped with the rest.
+    ///
+    /// TSP receive needs no call to see a secret inserted or removed: it
+    /// opens with every X25519 and `MLKEM768-X25519` secret held for the DID
+    /// at the time of each message, listed in the document or not. What a
+    /// stale document still decides is outbound: the key a message is signed
+    /// with and the posture it is sealed under.
+    pub async fn profile_keys_changed(&self, profile: &ATMProfile) {
+        self.inner
+            .tdk_common
+            .did_resolver()
+            .remove(&profile.inner.did)
+            .await;
     }
 
     /// Sign `profile`'s mediator login (a DIDComm signed message, JWS)

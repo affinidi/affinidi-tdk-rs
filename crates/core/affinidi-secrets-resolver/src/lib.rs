@@ -60,6 +60,29 @@ pub trait SecretsResolver {
 
     /// Returns true if there are no known secrets
     async fn is_empty(&self) -> bool;
+
+    /// Every secret held for a verification method of `did`: each secret
+    /// whose id is `did` followed by a `#fragment`, in no particular order.
+    ///
+    /// This answers from the secrets held, not from any DID document, so it
+    /// includes a key the document no longer lists (one still held to
+    /// decrypt while it retires) and one it does not list yet (staged ahead
+    /// of the update that publishes it). Removing a secret is what stops it
+    /// being returned.
+    ///
+    /// The default returns nothing, so a resolver that cannot enumerate its
+    /// secrets leaves callers to the keys a document lists.
+    async fn secrets_for_did(&self, did: &str) -> Vec<Secret> {
+        let _ = did;
+        Vec::new()
+    }
+}
+
+/// Whether `secret_id` names a verification method of `did`: `did#fragment`.
+pub(crate) fn is_secret_of_did(secret_id: &str, did: &str) -> bool {
+    secret_id
+        .strip_prefix(did)
+        .is_some_and(|rest| rest.starts_with('#'))
 }
 
 /// Affinidi Secrets Resolver
@@ -135,6 +158,15 @@ impl SecretsResolver for SimpleSecretsResolver {
 
     async fn is_empty(&self) -> bool {
         self.known_secrets.borrow().is_empty()
+    }
+
+    async fn secrets_for_did(&self, did: &str) -> Vec<Secret> {
+        self.known_secrets
+            .borrow()
+            .values()
+            .filter(|secret| is_secret_of_did(&secret.id, did))
+            .cloned()
+            .collect()
     }
 }
 
@@ -220,6 +252,21 @@ impl ThreadedSecretsResolver {
     pub async fn try_find_secrets(&self, secret_ids: &[String]) -> errors::Result<Vec<String>> {
         bounded(self.request(|tx| SecretTaskCommand::FindSecrets {
             keys: secret_ids.to_vec(),
+            tx,
+        }))
+        .await
+    }
+
+    /// Every secret the task holds for a verification method of `did` (see
+    /// [`SecretsResolver::secrets_for_did`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretsResolverError::SecretsTaskClosed`] or
+    /// [`SecretsResolverError::SecretsTaskTimeout`].
+    pub async fn try_secrets_for_did(&self, did: &str) -> errors::Result<Vec<Secret>> {
+        bounded(self.request(|tx| SecretTaskCommand::SecretsForDid {
+            did: did.to_string(),
             tx,
         }))
         .await
@@ -339,6 +386,13 @@ impl SecretsResolver for ThreadedSecretsResolver {
     async fn is_empty(&self) -> bool {
         self.len().await == 0
     }
+
+    async fn secrets_for_did(&self, did: &str) -> Vec<Secret> {
+        self.try_secrets_for_did(did).await.unwrap_or_else(|err| {
+            log_task_error("list a DID's secrets", &err);
+            Vec::new()
+        })
+    }
 }
 
 #[cfg(all(test, feature = "ed25519"))]
@@ -454,6 +508,46 @@ mod tests {
             resolver.try_len().await,
             Err(SecretsResolverError::SecretsTaskClosed)
         ));
+        assert!(matches!(
+            resolver.try_secrets_for_did("did:example:a").await,
+            Err(SecretsResolverError::SecretsTaskClosed)
+        ));
+    }
+
+    /// Only `did#fragment` ids of exactly that DID are returned: not another
+    /// DID that merely starts with the same characters, nor a bare DID.
+    #[tokio::test]
+    async fn secrets_for_did_returns_only_that_dids_keys() {
+        let held = [
+            Secret::generate_ed25519(Some("did:example:a#key-0"), None),
+            Secret::generate_ed25519(Some("did:example:a#key-retiring"), None),
+            Secret::generate_ed25519(Some("did:example:ab#key-0"), None),
+            Secret::generate_ed25519(Some("did:example:a"), None),
+            Secret::generate_ed25519(Some("did:example:b#key-0"), None),
+        ];
+        let ids = |mut secrets: Vec<Secret>| {
+            let mut ids: Vec<String> = secrets.drain(..).map(|s| s.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        let want = vec![
+            "did:example:a#key-0".to_string(),
+            "did:example:a#key-retiring".to_string(),
+        ];
+
+        let (threaded, _task) = ThreadedSecretsResolver::new(None).await;
+        threaded.insert_vec(&held).await;
+        assert_eq!(ids(threaded.secrets_for_did("did:example:a").await), want);
+
+        let simple = SimpleSecretsResolver::new(&held).await;
+        assert_eq!(ids(simple.secrets_for_did("did:example:a").await), want);
+
+        // Removing a secret is what stops it being returned.
+        threaded.remove_secret("did:example:a#key-retiring").await;
+        assert_eq!(
+            ids(threaded.secrets_for_did("did:example:a").await),
+            vec!["did:example:a#key-0".to_string()]
+        );
     }
 
     /// A receiver that takes commands but never answers: the whole insert,

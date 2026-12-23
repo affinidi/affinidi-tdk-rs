@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.60.1] - 2026-12-23
+
+TSP opens with every X25519 and MLKEM768-X25519 key held for the profile's DID, so a key rotation drops no messages
+
+- **Fixed (receive behaviour, R3.6):** TSP receive tried at most two keys: the first X25519
+  and the first `MLKEM768-X25519` key the profile's DID document listed whose secret the
+  resolver held. Anything sealed to another key the receiver holds failed to open:
+  - a second listed key during a rotation overlap, where the retiring key stays first in the
+    document while senders seal to the new one;
+  - a retiring key the document has dropped but which is held, to decrypt only, until its
+    hold ends;
+  - a key staged before the update that publishes it.
+
+  Receive now opens with every X25519 and `MLKEM768-X25519` secret the secrets resolver holds
+  under the profile's DID (`SecretsResolver::secrets_for_did`), whether or not the document
+  lists it, read afresh for each message. **The secrets resolver now decides which keys open
+  TSP messages:** a key stops being tried when its secret is removed, so a service must
+  remove a retiring key's secret when its hold ends and must never insert a revoked key's.
+  A service that left retired secrets in the resolver will now open messages sealed to them.
+  DIDComm is unchanged: it already looked keys up by `kid`.
+- **Unchanged: outbound.** The signing key and the posture a message is sealed under still
+  come from the first keys the document lists.
+- **Added: `ATM::profile_keys_changed(profile)`** drops the profile's own DID document from
+  the resolver cache, so after a rotation (or on a reload) the next send signs with the newly
+  published key without a restart. `profile_add` still leaves the cache alone, since a caller
+  may have seeded it with a document that cannot be resolved.
+- Requires `affinidi-secrets-resolver` 0.7.7.
+
 ## [0.60.0] - 2026-12-22
 
 requires affinidi-messaging-delivery 0.4 (receipts only to senders with standing)

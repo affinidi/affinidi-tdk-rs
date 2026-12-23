@@ -20,6 +20,7 @@ pub struct SecretsTask {
 }
 
 /// Secrets Task Commands
+#[non_exhaustive]
 pub enum SecretTaskCommand {
     /// Add a Secret
     AddSecret { secret: Secret },
@@ -40,6 +41,12 @@ pub enum SecretTaskCommand {
     FindSecrets {
         keys: Vec<String>,
         tx: oneshot::Sender<Vec<String>>,
+    },
+
+    /// Every secret held for a verification method of `did` (`did#fragment`)
+    SecretsForDid {
+        did: String,
+        tx: oneshot::Sender<Vec<Secret>>,
     },
 
     /// Number of secrets stored
@@ -106,6 +113,15 @@ fn _handle_msg(
             let _ = tx.send(
                 keys.iter()
                     .filter(|sid| secrets_cache.contains_key(sid.as_str()))
+                    .cloned()
+                    .collect(),
+            );
+        }
+        Some(SecretTaskCommand::SecretsForDid { did, tx }) => {
+            let _ = tx.send(
+                secrets_cache
+                    .values()
+                    .filter(|secret| crate::is_secret_of_did(&secret.id, &did))
                     .cloned()
                     .collect(),
             );

@@ -1,5 +1,18 @@
 # Affinidi Secrets Manager
 
+## [0.7.7] - 2026-12-23
+
+`secrets_for_did`: every secret held for one DID, listed in its document or not
+
+- **Added: `SecretsResolver::secrets_for_did(did)`**, with a default that returns nothing,
+  and `ThreadedSecretsResolver::try_secrets_for_did`. It returns each secret whose id is
+  `did#fragment`, from the secrets held rather than any DID document, so it includes a key
+  the document no longer lists (held to decrypt while it retires) and one it does not list
+  yet (staged). `SimpleSecretsResolver` and `ThreadedSecretsResolver` implement it.
+- **`SecretTaskCommand` gains `SecretsForDid` and becomes `#[non_exhaustive]`** (ADR 0003,
+  released as a patch per its point 3). Constructing a command is unchanged; a `match` on
+  the enum outside this crate needs a wildcard arm.
+
 ## [0.7.6] - 2026-12-21
 
 `HPKE-10-KE` key-encryption secrets, behind the new `hpke-10-ke` feature
