@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.59.4] - 2026-12-22
+
+- **Fixed (security, receive behaviour):** a signed message is accepted only when its signing
+  key is listed under the signer's `authentication`, as DIDComm v2.1 requires. `unpack` also
+  accepted any other key in the signer's DID document, so a key meant only for, say,
+  `assertionMethod` could sign messages as the DID. Such a message now fails with
+  `ATMError::VerificationFailed`. Messages this SDK signs already use an `authentication` key
+  (since #1249).
+
 ## [0.59.3] - 2026-12-22
 
 - **Fixed (send behaviour):** `forward_and_send_message` sends the message as is when `next_did`
