@@ -68,6 +68,11 @@ jobs:
           # behind the feature) compiled to nothing in the default test run.
           - crate: affinidi-messaging-sdk
             features: tsp,post-quantum
+          # And TSP without the default `post-quantum`: the classical-only
+          # build of the same paths.
+          - crate: affinidi-messaging-sdk
+            features: tsp
+            flags: --no-default-features
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,7 +96,7 @@ jobs:
           # saves one that another branch could restore.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: cargo test -p ${{ matrix.crate }} --features ${{ matrix.features }}
+      - name: cargo test -p ${{ matrix.crate }} --features ${{ matrix.features }} ${{ matrix.flags }}
         env:
           RUSTFLAGS: "--cfg tracing_unstable"
-        run: cargo test --locked -p ${{ matrix.crate }} --features "${{ matrix.features }}"
+        run: cargo test --locked -p ${{ matrix.crate }} --features "${{ matrix.features }}" ${{ matrix.flags }}

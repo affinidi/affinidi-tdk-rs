@@ -17,13 +17,19 @@ TSP opens with every listed key-agreement key and with keys the caller names, so
   `keyAgreement`, and with every key the caller names for the DID. Each key is fetched
   through the secrets resolver's `get_secret`, so a resolver that refuses a retired or
   revoked key keeps refusing it. The same key reached twice is tried once.
-- **Added: `ATM::profile_set_tsp_decryption_kids(profile, kids)`** (feature `tsp`) names the
-  extra key ids to decrypt with: a retiring key on hold, or a staged one. **Name only keys
-  usable now, never a revoked key,** and take a retiring key off the list when its hold
-  ends. A named key whose secret is missing, refused or not X25519 / `MLKEM768-X25519` is
-  skipped and logged at debug. The list is held per DID and dropped when the last profile
-  with that DID is removed. A rotation overlap needs no naming, because every listed key is
-  tried.
+- **Added: `ATM::profile_set_tsp_decryption_kids(profile, kids)`** (async, feature `tsp`)
+  names the extra key ids to decrypt with: a retiring key on hold, or a staged one. **Name
+  only keys usable now, never a revoked key,** and take a retiring key off the list when its
+  hold ends.
+  - Refused with `ATMError::ConfigError`, changing nothing, when a kid is not a key of the
+    profile's own DID (`<did>#<fragment>`, matched exactly on the DID), so a resolver shared
+    by several identities never lets one open messages with another's key. Also refused
+    when no profile with that DID is registered.
+  - A named key whose secret is missing, refused or not X25519 / `MLKEM768-X25519` is
+    skipped and logged at debug.
+  - The list is held per DID and dropped when the last profile with that DID is removed.
+    The two cannot race.
+  - A rotation overlap needs no naming, because every listed key is tried.
 - **A secrets resolver that fails to answer** a key lookup fails the receive with
   `ATMError::SecretsError`. It is never read as "no key held".
 - **Unchanged: outbound.** The signing key and the posture a message is sealed under still

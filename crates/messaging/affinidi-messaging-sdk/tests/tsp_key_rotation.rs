@@ -22,6 +22,7 @@ use affinidi_did_resolver_cache_sdk::{
 };
 use affinidi_messaging_sdk::ATM;
 use affinidi_messaging_sdk::config::ATMConfig;
+use affinidi_messaging_sdk::errors::ATMError;
 use affinidi_messaging_sdk::profiles::ATMProfile;
 use affinidi_secrets_resolver::SecretsResolver;
 use affinidi_secrets_resolver::secrets::Secret;
@@ -206,11 +207,16 @@ async fn party(layout: Layout) -> Party {
         .build()
         .unwrap();
     let atm = ATM::new(config, tdk).await.unwrap();
-    let profile = Arc::new(
-        ATMProfile::new(&atm, None, did.clone(), Some(MEDIATOR.to_string()))
-            .await
-            .unwrap(),
-    );
+    // Registered: naming decryption keys needs a registered profile.
+    let profile = atm
+        .profile_add(
+            &ATMProfile::new(&atm, None, did.clone(), Some(MEDIATOR.to_string()))
+                .await
+                .unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
     Party {
         did,
         atm,
@@ -250,23 +256,22 @@ impl Party {
     }
 
     /// Name `fragments` as this party's extra TSP decryption keys.
-    fn name(&self, fragments: &[&str]) {
-        self.atm.profile_set_tsp_decryption_kids(
-            &self.profile,
-            fragments
-                .iter()
-                .map(|fragment| format!("{}#{fragment}", self.did))
-                .collect(),
-        );
+    async fn name(&self, fragments: &[&str]) {
+        self.atm
+            .profile_set_tsp_decryption_kids(
+                &self.profile,
+                fragments
+                    .iter()
+                    .map(|fragment| format!("{}#{fragment}", self.did))
+                    .collect(),
+            )
+            .await
+            .expect("names keys of its own DID");
     }
 
     /// Open `wire` as this party, through the SDK's receive path.
-    async fn open(&self, wire: &[u8]) -> Result<(Vec<u8>, String), String> {
-        self.atm
-            .tsp()
-            .unpack_bytes(&self.profile, wire)
-            .await
-            .map_err(|e| e.to_string())
+    async fn open(&self, wire: &[u8]) -> Result<(Vec<u8>, String), ATMError> {
+        self.atm.tsp().unpack_bytes(&self.profile, wire).await
     }
 
     /// Publish a second log entry listing `listed` (fragments of keys this
@@ -386,18 +391,18 @@ async fn a_named_retiring_key_absent_from_the_document_opens() {
         .await
         .expect_err("a key held but neither listed nor named is not tried");
 
-    bob.name(&["key-hybrid-retiring"]);
+    bob.name(&["key-hybrid-retiring"]).await;
     let (payload, _) = bob.open(&wire).await.expect("opens with the named key");
     assert_eq!(payload, b"sealed before the change");
 
     // The hold ends: taken off the list.
-    bob.name(&[]);
+    bob.name(&[]).await;
     bob.open(&wire)
         .await
         .expect_err("a key taken off the list is no longer tried");
 
     // Or named still, but its secret removed.
-    bob.name(&["key-hybrid-retiring"]);
+    bob.name(&["key-hybrid-retiring"]).await;
     bob.atm
         .get_tdk()
         .secrets_resolver()
@@ -420,7 +425,7 @@ async fn a_named_staged_key_opens_before_it_is_published() {
         encryption_key: None,
     })
     .await;
-    bob.name(&["key-missing", "key-ed", "key-x-staged"]);
+    bob.name(&["key-missing", "key-ed", "key-x-staged"]).await;
 
     let wire = direct::pack(
         b"to the staged key",
@@ -585,4 +590,135 @@ async fn a_rotation_is_picked_up_after_profile_keys_changed() {
         .map(|r| serde_json::to_value(r.doc).unwrap())
         .unwrap();
     assert!(doc.to_string().contains("key-ed-next"));
+}
+
+/// Seal `payload` from `from` to `to`'s X25519 key `fragment`.
+fn sealed_to_x25519(from: &Party, to: &Party, fragment: &str, payload: &[u8]) -> Vec<u8> {
+    direct::pack(
+        payload,
+        MessageType::Direct,
+        &from.did,
+        &to.did,
+        &ed25519_private(from),
+        &to.public_32(fragment),
+    )
+    .unwrap()
+    .bytes
+}
+
+/// Only keys of the profile's own DID may be named, matched exactly on the
+/// DID: a resolver shared by several identities must never let one open
+/// messages with another's key. A refused list changes nothing.
+#[tokio::test]
+async fn only_keys_of_the_profiles_own_did_may_be_named() {
+    let alice = party(SENDER).await;
+    let bob = party(SENDER).await;
+
+    for kid in [
+        format!("{}#key-x", alice.did),
+        format!("{}x#key-x", bob.did),
+        format!("{}#", bob.did),
+        bob.did.clone(),
+    ] {
+        match bob
+            .atm
+            .profile_set_tsp_decryption_kids(
+                &bob.profile,
+                vec![format!("{}#key-x", bob.did), kid.clone()],
+            )
+            .await
+        {
+            Err(ATMError::ConfigError(message)) => {
+                assert!(message.contains(&kid), "{message}")
+            }
+            other => panic!("{kid} accepted: {other:?}"),
+        }
+    }
+
+    // Even with Alice's key in Bob's resolver, Bob cannot be made to open
+    // what is sealed to it.
+    bob.atm
+        .get_tdk()
+        .secrets_resolver()
+        .insert(alice.key("key-x").clone())
+        .await;
+    let to_alice = direct::pack(
+        b"for alice",
+        MessageType::Direct,
+        &bob.did,
+        &bob.did,
+        &ed25519_private(&bob),
+        &alice.public_32("key-x"),
+    )
+    .unwrap()
+    .bytes;
+    bob.open(&to_alice)
+        .await
+        .expect_err("another identity's key is never tried");
+}
+
+/// Naming keys needs a profile with that DID registered with the ATM.
+#[tokio::test]
+async fn naming_keys_needs_a_registered_profile() {
+    let bob = party(SENDER).await;
+    let kid = format!("{}#key-x", bob.did);
+    bob.atm.profile_remove(&bob.did).await.unwrap();
+    assert!(matches!(
+        bob.atm
+            .profile_set_tsp_decryption_kids(&bob.profile, vec![kid])
+            .await,
+        Err(ATMError::ConfigError(_))
+    ));
+}
+
+/// A resolver that answers "not held" for a listed or a named key (what a
+/// gated resolver answers for a key it refuses) has that key skipped; the
+/// receive goes on with the keys it does release.
+#[tokio::test]
+async fn a_key_the_resolver_does_not_release_is_skipped() {
+    let alice = party(SENDER).await;
+    let bob = party(Layout {
+        listed: &[
+            ("key-ed", Kind::Ed25519),
+            ("key-x-refused", Kind::X25519),
+            ("key-x", Kind::X25519),
+        ],
+        held_only: &[("key-x-named-refused", Kind::X25519)],
+        encryption_key: Some("key-x"),
+    })
+    .await;
+    bob.name(&["key-x-named-refused"]).await;
+    let resolver = bob.atm.get_tdk().secrets_resolver();
+    for fragment in ["key-x-refused", "key-x-named-refused"] {
+        resolver
+            .remove_secret(&format!("{}#{fragment}", bob.did))
+            .await;
+    }
+
+    let wire = sealed_to_x25519(&alice, &bob, "key-x", b"released key");
+    let (payload, _) = bob.open(&wire).await.expect("opens with the released key");
+    assert_eq!(payload, b"released key");
+    let wire = sealed_to_x25519(&alice, &bob, "key-x-named-refused", b"refused key");
+    bob.open(&wire)
+        .await
+        .expect_err("a refused key is not used");
+}
+
+/// A secrets resolver that cannot answer at all fails the receive with
+/// `SecretsError`: an unanswered lookup is never read as "no key held".
+#[tokio::test]
+async fn a_dead_secrets_resolver_fails_the_receive() {
+    let alice = party(SENDER).await;
+    let bob = party(SENDER).await;
+    let wire = sealed_to_x25519(&alice, &bob, "key-x", b"x");
+    bob.atm.get_tdk().secrets_resolver().stop().await;
+    match bob.open(&wire).await {
+        Err(ATMError::SecretsError(message)) => {
+            assert!(
+                message.contains("couldn't fetch TSP decryption key"),
+                "{message}"
+            )
+        }
+        other => panic!("expected a SecretsError, got {other:?}"),
+    }
 }

@@ -3547,8 +3547,10 @@ impl TspOps<'_> {
         profile_did: &str,
         qb2: &[u8],
     ) -> Result<affinidi_tsp::receive::Verified, ATMError> {
-        let own = self.own_tsp_keys(profile_did).await?;
-        let held = self.held_decryption_keys(profile_did).await?;
+        // One resolution of our own DID serves both key sets.
+        let doc = self.resolve_own_did(profile_did).await?;
+        let held = self.held_decryption_keys(profile_did, &doc).await?;
+        let own = self.own_tsp_keys_from(profile_did, &doc).await?;
         let policy = self.atm.inner.config.tsp_key_state_policy();
         let receive_policy = self.atm.inner.config.tsp_receive_policy();
         let sources = ReceiveSources {
@@ -3659,7 +3661,13 @@ impl TspOps<'_> {
     /// signs and seals with; receive opens with every key held for the DID
     /// instead ([`held_decryption_keys`](Self::held_decryption_keys)).
     async fn own_tsp_keys(&self, did: &str) -> Result<OwnTspKeys, ATMError> {
-        let doc = self
+        let doc = self.resolve_own_did(did).await?;
+        self.own_tsp_keys_from(did, &doc).await
+    }
+
+    /// This profile's own DID document, from the resolver cache.
+    async fn resolve_own_did(&self, did: &str) -> Result<affinidi_did_common::Document, ATMError> {
+        Ok(self
             .atm
             .inner
             .tdk_common
@@ -3667,7 +3675,16 @@ impl TspOps<'_> {
             .resolve(did)
             .await
             .map_err(|e| ATMError::DIDError(format!("couldn't resolve own DID {did}: {e}")))?
-            .doc;
+            .doc)
+    }
+
+    /// [`own_tsp_keys`](Self::own_tsp_keys) from `doc`, `did`'s document
+    /// already resolved.
+    async fn own_tsp_keys_from(
+        &self,
+        did: &str,
+        doc: &affinidi_did_common::Document,
+    ) -> Result<OwnTspKeys, ATMError> {
         let signing_key = self
             .first_private_key(doc.find_authentication(None), KeyType::Ed25519)
             .await
@@ -3687,7 +3704,7 @@ impl TspOps<'_> {
         }
         let keys = OwnTspKeys {
             signing_key,
-            posture: affinidi_did_common::posture::crypto_posture(&doc).effective,
+            posture: affinidi_did_common::posture::crypto_posture(doc).effective,
             #[cfg(feature = "post-quantum")]
             ml_dsa_65_seed: self
                 .first_private_key(doc.find_authentication(None), KeyType::MlDsa65)
@@ -3731,16 +3748,11 @@ impl TspOps<'_> {
     /// [`ATMError::DIDError`] when the profile's own DID does not resolve, and
     /// [`ATMError::SecretsError`] when the secrets resolver fails to answer:
     /// an unanswered lookup is never read as "no key held".
-    async fn held_decryption_keys(&self, did: &str) -> Result<HeldDecryptionKeys, ATMError> {
-        let doc = self
-            .atm
-            .inner
-            .tdk_common
-            .did_resolver()
-            .resolve(did)
-            .await
-            .map_err(|e| ATMError::DIDError(format!("couldn't resolve own DID {did}: {e}")))?
-            .doc;
+    async fn held_decryption_keys(
+        &self,
+        did: &str,
+        doc: &affinidi_did_common::Document,
+    ) -> Result<HeldDecryptionKeys, ATMError> {
         let named: Vec<String> = self
             .atm
             .inner
@@ -3759,6 +3771,12 @@ impl TspOps<'_> {
             .map(|kid| (kid, false))
             .chain(named.iter().map(|kid| (kid.as_str(), true)));
         for (kid, is_named) in kids {
+            // The setter refuses these already; checked again so that no key
+            // of another identity sharing the resolver is ever tried.
+            if is_named && !is_key_of_did(kid, did) {
+                tracing::warn!("TSP decryption key {kid} is not a key of {did}; skipped");
+                continue;
+            }
             let secret = resolver.try_get_secret(kid).await.map_err(|e| {
                 ATMError::SecretsError(format!(
                     "couldn't fetch TSP decryption key {kid} for {did}: {e}"
@@ -3895,6 +3913,13 @@ impl OwnTspKeys {
         #[cfg(not(feature = "post-quantum"))]
         None
     }
+}
+
+/// Whether `kid` is `did#fragment`: a key of exactly `did`, matched on the
+/// whole DID before the `#`, with a fragment.
+pub(crate) fn is_key_of_did(kid: &str, did: &str) -> bool {
+    kid.split_once('#')
+        .is_some_and(|(owner, fragment)| owner == did && !fragment.is_empty())
 }
 
 /// Whether `secret` is a 32-byte X25519 or (with `post-quantum`)

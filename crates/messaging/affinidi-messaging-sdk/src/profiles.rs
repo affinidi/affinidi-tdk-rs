@@ -582,18 +582,53 @@ impl ATM {
     /// receive already tries every listed key. Outbound is unaffected. The
     /// list is held per DID, shared by every alias of it, and dropped when
     /// the last profile with that DID is removed.
+    ///
+    /// # Errors
+    ///
+    /// [`ATMError::ConfigError`], and nothing is changed, when:
+    ///
+    /// - a kid is not a key of the profile's own DID (`<did>#<fragment>`,
+    ///   matched exactly on the DID): a resolver shared by several identities
+    ///   must never let one open messages with another's key;
+    /// - no profile with that DID is registered with this ATM
+    ///   ([`profile_add`](Self::profile_add)).
     #[cfg(feature = "tsp")]
-    pub fn profile_set_tsp_decryption_kids(&self, profile: &ATMProfile, kids: Vec<String>) {
+    pub async fn profile_set_tsp_decryption_kids(
+        &self,
+        profile: &ATMProfile,
+        kids: Vec<String>,
+    ) -> Result<(), ATMError> {
+        let did = &profile.inner.did;
+        if let Some(kid) = kids
+            .iter()
+            .find(|kid| !crate::protocols::tsp::is_key_of_did(kid, did))
+        {
+            return Err(ATMError::ConfigError(format!(
+                "TSP decryption key {kid} is not a key of {did}: name only keys of the \
+                 profile's own DID (<did>#<fragment>)"
+            )));
+        }
+        // Held across the update, as `profile_remove` holds it across its
+        // removal, so a list cannot outlive the last profile of its DID.
+        let profiles = self.inner.profiles.read().await;
+        if profiles.find_by_did(did).is_none() {
+            return Err(ATMError::ConfigError(format!(
+                "no profile with DID {did} is registered; add it with profile_add first"
+            )));
+        }
         let mut named = self
             .inner
             .tsp_decryption_kids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if kids.is_empty() {
-            named.remove(&profile.inner.did);
+            named.remove(did);
         } else {
-            named.insert(profile.inner.did.clone(), kids);
+            named.insert(did.clone(), kids);
         }
+        drop(named);
+        drop(profiles);
+        Ok(())
     }
 
     /// Sign `profile`'s mediator login (a DIDComm signed message, JWS)
