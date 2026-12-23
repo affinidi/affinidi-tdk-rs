@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.59.5] - 2026-12-22
+
+Documentation: the receipt and envelope helpers cite TSP binding 0.3 (TSP Release 1.0)
+
+Doc comments only. No API or behaviour change. The envelope `type` stays
+`https://trusttasks.org/binding/tsp/0.1/envelope`, which binding 0.3 keeps.
+
 ## [0.59.4] - 2026-12-22
 
 - **Fixed (security, receive behaviour):** a signed message is accepted only when its signing

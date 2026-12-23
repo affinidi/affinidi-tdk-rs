@@ -102,7 +102,7 @@ pub enum DeliveryScope {
 }
 
 /// The longest delivery id the bindings allow (DIDComm binding 0.2 §2.1, TSP
-/// binding 0.2 §2.1).
+/// binding 0.3 §2.1, which carries TSP Release 1.0 messages).
 pub const MAX_DELIVERY_ID_LEN: usize = 256;
 
 /// Whether `delivery_id` is a delivery id the bindings allow: a string of 1 to
@@ -472,7 +472,8 @@ mod tests {
     }
 
     /// A message that asks for no receipt carries no delivery id, and a
-    /// malformed one is no request at all (DIDComm / TSP binding 0.2 §2.1).
+    /// malformed one is no request at all (DIDComm binding 0.2 §2.1, TSP binding
+    /// 0.3 §2.1).
     #[test]
     fn a_delivery_id_is_recorded_only_when_the_bindings_allow_it() {
         let plain = Inbound::new(a_message(), None, InboundAck("ack-1".into()));
