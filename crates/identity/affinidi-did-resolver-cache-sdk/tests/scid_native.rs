@@ -377,6 +377,99 @@ async fn a_known_source_refuses_a_stale_one_before_any_version_is_verified() {
     assert!(error.contains("behind"), "{error}");
 }
 
+/// A portable log created at `a`, moved to `b` and then to `c`: `a` serves
+/// version 1, `b` versions 1–2 and `c` the whole log. Returns the bare
+/// did:scid DID.
+async fn twice_moved_log(a: &LogListener, b: &LogListener, c: &LogListener) -> String {
+    use didwebvh_rs::update::{UpdateDIDConfig, update_did};
+
+    let mut key = Secret::generate_ed25519(None, None);
+    let pk = key.get_public_keymultibase().expect("public key");
+    key.id = format!("did:key:{pk}#{pk}");
+    let template = format!("did:webvh:{{SCID}}:localhost%3A{}", a.port);
+    let doc = json!({
+        "id": template,
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "verificationMethod": [{
+            "id": format!("{template}#key-0"),
+            "type": "Multikey",
+            "publicKeyMultibase": pk,
+            "controller": template
+        }],
+        "authentication": [format!("{template}#key-0")],
+    });
+    let params = Parameters {
+        update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
+        portable: Some(true),
+        ..Default::default()
+    };
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    let mut state = DIDWebVHState::default();
+    state
+        .create_log_entry(Some(start), &doc, &params, &key)
+        .await
+        .expect("genesis entry");
+    let jsonl = |state: &DIDWebVHState| {
+        state
+            .log_entries()
+            .iter()
+            .map(|e| serde_json::to_string(&e.log_entry).expect("serialize entry"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    a.serve(&jsonl(&state));
+    let webvh = state.log_entries()[0].log_entry.get_did_document().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for to in [b, c] {
+        let moved = update_did(
+            UpdateDIDConfig::builder()
+                .state(state)
+                .signing_key(key.clone())
+                .migrate_to(format!("http://localhost:{}/", to.port))
+                .build()
+                .expect("migration config"),
+        )
+        .await
+        .expect("migration");
+        to.serve(&jsonl(moved.state()));
+        state = moved.into_state();
+    }
+
+    format!("did:scid:vh:1:{}", webvh.split(':').nth(2).unwrap())
+}
+
+#[tokio::test]
+async fn every_known_source_is_checked_not_only_the_first_that_answers() {
+    use affinidi_did_resolver_cache_sdk::network_resolvers::ScidSourceRecord;
+
+    // Known at `a` (still answering, with version 1) and `c` (version 3), in
+    // that order. `b` is presented, serving version 2: `a` alone would let it
+    // through, but `c` has moved past it (VTI-KEY-162).
+    let (a, b, c) = (
+        LogListener::start().await,
+        LogListener::start().await,
+        LogListener::start().await,
+    );
+    let did = twice_moved_log(&a, &b, &c).await;
+    let client = client().await;
+    assert!(client.scid_sources().seed(&ScidSourceRecord {
+        did: did.clone(),
+        sources: vec![
+            format!("localhost:{}", a.port),
+            format!("localhost:{}", c.port)
+        ],
+        version: None,
+    }));
+
+    let error = resolve(&client, &format!("{did}?src=localhost:{}", b.port))
+        .await
+        .expect_err("the last known source holds a newer log");
+    assert!(error.contains("behind"), "{error}");
+}
+
 #[tokio::test]
 async fn a_persisted_floor_refuses_the_pre_move_log_after_a_restart() {
     use std::sync::Mutex as StdMutex;

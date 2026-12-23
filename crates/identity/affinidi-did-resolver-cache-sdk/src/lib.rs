@@ -319,6 +319,10 @@ fn document_weight(doc: &Document, unit: u64) -> u32 {
     u32::try_from(document_size(doc).div_ceil(unit).max(1)).unwrap_or(u32::MAX)
 }
 
+/// The longest a resolved `did:scid` document is cached, whatever the
+/// configured TTL (VTI-KEY-162, VTI-KEY-134: at most 24 hours).
+const SCID_MAX_VALIDITY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Per-entry expiry policy for the DID document cache.
 ///
 /// - **Immutable methods** (key, peer, jwk, ethr, pkh): no expiry — entries
@@ -347,7 +351,15 @@ impl Expiry<[u64; 2], Document> for DIDExpiry {
         // The expiry is read from the document's `id`. `DIDCacheClient` does
         // not cache a document whose `id` would give a mutable DID no expiry
         // (see `cacheable`).
-        if is_mutable_did(value.id.as_str()) {
+        let id = value.id.as_str();
+        if id.starts_with("did:scid:") {
+            // A did:scid key state is trusted for key-role decisions for at
+            // most a day without being fetched again (VTI-KEY-162 bounds a
+            // first-contact resolution by VTI-KEY-134), however long the
+            // configured cache TTL: an abandoned former host must not be able
+            // to have a snapshot it served kept in use indefinitely.
+            Some(self.mutable_ttl.min(SCID_MAX_VALIDITY))
+        } else if is_mutable_did(id) {
             Some(self.mutable_ttl)
         } else {
             None // no expiry — evicted only by capacity
@@ -1263,6 +1275,29 @@ mod tests {
                 "{did} should carry the mutable TTL",
             );
         }
+    }
+
+    #[test]
+    fn a_did_scid_document_is_cached_for_at_most_a_day() {
+        let doc = Document::new("did:scid:vh:1:QmfGEUAcMpzo25kF2Rhn8L5FAXysfGnkzjwdKoNPi615XQ")
+            .expect("valid did");
+        let now = std::time::Instant::now();
+        let long = DIDExpiry {
+            mutable_ttl: Duration::from_secs(7 * 24 * 60 * 60),
+        };
+        assert_eq!(
+            long.expire_after_create(&[0, 0], &doc, now),
+            Some(SCID_MAX_VALIDITY),
+            "a TTL longer than a day is capped for did:scid",
+        );
+        let short = DIDExpiry {
+            mutable_ttl: Duration::from_secs(60),
+        };
+        assert_eq!(
+            short.expire_after_create(&[0, 0], &doc, now),
+            Some(Duration::from_secs(60)),
+            "a shorter TTL is kept",
+        );
     }
 
     #[test]
