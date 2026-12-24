@@ -139,4 +139,14 @@ pub enum DIDCommServiceError {
 
     #[error("Internal error: {0}")]
     Internal(String),
+
+    /// The on-connect hook ([`ConnectHook`](crate::ConnectHook)) failed, so
+    /// the listener did not start receiving on that connection. The
+    /// listener's restart policy decides whether it connects again.
+    #[error("on-connect hook failed for listener '{listener_id}': {source}")]
+    ConnectHook {
+        listener_id: String,
+        #[source]
+        source: Box<DIDCommServiceError>,
+    },
 }

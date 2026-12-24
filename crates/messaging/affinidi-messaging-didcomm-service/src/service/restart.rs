@@ -82,6 +82,12 @@ impl Listener {
                     false
                 }
                 Ok(()) => {
+                    #[cfg(test)]
+                    let result = match self.test_seam.clone() {
+                        Some(seam) => seam.listen().await,
+                        None => self.listen().await,
+                    };
+                    #[cfg(not(test))]
                     let result = self.listen().await;
 
                     if self.shutdown.is_cancelled() {

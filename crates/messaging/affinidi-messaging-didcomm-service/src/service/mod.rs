@@ -1,3 +1,4 @@
+mod connect_hook;
 mod inflight;
 mod listener;
 mod mediator;
@@ -19,6 +20,7 @@ use crate::config::{DIDCommServiceConfig, ListenerConfig};
 use crate::error::DIDCommServiceError;
 use crate::handler::{DIDCommHandler, TspHandler};
 
+pub use connect_hook::{ConnectContext, ConnectHook, ConnectHookFn, connect_hook_fn};
 use listener::ConnectionHandle;
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -70,8 +72,78 @@ pub struct AffinidiMessageService {
     /// Used by listeners whose `protocols.tsp` is enabled to route inbound TSP
     /// frames off the shared websocket.
     tsp_handler: Option<Arc<dyn TspHandler>>,
+    /// Optional on-connect hook, attached via
+    /// [`AffinidiMessageServiceBuilder::on_connect`]. Run by every listener
+    /// on each new ATM before it receives anything.
+    on_connect: Option<Arc<dyn ConnectHook>>,
     shutdown: CancellationToken,
     events_tx: broadcast::Sender<ListenerEvent>,
+}
+
+/// Starts an [`AffinidiMessageService`] with options beyond those of
+/// [`start`](AffinidiMessageService::start) and
+/// [`start_with_tsp`](AffinidiMessageService::start_with_tsp): a TSP handler
+/// and an on-connect hook. Made by [`AffinidiMessageService::builder`].
+///
+/// ```no_run
+/// # use affinidi_messaging_didcomm_service::*;
+/// # use tokio_util::sync::CancellationToken;
+/// # async fn run(config: DIDCommServiceConfig, router: Router) -> Result<(), DIDCommServiceError> {
+/// let service = DIDCommService::builder(config, router)
+///     .on_connect(connect_hook_fn(|ctx: ConnectContext| async move {
+///         // Configure ctx.atm() / ctx.profile() before anything is received.
+///         Ok(())
+///     }))
+///     .start(CancellationToken::new())
+///     .await?;
+/// # let _ = service;
+/// # Ok(())
+/// # }
+/// ```
+#[must_use = "a builder does nothing until `start` is called"]
+pub struct AffinidiMessageServiceBuilder {
+    config: DIDCommServiceConfig,
+    handler: Arc<dyn DIDCommHandler>,
+    tsp_handler: Option<Arc<dyn TspHandler>>,
+    on_connect: Option<Arc<dyn ConnectHook>>,
+}
+
+impl AffinidiMessageServiceBuilder {
+    /// Route inbound **TSP** frames to `tsp_handler` on listeners whose
+    /// `protocols.tsp` is enabled, as
+    /// [`start_with_tsp`](AffinidiMessageService::start_with_tsp) does.
+    pub fn tsp_handler(mut self, tsp_handler: impl TspHandler) -> Self {
+        self.tsp_handler = Some(Arc::new(tsp_handler));
+        self
+    }
+
+    /// Run `hook` on each new listener ATM, after its profile is registered
+    /// and before the listener receives anything: on every listener's first
+    /// connect and every restart, for listeners in the initial config and
+    /// those added later with
+    /// [`add_listener`](AffinidiMessageService::add_listener). An error fails
+    /// the connect attempt and the listener's restart policy decides whether
+    /// it tries again. See [`ConnectHook`].
+    pub fn on_connect(mut self, hook: impl ConnectHook) -> Self {
+        self.on_connect = Some(Arc::new(hook));
+        self
+    }
+
+    /// Validate the config and spawn the listeners, as
+    /// [`start`](AffinidiMessageService::start) does.
+    pub async fn start(
+        self,
+        shutdown: CancellationToken,
+    ) -> Result<AffinidiMessageService, DIDCommServiceError> {
+        AffinidiMessageService::start_inner(
+            self.config,
+            self.handler,
+            self.tsp_handler,
+            self.on_connect,
+            shutdown,
+        )
+        .await
+    }
 }
 
 struct ListenerHandle {
@@ -147,6 +219,21 @@ pub enum ListenerState {
 pub type DIDCommService = AffinidiMessageService;
 
 impl AffinidiMessageService {
+    /// A builder for a service with a TSP handler and/or an on-connect hook
+    /// ([`AffinidiMessageServiceBuilder`]). Without either it starts the same
+    /// service as [`start`](Self::start).
+    pub fn builder(
+        config: DIDCommServiceConfig,
+        handler: impl DIDCommHandler,
+    ) -> AffinidiMessageServiceBuilder {
+        AffinidiMessageServiceBuilder {
+            config,
+            handler: Arc::new(handler),
+            tsp_handler: None,
+            on_connect: None,
+        }
+    }
+
     pub async fn start(
         config: DIDCommServiceConfig,
         handler: impl DIDCommHandler,
@@ -155,6 +242,7 @@ impl AffinidiMessageService {
         Self::start_inner(
             config,
             Arc::new(handler) as Arc<dyn DIDCommHandler>,
+            None,
             None,
             shutdown,
         )
@@ -178,6 +266,7 @@ impl AffinidiMessageService {
             config,
             Arc::new(handler) as Arc<dyn DIDCommHandler>,
             Some(Arc::new(tsp_handler) as Arc<dyn TspHandler>),
+            None,
             shutdown,
         )
         .await
@@ -187,6 +276,7 @@ impl AffinidiMessageService {
         config: DIDCommServiceConfig,
         handler: Arc<dyn DIDCommHandler>,
         tsp_handler: Option<Arc<dyn TspHandler>>,
+        on_connect: Option<Arc<dyn ConnectHook>>,
         shutdown: CancellationToken,
     ) -> Result<DIDCommService, DIDCommServiceError> {
         let listeners = Arc::new(RwLock::new(HashMap::new()));
@@ -196,6 +286,7 @@ impl AffinidiMessageService {
             listeners: listeners.clone(),
             handler: handler.clone(),
             tsp_handler,
+            on_connect,
             shutdown: shutdown.clone(),
             events_tx,
         };
@@ -557,6 +648,7 @@ impl AffinidiMessageService {
         let listener_token = self.shutdown.child_token();
         let handler = self.handler.clone();
         let tsp_handler = self.tsp_handler.clone();
+        let on_connect = self.on_connect.clone();
         let restart_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let restart_count_clone = restart_count.clone();
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -572,6 +664,7 @@ impl AffinidiMessageService {
                 config,
                 handler,
                 tsp_handler,
+                on_connect,
                 token_clone,
                 connection_tx,
                 events_tx,
@@ -630,6 +723,7 @@ mod tests {
             listeners: Arc::new(RwLock::new(HashMap::new())),
             handler: Arc::new(handler),
             tsp_handler: None,
+            on_connect: None,
             shutdown: CancellationToken::new(),
             events_tx,
         }
@@ -873,6 +967,37 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), h.join())
             .await
             .expect("join is bounded");
+    }
+
+    /// The builder hands its hook and TSP handler to the service, which
+    /// passes them to every listener it spawns, `add_listener` included.
+    #[tokio::test]
+    async fn the_builder_carries_the_hook_and_tsp_handler() {
+        use crate::handler::IgnoreTspHandler;
+        use crate::handler::ignore_handler;
+        use crate::router::{Router, handler_fn};
+
+        let router = Router::new()
+            .route("test", handler_fn(ignore_handler))
+            .expect("valid route");
+        let service =
+            AffinidiMessageService::builder(DIDCommServiceConfig { listeners: vec![] }, router)
+                .tsp_handler(IgnoreTspHandler)
+                .on_connect(connect_hook_fn(|_ctx: ConnectContext| async { Ok(()) }))
+                .start(CancellationToken::new())
+                .await
+                .expect("started");
+        assert!(service.on_connect.is_some());
+        assert!(service.tsp_handler.is_some());
+
+        let plain = AffinidiMessageService::start(
+            DIDCommServiceConfig { listeners: vec![] },
+            Router::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("started");
+        assert!(plain.on_connect.is_none());
     }
 
     #[tokio::test]

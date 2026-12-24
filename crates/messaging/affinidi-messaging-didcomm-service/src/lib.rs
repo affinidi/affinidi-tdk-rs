@@ -23,7 +23,8 @@ pub use problem_report::{ProblemReport, ServiceProblemReport};
 pub use response::DIDCommResponse;
 pub use router::{MessageHandler, Router, UNSUPPORTED_TYPE_COMMENT, handler_fn};
 pub use service::{
-    AffinidiMessageService, DIDCommService, ListenerEvent, ListenerState, ListenerStatus,
+    AffinidiMessageService, AffinidiMessageServiceBuilder, ConnectContext, ConnectHook,
+    ConnectHookFn, DIDCommService, ListenerEvent, ListenerState, ListenerStatus, connect_hook_fn,
 };
 pub use transport::{
     PROBLEM_REPORT_TYPE, build_problem_report, build_response, is_problem_report_type,
