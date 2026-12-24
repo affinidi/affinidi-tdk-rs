@@ -20,6 +20,7 @@ use crate::error::{DIDCommServiceError, StartupError};
 use crate::handler::{DIDCommHandler, HandlerContext, TspHandler};
 use crate::response::DIDCommResponse;
 use crate::service::ListenerEvent;
+use crate::service::connect_hook::{ConnectContext, OnConnect, run_hook};
 use crate::service::inflight::Claim;
 use crate::service::inflight::InFlight;
 use crate::service::mediator::OfflineSync;
@@ -73,6 +74,10 @@ pub(crate) struct Listener {
     #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
     pub tsp_handler: Option<Arc<dyn TspHandler>>,
     pub shutdown: CancellationToken,
+    /// The service's on-connect hook and its deadline, run on each new ATM
+    /// before the connection is published or anything is dispatched (see
+    /// [`ConnectHook`](crate::ConnectHook)).
+    on_connect: Option<OnConnect>,
     atm: Option<ATM>,
     profile: Option<Arc<ATMProfile>>,
     /// Watch channel sender — updated after each successful connect().
@@ -92,6 +97,11 @@ pub(crate) struct Listener {
     /// handler keeps failing (`max_handler_failures`); shared with the offline
     /// drain.
     guard: Arc<HandlerGuard>,
+    /// Test seam: builds the ATM and profile in place of a mediator
+    /// connection, and stands in for `listen`, so the restart loop and the
+    /// on-connect hook can be driven without a mediator.
+    #[cfg(test)]
+    pub(crate) test_seam: Option<Arc<dyn test_seam::Seam>>,
 }
 
 impl Listener {
@@ -99,6 +109,7 @@ impl Listener {
         config: ListenerConfig,
         handler: Arc<dyn DIDCommHandler>,
         tsp_handler: Option<Arc<dyn TspHandler>>,
+        on_connect: Option<OnConnect>,
         shutdown: CancellationToken,
         connection_tx: watch::Sender<Option<ConnectionHandle>>,
         events_tx: broadcast::Sender<ListenerEvent>,
@@ -113,6 +124,7 @@ impl Listener {
             handler,
             tsp_handler,
             shutdown,
+            on_connect,
             atm: None,
             profile: None,
             connection_tx,
@@ -122,6 +134,8 @@ impl Listener {
             in_flight: Arc::new(InFlight::default()),
             handler_permits,
             guard,
+            #[cfg(test)]
+            test_seam: None,
         }
     }
 
@@ -147,13 +161,19 @@ impl Listener {
         // locally-built `atm_profile`, since `from_tdk_profile` returns an
         // Arc and `profile_add(&atm_profile, true)` shares the same Mediator
         // (and therefore the same `ws_channel_tx` slot).
-        if let Some(ref profile) = self.profile {
-            let _ = profile.stop_websocket().await;
+        if let Some(profile) = self.profile.clone() {
+            self.stop_transport(&profile).await;
         }
         self.profile = None;
         self.atm = None;
         // Clear the connection handle so outbound callers get NotConnected
         let _ = self.connection_tx.send(None);
+
+        #[cfg(test)]
+        if let Some(seam) = self.test_seam.clone() {
+            let (atm, profile) = seam.build().await;
+            return self.finish_connect(atm, profile).await;
+        }
 
         // Clone rather than `take()` the caller-seeded config: `connect()` runs
         // on every restart-loop iteration (see `restart::run_with_restart`), and
@@ -220,14 +240,61 @@ impl Listener {
             }
         };
 
+        self.finish_connect(atm, profile_arc).await
+    }
+
+    /// Run the on-connect hook on a freshly built ATM and registered profile,
+    /// then publish the connection.
+    ///
+    /// The hook runs before the handle is published, before `Connected` is
+    /// emitted and before `listen` can start. `listen` is where frames are
+    /// dispatched and where TSP frames are unpacked and acked, so no handler
+    /// runs and no TSP frame is unpacked on an ATM the host has not
+    /// configured: a TSP frame sealed to a key the host registers in the hook
+    /// would otherwise fail to unpack and be acked, deleting it at the
+    /// mediator. (The SDK's websocket task unpacks DIDComm frames itself as
+    /// they arrive, so that unpack is not covered.)
+    ///
+    /// The ATM and profile are kept on `self` before the hook runs, though not
+    /// published, so the websocket `profile_add` opened is always closed: on a
+    /// hook failure below, and when shutdown drops this future mid-hook, by
+    /// `run_with_restart`'s terminal cleanup, which finds them there. A hook
+    /// failure also deregisters the profile from the ATM and clears them; the
+    /// restart policy decides what happens next.
+    async fn finish_connect(
+        &mut self,
+        atm: ATM,
+        profile_arc: Arc<ATMProfile>,
+    ) -> Result<(), DIDCommServiceError> {
+        self.atm = Some(atm.clone());
+        self.profile = Some(profile_arc.clone());
+
+        if let Some(on_connect) = self.on_connect.clone() {
+            let ctx = ConnectContext::new(self.config.id.clone(), atm.clone(), profile_arc.clone());
+            if let Err(e) = run_hook(on_connect, ctx).await {
+                warn!(
+                    listener = %self.config.id,
+                    profile = %self.config.profile.alias,
+                    error = %e,
+                    "On-connect hook failed; not receiving on this connection"
+                );
+                self.atm = None;
+                self.profile = None;
+                // Deregistering stops the websocket too and drops any TSP key
+                // list the hook set; `stop_transport` covers a profile the ATM
+                // no longer lists. A clone of this ATM the hook kept is now
+                // dead, as `ConnectContext::atm` documents.
+                let _ = atm.profile_remove(&profile_arc.inner.alias).await;
+                self.stop_transport(&profile_arc).await;
+                return Err(e);
+            }
+        }
+
         let conn_handle = ConnectionHandle {
-            atm: atm.clone(),
-            profile: profile_arc.clone(),
+            atm,
+            profile: profile_arc,
             sign_messages: self.config.sign_messages,
         };
-
-        self.atm = Some(atm);
-        self.profile = Some(profile_arc);
 
         // Publish the connection handle so outbound messaging can use it
         let _ = self.connection_tx.send(Some(conn_handle));
@@ -237,6 +304,15 @@ impl Listener {
         });
 
         Ok(())
+    }
+
+    /// Close `profile`'s mediator websocket. A no-op if it is already closed.
+    pub(crate) async fn stop_transport(&self, profile: &ATMProfile) {
+        #[cfg(test)]
+        if let Some(seam) = &self.test_seam {
+            seam.stopped();
+        }
+        let _ = profile.stop_websocket().await;
     }
 
     pub async fn listen(&self) -> Result<(), DIDCommServiceError> {
@@ -1574,6 +1650,7 @@ mod multiplexed_path_tests {
             config,
             Arc::new(gate),
             Some(Arc::new(NoopTsp)),
+            None,
             CancellationToken::new(),
             connection_tx,
             events_tx,
@@ -1626,6 +1703,7 @@ mod multiplexed_path_tests {
             config,
             Arc::new(Arc::new(Gate::default())),
             Some(Arc::new(NoopTsp)),
+            None,
             CancellationToken::new(),
             connection_tx,
             events_tx,
@@ -2067,5 +2145,506 @@ mod multiplexed_path_tests {
                 "{id}: released unacked, so its redelivered copy is dispatched"
             );
         }
+    }
+}
+
+/// Test seam standing in for the mediator connection (see
+/// [`Listener::test_seam`]).
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use super::*;
+    use async_trait::async_trait;
+
+    #[async_trait]
+    pub(crate) trait Seam: Send + Sync {
+        /// Build the ATM and registered profile a real connect would.
+        async fn build(&self) -> (ATM, Arc<ATMProfile>);
+        /// Stand in for `listen`, where frames are handled.
+        async fn listen(&self) -> Result<(), DIDCommServiceError>;
+        /// Told each time the listener closes a profile's websocket.
+        fn stopped(&self);
+    }
+}
+
+#[cfg(test)]
+mod connect_hook_tests {
+    use super::test_seam::Seam;
+    use super::*;
+    use crate::config::{RestartPolicy, RetryConfig};
+    use crate::handler::ignore_handler;
+    use crate::router::{Router, handler_fn};
+    use crate::service::connect_hook::{
+        ConnectContext, ConnectHook, DEFAULT_CONNECT_HOOK_TIMEOUT, OnConnect, connect_hook_fn,
+    };
+    use affinidi_tdk_common::profiles::TDKProfile;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// Builds a new ATM with its profile registered on each connect, and
+    /// logs `listen`, which then ends (`Ok` when `listen_ok`). Counts the
+    /// websocket stops and keeps the last ATM built.
+    struct FakeMediator {
+        log: Log,
+        listen_ok: bool,
+        stops: AtomicU32,
+        last: Mutex<Option<(ATM, Arc<ATMProfile>)>>,
+    }
+
+    impl FakeMediator {
+        fn new(log: Log, listen_ok: bool) -> Arc<Self> {
+            Arc::new(Self {
+                log,
+                listen_ok,
+                stops: AtomicU32::new(0),
+                last: Mutex::new(None),
+            })
+        }
+
+        fn stops(&self) -> u32 {
+            self.stops.load(Ordering::Acquire)
+        }
+
+        /// Whether the last ATM built still lists the listener's profile.
+        async fn last_profile_registered(&self) -> bool {
+            let (atm, profile) = self.last.lock().unwrap().clone().expect("an ATM was built");
+            atm.get_profiles()
+                .read()
+                .await
+                .get(&profile.inner.alias)
+                .is_some()
+        }
+    }
+
+    #[async_trait]
+    impl Seam for FakeMediator {
+        async fn build(&self) -> (ATM, Arc<ATMProfile>) {
+            let ctx = crate::handler::test_context().await;
+            // Registered without a websocket, as `connect` registers it with.
+            let profile = ctx
+                .atm
+                .profile_add(&ctx.profile, false)
+                .await
+                .expect("profile registered");
+            *self.last.lock().unwrap() = Some((ctx.atm.clone(), profile.clone()));
+            (ctx.atm, profile)
+        }
+        fn stopped(&self) {
+            self.stops.fetch_add(1, Ordering::AcqRel);
+        }
+        async fn listen(&self) -> Result<(), DIDCommServiceError> {
+            self.log.lock().unwrap().push("listen".into());
+            if self.listen_ok {
+                Ok(())
+            } else {
+                Err(DIDCommServiceError::Internal(
+                    "the mediator websocket transport stopped".into(),
+                ))
+            }
+        }
+    }
+
+    fn no_backoff() -> RetryConfig {
+        RetryConfig {
+            initial_delay_secs: 0,
+            max_delay_secs: 0,
+        }
+    }
+
+    struct Run {
+        events: Vec<ListenerEvent>,
+        failed: bool,
+        published_at_end: bool,
+    }
+
+    /// A listener with `hook` (under `timeout`) over `mediator`.
+    fn listener(
+        hook: Arc<dyn ConnectHook>,
+        timeout: Duration,
+        policy: RestartPolicy,
+        mediator: Arc<FakeMediator>,
+        connection_tx: watch::Sender<Option<ConnectionHandle>>,
+        shutdown: CancellationToken,
+    ) -> (Listener, broadcast::Receiver<ListenerEvent>) {
+        let mut config = ListenerConfig::new(
+            "l1",
+            TDKProfile::new("svc", "did:example:service", None, vec![]),
+        );
+        config.restart_policy = policy;
+        let (events_tx, events_rx) = broadcast::channel(64);
+        let router = Router::new()
+            .route("test", handler_fn(ignore_handler))
+            .expect("valid route");
+        let mut l = Listener::new(
+            config,
+            Arc::new(router),
+            None,
+            Some(OnConnect { hook, timeout }),
+            shutdown,
+            connection_tx,
+            events_tx,
+        );
+        l.test_seam = Some(mediator);
+        (l, events_rx)
+    }
+
+    /// Run a listener with `hook` through its restart loop to the end.
+    async fn run(
+        hook: Arc<dyn ConnectHook>,
+        policy: RestartPolicy,
+        log: Log,
+        listen_ok: bool,
+        connection: (
+            watch::Sender<Option<ConnectionHandle>>,
+            watch::Receiver<Option<ConnectionHandle>>,
+        ),
+    ) -> Run {
+        run_on(
+            hook,
+            DEFAULT_CONNECT_HOOK_TIMEOUT,
+            policy,
+            FakeMediator::new(log, listen_ok),
+            connection,
+        )
+        .await
+    }
+
+    async fn run_on(
+        hook: Arc<dyn ConnectHook>,
+        timeout: Duration,
+        policy: RestartPolicy,
+        mediator: Arc<FakeMediator>,
+        connection: (
+            watch::Sender<Option<ConnectionHandle>>,
+            watch::Receiver<Option<ConnectionHandle>>,
+        ),
+    ) -> Run {
+        let (connection_tx, connection_rx) = connection;
+        let (mut l, mut events_rx) = listener(
+            hook,
+            timeout,
+            policy,
+            mediator,
+            connection_tx,
+            CancellationToken::new(),
+        );
+        let failed = Arc::new(AtomicBool::new(false));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            l.run_with_restart(Arc::new(AtomicU32::new(0)), failed.clone()),
+        )
+        .await
+        .expect("the restart loop ends");
+        let mut events = Vec::new();
+        while let Ok(e) = events_rx.try_recv() {
+            events.push(e);
+        }
+        Run {
+            events,
+            failed: failed.load(Ordering::Acquire),
+            published_at_end: connection_rx.borrow().is_some(),
+        }
+    }
+
+    fn logging_hook(
+        log: Log,
+        connection_rx: watch::Receiver<Option<ConnectionHandle>>,
+        fail_first: u32,
+    ) -> Arc<dyn ConnectHook> {
+        let calls = Arc::new(AtomicU32::new(0));
+        Arc::new(connect_hook_fn(move |ctx: ConnectContext| {
+            let log = log.clone();
+            let published = connection_rx.borrow().is_some();
+            let n = calls.fetch_add(1, Ordering::AcqRel) + 1;
+            async move {
+                assert_eq!(ctx.listener_id(), "l1");
+                assert_eq!(ctx.profile().inner.did, "did:example:service");
+                assert!(
+                    !published,
+                    "the connection must not be published before the hook returns"
+                );
+                if n <= fail_first {
+                    log.lock().unwrap().push("hook-error".into());
+                    return Err(DIDCommServiceError::Internal("not ready".into()));
+                }
+                log.lock().unwrap().push("hook".into());
+                Ok(())
+            }
+        }))
+    }
+
+    fn connected(events: &[ListenerEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, ListenerEvent::Connected { .. }))
+            .count()
+    }
+
+    /// The hook runs on the new ATM before `Connected`, before the handle is
+    /// published and before `listen` (where every frame is handled) starts.
+    #[tokio::test]
+    async fn the_hook_runs_before_anything_is_received() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let hook = logging_hook(log.clone(), rx.clone(), 0);
+        let r = run(hook, RestartPolicy::Never, log.clone(), true, (tx, rx)).await;
+        assert_eq!(*log.lock().unwrap(), ["hook", "listen"]);
+        assert_eq!(
+            r.events.first(),
+            Some(&ListenerEvent::Connected {
+                listener_id: "l1".into()
+            })
+        );
+        assert!(!r.failed);
+        assert!(!r.published_at_end, "withdrawn when the listener stops");
+    }
+
+    /// Every restart builds a new ATM, and the hook runs on each one before
+    /// that connection's `listen`.
+    #[tokio::test]
+    async fn the_hook_runs_again_on_every_reconnect() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let hook = logging_hook(log.clone(), rx.clone(), 0);
+        let policy = RestartPolicy::OnFailure {
+            max_retries: Some(2),
+            backoff: no_backoff(),
+        };
+        let r = run(hook, policy, log.clone(), false, (tx, rx)).await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["hook", "listen", "hook", "listen", "hook", "listen"]
+        );
+        assert_eq!(connected(&r.events), 3);
+        assert!(r.failed);
+    }
+
+    /// A hook error fails the connect attempt: no `Connected`, nothing
+    /// received, `Disconnected` carries the error, and the restart policy
+    /// connects again, running the hook on the new ATM.
+    #[tokio::test]
+    async fn a_hook_error_fails_the_connect_and_it_is_retried() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let hook = logging_hook(log.clone(), rx.clone(), 1);
+        let policy = RestartPolicy::OnFailure {
+            max_retries: None,
+            backoff: no_backoff(),
+        };
+        let r = run(hook, policy, log.clone(), true, (tx, rx)).await;
+        assert_eq!(*log.lock().unwrap(), ["hook-error", "hook", "listen"]);
+        match &r.events[..] {
+            [
+                ListenerEvent::Disconnected {
+                    error: Some(error), ..
+                },
+                ListenerEvent::Restarting { attempt: 1, .. },
+                ListenerEvent::Connected { .. },
+                ..,
+            ] => assert!(
+                error.contains("on-connect hook failed for listener 'l1'")
+                    && error.contains("not ready"),
+                "{error}"
+            ),
+            other => panic!("unexpected events: {other:?}"),
+        }
+        assert!(!r.failed);
+    }
+
+    /// With a policy that does not retry, a failing hook leaves the listener
+    /// failed without ever receiving or publishing a connection.
+    #[tokio::test]
+    async fn a_failing_hook_never_lets_the_listener_receive() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let hook = logging_hook(log.clone(), rx.clone(), u32::MAX);
+        let r = run(hook, RestartPolicy::Never, log.clone(), true, (tx, rx)).await;
+        assert_eq!(*log.lock().unwrap(), ["hook-error"]);
+        assert_eq!(connected(&r.events), 0);
+        assert!(r.failed);
+        assert!(!r.published_at_end);
+    }
+
+    /// A panicking hook is a hook error, not a dead listener task.
+    #[tokio::test]
+    async fn a_panicking_hook_is_a_hook_error() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let hook: Arc<dyn ConnectHook> = Arc::new(connect_hook_fn(|_ctx: ConnectContext| async {
+            panic!("hook bug");
+        }));
+        let r = run(hook, RestartPolicy::Never, log.clone(), true, (tx, rx)).await;
+        assert!(log.lock().unwrap().is_empty(), "listen never ran");
+        assert!(r.failed);
+        assert!(
+            r.events.iter().any(|e| matches!(
+                e,
+                ListenerEvent::Disconnected { error: Some(error), .. } if error.contains("panicked")
+            )),
+            "{:?}",
+            r.events
+        );
+    }
+
+    /// What the hook exists for: naming the extra TSP decryption keys on the
+    /// listener's ATM before any TSP frame is unpacked.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn the_hook_can_name_tsp_decryption_keys() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let hook_log = log.clone();
+        let hook: Arc<dyn ConnectHook> = Arc::new(connect_hook_fn(move |ctx: ConnectContext| {
+            let log = hook_log.clone();
+            async move {
+                let kid = format!("{}#key-held", ctx.profile().inner.did);
+                ctx.atm()
+                    .profile_set_tsp_decryption_kids(ctx.profile(), vec![kid])
+                    .await?;
+                log.lock().unwrap().push("hook".into());
+                Ok(())
+            }
+        }));
+        let r = run(hook, RestartPolicy::Never, log.clone(), true, (tx, rx)).await;
+        assert_eq!(*log.lock().unwrap(), ["hook", "listen"]);
+        assert!(!r.failed);
+    }
+
+    /// A failed hook deregisters the profile from the doomed ATM and closes
+    /// its websocket.
+    #[tokio::test]
+    async fn a_failed_hook_deregisters_the_profile_and_stops_the_socket() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let hook = logging_hook(log.clone(), rx.clone(), u32::MAX);
+        let mediator = FakeMediator::new(log.clone(), true);
+        let r = run_on(
+            hook,
+            DEFAULT_CONNECT_HOOK_TIMEOUT,
+            RestartPolicy::Never,
+            mediator.clone(),
+            (tx, rx),
+        )
+        .await;
+        assert!(r.failed);
+        assert!(mediator.stops() >= 1, "the socket was stopped");
+        assert!(
+            !mediator.last_profile_registered().await,
+            "the profile was deregistered from the failed attempt's ATM"
+        );
+    }
+
+    /// Shutdown (or `remove_listener`) while the hook runs drops the connect
+    /// future; the websocket `profile_add` opened must still be closed, or it
+    /// reconnects forever beside the next listener for the DID.
+    #[tokio::test]
+    async fn cancelling_during_the_hook_stops_the_socket() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let hook: Arc<dyn ConnectHook> = Arc::new(connect_hook_fn({
+            let entered = entered.clone();
+            move |_ctx: ConnectContext| {
+                let entered = entered.clone();
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
+        }));
+        let mediator = FakeMediator::new(log.clone(), true);
+        let shutdown = CancellationToken::new();
+        let (mut l, mut events_rx) = listener(
+            hook,
+            DEFAULT_CONNECT_HOOK_TIMEOUT,
+            RestartPolicy::default(),
+            mediator.clone(),
+            tx,
+            shutdown.clone(),
+        );
+        let task = tokio::spawn(async move {
+            l.run_with_restart(
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the hook started");
+        assert_eq!(mediator.stops(), 0);
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the listener stops")
+            .expect("no panic");
+        assert_eq!(mediator.stops(), 1, "the socket was stopped once");
+        assert!(log.lock().unwrap().is_empty(), "listen never ran");
+        assert!(rx.borrow().is_none(), "nothing was published");
+        while let Ok(e) = events_rx.try_recv() {
+            assert!(
+                !matches!(e, ListenerEvent::Connected { .. }),
+                "no Connected for a cancelled attempt"
+            );
+        }
+    }
+
+    /// A hook still running at its deadline is aborted and fails the
+    /// attempt into the restart policy, with the same cleanup as an error.
+    #[tokio::test]
+    async fn a_hook_past_its_deadline_fails_the_attempt() {
+        let log: Log = Arc::default();
+        let (tx, rx) = watch::channel(None);
+        let calls = Arc::new(AtomicU32::new(0));
+        let hook: Arc<dyn ConnectHook> = Arc::new(connect_hook_fn({
+            let calls = calls.clone();
+            move |_ctx: ConnectContext| {
+                let first = calls.fetch_add(1, Ordering::AcqRel) == 0;
+                async move {
+                    if first {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                }
+            }
+        }));
+        let mediator = FakeMediator::new(log.clone(), true);
+        let policy = RestartPolicy::OnFailure {
+            max_retries: None,
+            backoff: no_backoff(),
+        };
+        let r = run_on(
+            hook,
+            Duration::from_millis(50),
+            policy,
+            mediator.clone(),
+            (tx, rx),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert_eq!(*log.lock().unwrap(), ["listen"]);
+        match &r.events[..] {
+            [
+                ListenerEvent::Disconnected {
+                    error: Some(error), ..
+                },
+                ListenerEvent::Restarting { attempt: 1, .. },
+                ListenerEvent::Connected { .. },
+                ..,
+            ] => assert!(
+                error.contains("on-connect hook failed for listener 'l1'")
+                    && error.contains("Timeout"),
+                "{error}"
+            ),
+            other => panic!("unexpected events: {other:?}"),
+        }
+        assert!(!r.failed);
+        assert!(
+            mediator.stops() >= 1,
+            "the timed-out attempt's socket was stopped"
+        );
     }
 }
