@@ -2,25 +2,39 @@
 
 ## [0.48.1] - 2026-12-24
 
-On-connect hook: a host configures each new listener ATM before the listener receives anything.
+On-connect hook: a host configures each new listener ATM before the listener dispatches anything or unpacks a TSP frame.
 
-- **Added:** `AffinidiMessageService::builder(config, handler)` returning `AffinidiMessageServiceBuilder`,
-  with `.tsp_handler(..)`, `.on_connect(hook)` and `.start(shutdown)`. `start` and `start_with_tsp`
-  are unchanged.
+- **Added:** `AffinidiMessageService::builder(config, handler)`, which returns `AffinidiMessageServiceBuilder`
+  with `.tsp_handler(..)`, `.on_connect(hook)`, `.on_connect_timeout(duration)` and `.start(shutdown)`.
+  `start` and `start_with_tsp` are unchanged.
 - **Added:** the `ConnectHook` trait, `connect_hook_fn` for an async closure, and `ConnectContext`
-  (`listener_id()`, `atm()`, `profile()`). The hook runs on every listener's ATM, those added with
-  `add_listener` included, after the ATM and profile are built and registered and **before** the
-  connection is published, `ListenerEvent::Connected` is emitted, the ACL mode is set or any frame,
-  live or from the offline drain, is handled. It runs again on every restart, each of which builds a
-  new ATM. A websocket drop the SDK reconnects by itself keeps the ATM, and what the hook set on it.
-  The need: a TSP frame that fails to unpack for a non-transient reason is acked and so deleted at
-  the mediator, so a host naming held-over or staged keys with
-  `ATM::profile_set_tsp_decryption_kids` after the first message lost every frame sealed to them on
-  each fresh connection.
-- **Added:** `DIDCommServiceError::ConnectHook { listener_id, source }`. A hook error, or a panic,
-  fails the connect attempt: the websocket is closed, `Disconnected` carries the error and the
-  listener's `RestartPolicy` decides whether it connects again (the default retries with backoff).
-  A listener never receives on an ATM its hook did not configure.
+  (`listener_id()`, `atm()`, `profile()`).
+  - **When it runs:** on every listener's ATM, including listeners added with `add_listener`. It runs
+    after the ATM and profile are built and registered, and **before** any of these:
+    - the connection is published;
+    - `ListenerEvent::Connected` is emitted;
+    - the ACL mode is set;
+    - any frame, live or from the offline drain, is dispatched;
+    - any TSP frame is unpacked or acked.
+  - **What it does not cover:** the SDK's websocket task unpacks DIDComm frames itself as they arrive,
+    and deletes ones it can never unpack. That can happen while the hook runs, so the guarantee covers
+    listener dispatch and TSP unpacking, not the SDK transport's own DIDComm unpack.
+  - **On restarts:** it runs again on every restart, because each restart builds a new ATM. A websocket
+    drop that the SDK reconnects by itself keeps the ATM, and what the hook set on it.
+  - **Why:** a TSP frame that fails to unpack for a non-transient reason is acked, and so deleted at
+    the mediator. A host that named held-over or staged keys with
+    `ATM::profile_set_tsp_decryption_kids` after the first message therefore lost every frame sealed
+    to those keys on each fresh connection.
+- **Added:** `DIDCommServiceError::ConnectHook { listener_id, source }` and
+  `DEFAULT_CONNECT_HOOK_TIMEOUT` (one minute). Three things fail the connect attempt:
+  - a hook error;
+  - a panic in the hook;
+  - a hook still running at its deadline.
+
+  A failed attempt deregisters the profile from that ATM, closes its websocket and emits
+  `Disconnected` with the error. The listener's `RestartPolicy` then decides whether it connects again;
+  the default retries with backoff. A listener never receives on an ATM its hook did not configure.
+  Shutdown or `remove_listener` while the hook runs aborts the hook and still closes the websocket.
 - No behaviour change without a hook: `ListenerConfig` is unchanged, and send, ack and reconnect
   semantics are untouched.
 

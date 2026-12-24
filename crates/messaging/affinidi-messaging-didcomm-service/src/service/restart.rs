@@ -157,8 +157,11 @@ impl Listener {
         // mediator while the freshly-started service opens a second channel
         // for the same DID, triggering an endless `w.websocket.duplicate-channel`
         // flood. `stop_websocket` is a no-op if the socket is already stopped.
-        if let Ok(profile) = self.profile() {
-            let _ = profile.stop_websocket().await;
+        // This also closes the websocket of a connect that shutdown cancelled
+        // while its on-connect hook ran: `finish_connect` keeps the profile on
+        // the listener before running the hook.
+        if let Ok(profile) = self.profile().cloned() {
+            self.stop_transport(&profile).await;
         }
         // Whatever the exit, nothing can be sent through this listener now.
         let _ = self.connection_tx.send(None);

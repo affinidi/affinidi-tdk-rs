@@ -24,7 +24,8 @@ pub use response::DIDCommResponse;
 pub use router::{MessageHandler, Router, UNSUPPORTED_TYPE_COMMENT, handler_fn};
 pub use service::{
     AffinidiMessageService, AffinidiMessageServiceBuilder, ConnectContext, ConnectHook,
-    ConnectHookFn, DIDCommService, ListenerEvent, ListenerState, ListenerStatus, connect_hook_fn,
+    ConnectHookFn, DEFAULT_CONNECT_HOOK_TIMEOUT, DIDCommService, ListenerEvent, ListenerState,
+    ListenerStatus, connect_hook_fn,
 };
 pub use transport::{
     PROBLEM_REPORT_TYPE, build_problem_report, build_response, is_problem_report_type,

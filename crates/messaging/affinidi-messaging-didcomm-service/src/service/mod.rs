@@ -20,7 +20,10 @@ use crate::config::{DIDCommServiceConfig, ListenerConfig};
 use crate::error::DIDCommServiceError;
 use crate::handler::{DIDCommHandler, TspHandler};
 
-pub use connect_hook::{ConnectContext, ConnectHook, ConnectHookFn, connect_hook_fn};
+use connect_hook::OnConnect;
+pub use connect_hook::{
+    ConnectContext, ConnectHook, ConnectHookFn, DEFAULT_CONNECT_HOOK_TIMEOUT, connect_hook_fn,
+};
 use listener::ConnectionHandle;
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -75,7 +78,7 @@ pub struct AffinidiMessageService {
     /// Optional on-connect hook, attached via
     /// [`AffinidiMessageServiceBuilder::on_connect`]. Run by every listener
     /// on each new ATM before it receives anything.
-    on_connect: Option<Arc<dyn ConnectHook>>,
+    on_connect: Option<OnConnect>,
     shutdown: CancellationToken,
     events_tx: broadcast::Sender<ListenerEvent>,
 }
@@ -106,6 +109,7 @@ pub struct AffinidiMessageServiceBuilder {
     handler: Arc<dyn DIDCommHandler>,
     tsp_handler: Option<Arc<dyn TspHandler>>,
     on_connect: Option<Arc<dyn ConnectHook>>,
+    on_connect_timeout: Duration,
 }
 
 impl AffinidiMessageServiceBuilder {
@@ -129,6 +133,18 @@ impl AffinidiMessageServiceBuilder {
         self
     }
 
+    /// How long the on-connect hook may run on each attempt. A hook still
+    /// running then is aborted and the attempt fails like a hook error: the
+    /// profile is deregistered, the websocket closed, and the restart policy
+    /// decides whether to connect again. Default
+    /// [`DEFAULT_CONNECT_HOOK_TIMEOUT`] (one minute); `Duration::MAX`
+    /// effectively removes the deadline. Has no effect without
+    /// [`on_connect`](Self::on_connect).
+    pub fn on_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.on_connect_timeout = timeout;
+        self
+    }
+
     /// Validate the config and spawn the listeners, as
     /// [`start`](AffinidiMessageService::start) does.
     pub async fn start(
@@ -139,7 +155,10 @@ impl AffinidiMessageServiceBuilder {
             self.config,
             self.handler,
             self.tsp_handler,
-            self.on_connect,
+            self.on_connect.map(|hook| OnConnect {
+                hook,
+                timeout: self.on_connect_timeout,
+            }),
             shutdown,
         )
         .await
@@ -231,6 +250,7 @@ impl AffinidiMessageService {
             handler: Arc::new(handler),
             tsp_handler: None,
             on_connect: None,
+            on_connect_timeout: DEFAULT_CONNECT_HOOK_TIMEOUT,
         }
     }
 
@@ -276,7 +296,7 @@ impl AffinidiMessageService {
         config: DIDCommServiceConfig,
         handler: Arc<dyn DIDCommHandler>,
         tsp_handler: Option<Arc<dyn TspHandler>>,
-        on_connect: Option<Arc<dyn ConnectHook>>,
+        on_connect: Option<OnConnect>,
         shutdown: CancellationToken,
     ) -> Result<DIDCommService, DIDCommServiceError> {
         let listeners = Arc::new(RwLock::new(HashMap::new()));
@@ -984,10 +1004,14 @@ mod tests {
             AffinidiMessageService::builder(DIDCommServiceConfig { listeners: vec![] }, router)
                 .tsp_handler(IgnoreTspHandler)
                 .on_connect(connect_hook_fn(|_ctx: ConnectContext| async { Ok(()) }))
+                .on_connect_timeout(Duration::from_secs(5))
                 .start(CancellationToken::new())
                 .await
                 .expect("started");
-        assert!(service.on_connect.is_some());
+        assert_eq!(
+            service.on_connect.as_ref().map(|c| c.timeout),
+            Some(Duration::from_secs(5))
+        );
         assert!(service.tsp_handler.is_some());
 
         let plain = AffinidiMessageService::start(
