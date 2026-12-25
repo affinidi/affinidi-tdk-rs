@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.60.2] - 2026-12-24
+
+A signed `anoncrypt` message is delivered with its signer as the authenticated sender, for a consumer whose unpack policy accepts it
+
+- **Added (receive behaviour, opt-in by policy):** the delivery-layer adapter now reports an
+  authenticated sender for `anoncrypt(sign(plaintext))`, not only for authcrypt. DIDComm v2.1
+  designates that wrapping as the confidential, non-repudiable form, and it is how a sender
+  authenticates with a post-quantum signature (ML-DSA), since no post-quantum key agreement
+  authenticates a sender. The sender is the `from` DID only when **all** hold, checked in the
+  adapter whatever `validate_addressing_consistency` says:
+  - the wrapping is exactly `anoncrypt(sign(plaintext))`, with a verified signature
+    (`signers`, never `unverified_signers`);
+  - a verified signer's DID is the `from` DID;
+  - the DID of a key the message was decrypted with is named in the plaintext `to`. A
+    signature does not bind its recipient as authcrypt does, so this refuses a signed message
+    its first recipient re-encrypted to someone else (surreptitious forwarding).
+
+  **No change for a consumer on the default policy:** `UnpackPolicy::default()` refuses
+  `anoncrypt(sign(plaintext))` at `unpack`, so such a frame never reaches the adapter. A
+  consumer that adds `MessageWrappingType::AnoncryptSignPlaintext` to its policy now gets the
+  signer as `ReceivedMessage::sender` with `verified: true` where it got no sender before.
+
 ## [0.60.1] - 2026-12-23
 
 TSP opens with every listed key-agreement key and with keys the caller names, so a key rotation drops no messages

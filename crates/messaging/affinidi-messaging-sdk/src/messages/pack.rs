@@ -556,6 +556,64 @@ mod tests {
         assert_eq!(meta.signers, vec![format!("{}#key-1", alice.did)]);
     }
 
+    /// End to end: a receiver whose policy accepts `anoncrypt(sign)` hands the
+    /// delivery layer the signer as the authenticated sender; the same signed
+    /// message re-encrypted by its recipient to a third party authenticates
+    /// no one there (surreptitious forwarding).
+    #[tokio::test]
+    async fn test_signed_anoncrypt_sender_reaches_the_delivery_layer_only_for_its_recipient() {
+        let (alice, bob, carol) = (peer(), peer(), peer());
+        let sender = atm(&[&alice.ed25519], UnpackPolicy::default()).await;
+        let mut policy = UnpackPolicy::default();
+        policy
+            .expected
+            .push(MessageWrappingType::AnoncryptSignPlaintext);
+        let receiver = atm(&[&bob.x25519], policy.clone()).await;
+        let (packed, _) = sender
+            .pack_encrypted(
+                &message(&alice.did, &bob.did),
+                &bob.did,
+                None,
+                Some(&alice.did),
+            )
+            .await
+            .expect("packs");
+        let (received, meta) = receiver.unpack(&packed).await.expect("unpacks");
+        let inbound = crate::transport_adapter::to_inbound(received.clone(), &meta).unwrap();
+        assert_eq!(inbound.message.sender.as_deref(), Some(alice.did.as_str()));
+        assert!(inbound.message.verified);
+
+        // Bob forwards alice's signed plaintext, anoncrypted, to carol.
+        let third = atm(&[&carol.x25519], policy).await;
+        let signed = sender
+            .inner
+            .sign_message(&message(&alice.did, &bob.did), None, &alice.did)
+            .await
+            .expect("signs")
+            .0;
+        let carol_x25519 =
+            affinidi_crypto::jose::key_agreement::PublicKeyAgreement::from_raw_bytes(
+                affinidi_crypto::jose::key_agreement::Curve::X25519,
+                carol.x25519.get_public_bytes(),
+            )
+            .unwrap();
+        let rewrapped = affinidi_messaging_didcomm::jwe::encrypt::anoncrypt(
+            signed.as_bytes(),
+            &[(&format!("{}#key-2", carol.did), &carol_x25519)],
+        )
+        .expect("re-encrypts");
+        match third.unpack(&rewrapped).await {
+            // Refused outright by the receiver's addressing checks, or
+            // accepted with no authenticated sender: never alice.
+            Err(_) => {}
+            Ok((m, meta)) => {
+                let inbound = crate::transport_adapter::to_inbound(m, &meta).unwrap();
+                assert_eq!(inbound.message.sender, None);
+                assert!(!inbound.message.verified);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_sign_by_without_signing_secret_errors() {
         let (alice, bob) = (peer(), peer());
