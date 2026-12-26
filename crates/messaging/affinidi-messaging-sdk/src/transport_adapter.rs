@@ -703,7 +703,7 @@ async fn tsp_to_inbound(_atm: &ATM, _profile: &Arc<ATMProfile>, packed: &str) ->
 /// Map a DIDComm plaintext message + unpack metadata to the neutral [`Inbound`]
 /// the delivery layer consumes. `None` if the message can't be serialised
 /// (should not happen for a valid unpacked message).
-fn to_inbound(message: Message, meta: &UnpackMetadata) -> Option<Inbound> {
+pub(crate) fn to_inbound(message: Message, meta: &UnpackMetadata) -> Option<Inbound> {
     let payload = message.to_json().ok()?;
     let recipient = message
         .to
@@ -751,7 +751,7 @@ fn to_inbound(message: Message, meta: &UnpackMetadata) -> Option<Inbound> {
 /// authcrypted by one key but claiming another party's `from`.
 fn authenticated_sender(message: &Message, meta: &UnpackMetadata) -> Option<String> {
     if !meta.authenticated || meta.anonymous_sender {
-        return None;
+        return signed_anoncrypt_sender(message, meta);
     }
     let kid = meta.encrypted_from_kid.as_deref()?;
     // The DID that owns the authcrypt key. A key id without a `#fragment`
@@ -766,6 +766,52 @@ fn authenticated_sender(message: &Message, meta: &UnpackMetadata) -> Option<Stri
         }
         _ => None,
     }
+}
+
+/// The sender of an `anoncrypt(sign(plaintext))` message: the DID of a verified
+/// signature whose DID is the plaintext `from`, provided the message is also
+/// addressed (`to`) to the DID whose key decrypted it.
+///
+/// DIDComm v2.1 designates `anoncrypt(sign(plaintext))` as the confidential,
+/// non-repudiable form, and it is how a sender authenticates with a
+/// post-quantum signature (ML-DSA) where no post-quantum key agreement can
+/// authenticate a sender. A frame reaches this only when the consumer's
+/// `unpack_policy` accepts that wrapping (the default policy refuses it), so a
+/// consumer that has not opted in sees no change.
+///
+/// Each condition is checked here, whatever the policy's
+/// `validate_addressing_consistency`:
+/// - the wrapping is exactly `anoncrypt(sign(plaintext))`, encrypted, with at
+///   least one verified signature (`signers`, never `unverified_signers`);
+/// - a verified signer's DID is the `from` DID (as authcrypt binds `skid`);
+/// - the DID of a key the message was decrypted with is in the plaintext `to`.
+///   A signature does not bind the recipient the way authcrypt does: a party
+///   that received a signed message could re-encrypt it to someone else, and
+///   the signer would appear to have sent it to them. Requiring `to` to name
+///   the decrypting DID refuses that surreptitious forwarding.
+fn signed_anoncrypt_sender(message: &Message, meta: &UnpackMetadata) -> Option<String> {
+    use crate::messages::wrapping::MessageWrappingType;
+    use affinidi_did_common::scid::same_reference;
+    if meta.wrapping != MessageWrappingType::AnoncryptSignPlaintext
+        || !meta.encrypted
+        || meta.signers.is_empty()
+    {
+        return None;
+    }
+    let from = message.from.as_deref()?;
+    let signed_by_from = meta.signers.iter().any(|kid| {
+        kid.split_once('#')
+            .is_some_and(|(did, _)| same_reference(from, did))
+    });
+    if !signed_by_from {
+        return None;
+    }
+    let to = message.to.as_deref().unwrap_or_default();
+    let addressed_to_decrypter = meta.encrypted_to_kids.iter().any(|kid| {
+        kid.split_once('#')
+            .is_some_and(|(did, _)| to.iter().any(|t| same_reference(t, did)))
+    });
+    addressed_to_decrypter.then(|| from.to_string())
 }
 
 #[cfg(test)]
@@ -1081,5 +1127,66 @@ mod tests {
         let inbound = to_inbound(message, &meta).unwrap();
         assert_eq!(inbound.message.sender, None);
         assert!(!inbound.message.verified);
+    }
+
+    fn signed_anoncrypt(signer: &str, to_kid: &str) -> UnpackMetadata {
+        UnpackMetadata {
+            encrypted: true,
+            authenticated: false,
+            anonymous_sender: true,
+            non_repudiation: true,
+            encrypted_to_kids: vec![to_kid.to_string()],
+            signers: vec![signer.to_string()],
+            wrapping: crate::messages::wrapping::MessageWrappingType::AnoncryptSignPlaintext,
+            sha256_hash: "q".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_signed_anoncrypt_message_is_from_its_signer() {
+        let meta = signed_anoncrypt("did:example:alice#key-mldsa", "did:example:bob#key-2");
+        let inbound = to_inbound(msg_from("did:example:alice"), &meta).unwrap();
+        assert_eq!(inbound.message.sender.as_deref(), Some("did:example:alice"));
+        assert!(inbound.message.verified);
+    }
+
+    #[test]
+    fn a_signer_other_than_from_is_not_an_authenticated_sender() {
+        let meta = signed_anoncrypt("did:example:mallory#key-1", "did:example:bob#key-2");
+        let inbound = to_inbound(msg_from("did:example:alice"), &meta).unwrap();
+        assert_eq!(inbound.message.sender, None);
+        assert!(!inbound.message.verified);
+    }
+
+    #[test]
+    fn an_unverified_signature_authenticates_no_one() {
+        let mut meta = signed_anoncrypt("did:example:alice#key-1", "did:example:bob#key-2");
+        meta.unverified_signers = std::mem::take(&mut meta.signers);
+        let inbound = to_inbound(msg_from("did:example:alice"), &meta).unwrap();
+        assert_eq!(inbound.message.sender, None);
+    }
+
+    /// Surreptitious forwarding: bob re-encrypts alice's signed message to
+    /// carol; `to` still names bob, so carol sees no authenticated sender.
+    #[test]
+    fn a_forwarded_signed_message_is_not_from_its_signer() {
+        let meta = signed_anoncrypt("did:example:alice#key-1", "did:example:carol#key-2");
+        let inbound = to_inbound(msg_from("did:example:alice"), &meta).unwrap();
+        assert_eq!(inbound.message.sender, None);
+        assert!(!inbound.message.verified);
+    }
+
+    #[test]
+    fn a_signed_plaintext_or_authcrypt_sign_wrapping_is_not_taken_here() {
+        for wrapping in [
+            crate::messages::wrapping::MessageWrappingType::SignedPlaintext,
+            crate::messages::wrapping::MessageWrappingType::AnoncryptPlaintext,
+        ] {
+            let mut meta = signed_anoncrypt("did:example:alice#key-1", "did:example:bob#key-2");
+            meta.wrapping = wrapping;
+            let inbound = to_inbound(msg_from("did:example:alice"), &meta).unwrap();
+            assert_eq!(inbound.message.sender, None, "{wrapping:?}");
+        }
     }
 }
