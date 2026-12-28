@@ -1,30 +1,44 @@
 # Changelog
 
-## [0.60.3] - 2026-12-27
+## [0.61.0] - 2026-12-27
 
 A key rotation loses no messages: a sender's new key is looked up again, and a message for a key of ours that is not loaded yet waits for it
 
-- **Fixed (receive behaviour, R3.6): a message from a sender that has just rotated its keys is
-  read.** Until the cached copy of the sender's DID document expired, a message naming the new key
-  failed as undecryptable or badly signed, and was deleted. The document is now fetched once more
-  before the failure stands, for DIDComm encryption and signatures and for TSP. A stranger chooses
-  which DID a message names, so there is at most one such fetch per DID and minute, and for at most
-  256 DIDs in that time. A message that fails while no fetch is allowed is kept, and judged on the
-  next one.
-- **Fixed (receive behaviour, R1.6, R3.6): a message sealed to a key of ours that is not loaded yet
+**Breaking (R3.6): receive and acknowledge behaviour changes; no signature does.** Messages that
+were deleted now stay at the mediator for up to an hour, messages that stayed for ever are deleted
+after one, and the pickup drains return other sets of messages. Check a consumer that counts on an
+unreadable message being gone after one attempt, or that acknowledges what
+`send_delivery_request_frames` returns.
+
+- **Fixed (receive behaviour): a message from a sender that has just rotated its keys is read.**
+  Until the cached copy of the sender's DID document expired, a message naming the new key failed as
+  undecryptable or badly signed, and was deleted. The document is now fetched once more before the
+  failure stands, for DIDComm encryption and signatures and for TSP. A stranger chooses which DID a
+  message names, so there is at most one such fetch per DID and minute, and for at most 256 DIDs in
+  that time. A message that fails while no fetch is allowed, or whose fetch fails, is kept and judged
+  on the next one. A document older than the one held is never taken instead of it.
+- **Fixed (receive and ack behaviour, R1.6): a message sealed to a key of ours that is not loaded yet
   stays at the mediator** for up to an hour, and is read as soon as the key is there. It was
   acknowledged, and so deleted. What counts is our own DID document, fetched again at most once a
-  minute: a key it does not list is nobody's, and the message is deleted at once. A document
-  nothing proves (`did:web`) is no evidence, so there the message is deleted as before.
+  minute. A key is nobody's, and the message is deleted, only when two fetches at least five minutes
+  apart do not list it; a fetch that failed says nothing. A key that is held is never waited for. A
+  document nothing proves (`did:web`) is no evidence: a pickup drain keeps such a message, and the
+  live stream deletes it as before.
+- **What waits for a key is bounded**, as its sender chooses the key: 100 messages for a DID from
+  senders that are not proven, 50 from one that is, 150 together. One past that is deleted at once,
+  as all of them were.
 - **Changed (receive behaviour): what cannot be read is given up after an hour**, also on the pickup
   drains and for TSP frames, where a message that kept failing for a passing reason stayed queued
   for as long as the mediator kept it. The hour is one for the message, whichever way it is
-  offered, and it takes at least three attempts. A message sealed to a DID that no profile here has
-  is now deleted instead of being left.
+  offered, and it takes at least three attempts.
+- **Changed (receive behaviour): the drains delete a message no key of theirs will open.** They left
+  every message that did not decrypt queued. One sealed to a key of the drained DID that may still
+  come stays, whether a profile with that DID is registered or not.
 - **Changed (receive behaviour): kept messages do not block a drain.** `send_delivery_request`,
   `send_delivery_request_frames` and `send_delivery_request_classified` read past them, with a
   larger request and then over REST. When neither reaches behind them, a warning says that newer
-  messages may be waiting.
+  messages may be waiting. A TSP frame the caller could not read is returned again when a key was
+  loaded, and after a minute, in addition to the number asked for.
 - **Changed: `send_delivery_request_frames` leaves out a message that may become readable.** It
   returned it as `(None, id)`, which means "acknowledge it".
 - **Added:** `ATM::profile_set_withdrawn_kids` names keys that will never be loaded again. A message
@@ -32,7 +46,7 @@ A key rotation loses no messages: a sender's new key is looked up again, and a m
 - **Added:** `ATM::kept_messages_readable` announces that a key kept messages may need was loaded,
   for a consumer that drains with delivery requests. `ATM::profile_keys_changed` and
   `ATM::profile_set_tsp_decryption_kids` make such messages be tried again at once; without them
-  the websocket notices a new key within seconds.
+  the websocket notices a new key within seconds, and a drain when it runs.
 - **Added:** `ATM::give_up_on_frame`, for a consumer that unpacks TSP frames itself: whether to
   delete a frame it could not unpack.
 - **Added:** `ATMError::KeyNotAvailable`, a transient unpack failure, and

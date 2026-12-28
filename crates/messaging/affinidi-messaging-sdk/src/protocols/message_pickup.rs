@@ -183,13 +183,24 @@ async fn classify_packed(
         return Classified::Tsp(decoded);
     }
 
+    // It may have been kept before; now it is settled either way.
+    let forget = || {
+        if let Some(id) = id {
+            atm.inner.kept.forget(&profile.inner.did, id);
+        }
+    };
+
     // DIDComm frames pulled via pickup are unpacked under the same configured
     // secure `unpack_policy` as a direct `atm.unpack`, so an envelope the
     // policy rejects (e.g. an unauthenticated wrapping, or a forged `from`) is
     // not surfaced.
     match atm
         .inner
-        .unpack_with(&decoded, atm.inner.config.unpack_policy())
+        .unpack_with(
+            &decoded,
+            atm.inner.config.unpack_policy(),
+            Some(&profile.inner.did),
+        )
         .await
     {
         // The message keeps the id its sender gave it, so a reply threads to
@@ -198,9 +209,7 @@ async fn classify_packed(
         // mediator ids a stored message, so it equals the attachment id. Should
         // a mediator name it differently, its id is the one an ack must carry.
         Ok((m, mut u)) => {
-            if let Some(id) = id {
-                atm.inner.kept.forget(&profile.inner.did, id);
-            }
+            forget();
             if let Some(attachment_id) = id
                 && attachment_id != u.sha256_hash
             {
@@ -216,9 +225,11 @@ async fn classify_packed(
         // A cryptographically invalid signature is deterministic garbage — it
         // will never verify on any redelivery.
         Err(e @ ATMError::VerificationFailed(_)) => {
+            forget();
             reject(RejectKind::Undeliverable, decoded, e.to_string())
         }
         Err(e @ (ATMError::UnexpectedEnvelope(_) | ATMError::AddressingMismatch(_))) => {
+            forget();
             reject(RejectKind::PolicyRejected, decoded, e.to_string())
         }
         // As on the live stream: kept for a while when it may still become
@@ -327,6 +338,11 @@ enum Reader {
 enum Settled {
     /// For the caller to handle.
     Frame(InboundFrame, Option<String>),
+    /// The same, but the caller had it before and could not read it: on top of
+    /// the number asked for, so that such messages do not take the place of
+    /// others.
+    #[cfg(feature = "tsp")]
+    Again(InboundFrame, Option<String>),
     /// Of no use to anybody, and reported on the unprocessable channel.
     Rejected(Option<String>),
     /// Left at the mediator.
@@ -336,7 +352,15 @@ enum Settled {
 impl Settled {
     /// Whether it counts against the number of messages asked for.
     fn is_taken(&self) -> bool {
-        !matches!(self, Self::Left(_))
+        matches!(self, Self::Frame(..) | Self::Rejected(_))
+    }
+
+    fn id(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "tsp")]
+            Self::Again(_, id) => id.as_deref(),
+            Self::Frame(_, id) | Self::Rejected(id) | Self::Left(id) => id.as_deref(),
+        }
     }
 }
 
@@ -399,6 +423,26 @@ impl Reader {
                     reason: "TSP frame received on a DIDComm-only pickup stream".to_string(),
                 }
             }
+            // One the caller could not read is offered again when it is due,
+            // not in each drain.
+            #[cfg(feature = "tsp")]
+            Classified::Tsp(frame) => {
+                let frame = InboundFrame::Tsp(Box::new(frame));
+                let kept = &atm.inner.kept;
+                let did = &profile.inner.did;
+                return match &id {
+                    Some(waiting) if kept.is_kept(did, waiting) => {
+                        if kept.is_due(did, waiting) {
+                            kept.hand_over(did, waiting);
+                            Settled::Again(frame, id)
+                        } else {
+                            Settled::Left(id)
+                        }
+                    }
+                    _ => Settled::Frame(frame, id),
+                };
+            }
+            #[cfg(not(feature = "tsp"))]
             Classified::Tsp(frame) => {
                 return Settled::Frame(InboundFrame::Tsp(Box::new(frame)), id);
             }
@@ -439,6 +483,11 @@ impl Reader {
     }
 }
 
+/// Whether the message `id` is among `settled`.
+fn is_settled(settled: &[Settled], id: Option<&str>) -> bool {
+    id.is_some() && settled.iter().any(|one| one.id() == id)
+}
+
 /// The DIDComm messages among `settled`.
 fn messages_of(settled: Vec<Settled>) -> Vec<(Message, UnpackMetadata)> {
     settled
@@ -456,7 +505,9 @@ fn frames_of(settled: Vec<Settled>) -> Vec<(Option<InboundFrame>, String)> {
     settled
         .into_iter()
         .filter_map(|one| match one {
-            Settled::Frame(frame, Some(id)) => Some((Some(frame), id)),
+            Settled::Frame(frame, Some(id)) | Settled::Again(frame, Some(id)) => {
+                Some((Some(frame), id))
+            }
             Settled::Rejected(Some(id)) => Some((None, id)),
             _ => None,
         })
@@ -469,7 +520,9 @@ fn classified_of(settled: Vec<Settled>) -> Vec<(DeliveryOutcome, String)> {
     settled
         .into_iter()
         .filter_map(|one| match one {
-            Settled::Frame(frame, id) => Some((DeliveryOutcome::Frame(frame), id?)),
+            Settled::Frame(frame, id) | Settled::Again(frame, id) => {
+                Some((DeliveryOutcome::Frame(frame), id?))
+            }
             Settled::Rejected(id) => Some((DeliveryOutcome::Reject, id?)),
             Settled::Left(id) => Some((DeliveryOutcome::Retry, id?)),
         })
@@ -1181,6 +1234,11 @@ impl MessagePickup {
     /// is not returned at all: it stays queued, as described on
     /// [`send_delivery_request`](Self::send_delivery_request). Requires the
     /// `tsp` feature.
+    ///
+    /// A TSP frame the caller could not read and reported to
+    /// [`ATM::give_up_on_frame`], which said to leave it, is returned again
+    /// when a key was loaded, and after a minute, in addition to the `limit`
+    /// others.
     #[cfg(feature = "tsp")]
     pub async fn send_delivery_request_frames(
         &self,
@@ -1260,6 +1318,8 @@ impl MessagePickup {
         let limit = limit.unwrap_or(DEFAULT_DELIVERY);
         let kept = &atm.inner.kept;
         let did = &profile.inner.did;
+        // Without a websocket nothing else looks.
+        atm.inner.look_for_awaited_keys(did).await;
         let mut settled = Vec::new();
         // Each round but the last finds more messages to keep, so the next
         // asks for more, until the most a mediator returns.
@@ -1318,8 +1378,13 @@ impl MessagePickup {
             for element in page {
                 // The mediator's id is a hash of the message, so the copy a
                 // delivery request returned has the same one.
+                // One that is kept was tried a moment ago, unless a key was
+                // loaded.
+                let waits =
+                    kept.is_kept(did, &element.msg_id) && !kept.is_due(did, &element.msg_id);
                 if let Some(frame) = element.msg
-                    && !kept.is_kept(did, &element.msg_id)
+                    && !waits
+                    && !is_settled(settled, Some(&element.msg_id))
                 {
                     let classified =
                         classify_packed(atm, profile, Some(&element.msg_id), frame).await;
@@ -1365,6 +1430,10 @@ impl MessagePickup {
             // is preferable to acking the wrong message.
             if attachment.id.is_none() && reader != Reader::Messages {
                 warn!("Delivery attachment has no id; cannot ack — skipping");
+                continue;
+            }
+            // Asked for again, with more behind it.
+            if is_settled(settled, attachment.id.as_deref()) {
                 continue;
             }
             let classified = classify_attachment(atm, profile, attachment).await;
@@ -2073,6 +2142,25 @@ mod tests {
                 .collect()
         }
 
+        /// `frames` were kept before, during an outage.
+        fn keep(&self, frames: &[String]) {
+            let outage = ATMError::DIDError("the resolver is down".into());
+            for frame in frames {
+                let id = sha256::digest(frame);
+                assert!(
+                    !self
+                        .atm
+                        .give_up_on_frame(&self.profile, &id, frame, &outage)
+                );
+            }
+        }
+
+        /// The key not loaded so far is, and the SDK is told.
+        async fn load(&self) {
+            let secrets = self.atm.get_tdk().secrets_resolver().clone();
+            secrets.insert(self.not_loaded.clone()).await;
+        }
+
         fn waiting(&self) -> u32 {
             self.atm.inner.kept.counts(&self.did).waiting
         }
@@ -2154,6 +2242,7 @@ mod tests {
     async fn a_drain_reads_on_over_rest_behind_a_page_of_kept_messages() {
         let r = rotating().await;
         let mut frames: Vec<String> = (0..250).map(|n| r.unreadable(&format!("u{n}"))).collect();
+        r.keep(&frames);
         frames.extend(["a", "b", "c"].map(|id| r.readable(id)));
         let queue = FakeQueue::new(frames, true);
         assert_eq!(r.drain(&queue, 2).await, ["a", "b"]);
@@ -2200,6 +2289,173 @@ mod tests {
         readable.mark_unchanged();
         assert_eq!(r.drain(&queue, 10).await, ["late"]);
         assert_eq!(r.waiting(), 0);
+    }
+
+    /// Also when more than a page of others, still unreadable, is in front of
+    /// it, and nobody says that the key is there.
+    #[tokio::test]
+    async fn a_kept_message_behind_a_page_of_others_is_read_once_its_key_is_loaded() {
+        let r = rotating().await;
+        // From a sender whose DID cannot be resolved now.
+        let front = |n: usize| {
+            let (_, sender) = peer_with_x25519();
+            let private =
+                PrivateKeyAgreement::from_raw_bytes(Curve::X25519, sender.get_private_bytes())
+                    .unwrap();
+            let public =
+                PublicKeyAgreement::from_raw_bytes(Curve::X25519, r.loaded.get_public_bytes())
+                    .unwrap();
+            authcrypt(
+                format!("{n}").as_bytes(),
+                "did:web:unreachable.invalid#k",
+                &private,
+                &[(r.loaded.id.as_str(), &public)],
+            )
+            .unwrap()
+        };
+        let mut frames: Vec<String> = (0..MAX_DELIVERY).map(front).collect();
+        frames.push(r.unreadable("late"));
+        let queue = FakeQueue::new(frames, true);
+        assert!(r.drain(&queue, 10).await.is_empty());
+        assert_eq!(r.waiting(), 101);
+        r.load().await;
+        assert_eq!(r.drain(&queue, 10).await, ["late"]);
+        assert_eq!(r.waiting(), 100);
+    }
+
+    /// A page of TSP frames the caller could not read hides nothing either:
+    /// they are offered again, on top of the others, when they are due.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn kept_tsp_frames_do_not_block_a_drain() {
+        let r = rotating().await;
+        let mut frames: Vec<String> = (0..100u8)
+            .map(|n| BASE64_URL_SAFE_NO_PAD.encode([crate::tsp_wire::TSP_MAGIC_BYTE, 1, 2, n]))
+            .collect();
+        r.keep(&frames);
+        frames.push(r.readable("good"));
+        let queue = FakeQueue::new(frames, true);
+        let drain = async || {
+            let settled = MessagePickup {}
+                .drain(&r.atm, &r.profile, Some(10), &queue, Reader::Classified)
+                .await
+                .unwrap();
+            let count = |kind: fn(&DeliveryOutcome) -> bool, all: &[(DeliveryOutcome, String)]| {
+                all.iter().filter(|(one, _)| kind(one)).count()
+            };
+            let all = classified_of(settled);
+            let mut ids: Vec<&String> = all.iter().map(|(_, id)| id).collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), all.len(), "each once");
+            (
+                count(
+                    |o| matches!(o, DeliveryOutcome::Frame(InboundFrame::DidComm(..))),
+                    &all,
+                ),
+                count(
+                    |o| matches!(o, DeliveryOutcome::Frame(InboundFrame::Tsp(_))),
+                    &all,
+                ),
+                count(|o| matches!(o, DeliveryOutcome::Retry), &all),
+            )
+        };
+        assert_eq!(drain().await, (1, 0, 100));
+        r.atm.profile_keys_changed(&r.profile).await;
+        assert_eq!(drain().await, (1, 100, 0), "worth another try");
+        assert_eq!(drain().await, (1, 0, 100));
+    }
+
+    /// What names a key that is held, in an envelope that key cannot open,
+    /// waits for nothing.
+    #[tokio::test]
+    async fn a_message_to_a_key_that_is_held_never_waits() {
+        let r = rotating().await;
+        let header = BASE64_URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"HPKE-10-KE","typ":"application/didcomm-encrypted+json"}"#);
+        let frame = json!({
+            "protected": header,
+            "recipients": [{"header": {"kid": r.loaded.id}, "encrypted_key": "AA"}],
+            "iv": "AA", "ciphertext": "AA", "tag": "AA",
+        });
+        let queue = FakeQueue::new(vec![frame.to_string()], false);
+        assert!(r.drain(&queue, 10).await.is_empty());
+        assert_eq!(r.waiting(), 0);
+        assert!(r.atm.inner.kept.awaited_keys(&r.did).is_empty());
+    }
+
+    /// The DID whose queue is drained is ours, registered or not.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn a_drain_keeps_messages_for_a_profile_that_is_not_registered() {
+        let r = rotating().await;
+        r.atm.profile_remove(&r.profile.inner.alias).await.unwrap();
+        let delivery = delivery_with(vec![
+            Attachment::base64(BASE64_URL_SAFE_NO_PAD.encode(r.unreadable("u")))
+                .id("u".into())
+                .finalize(),
+        ]);
+        let out = MessagePickup {}
+            ._handle_delivery_classified(&r.atm, &r.profile, &delivery)
+            .await;
+        assert!(matches!(out[0].0, DeliveryOutcome::Retry));
+    }
+
+    /// A `did:web` document proves nothing, so a drain waits for any key of
+    /// that DID, listed or not. The live stream deletes such a message, as it
+    /// always has.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn a_drain_keeps_messages_to_a_did_web_key_that_is_not_loaded() {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+        let did = "did:web:example.com".to_string();
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let document = serde_json::from_value(json!({
+            "@context": ["https://www.w3.org/ns/did/v1"], "id": did,
+        }));
+        resolver.add_did_document(&did, document.unwrap()).await;
+        let config = TDKConfig::builder()
+            .with_load_environment(false)
+            .with_did_resolver(resolver)
+            .build()
+            .unwrap();
+        let tdk = Arc::new(TDKSharedState::new(config).await.unwrap());
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), tdk)
+            .await
+            .unwrap();
+        let profile = ATMProfile::new(&atm, None, did.clone(), None)
+            .await
+            .unwrap();
+        let profile = atm.profile_add(&profile, false).await.unwrap();
+
+        let (_, sender) = peer_with_x25519();
+        let (_, next) = peer_with_x25519();
+        let private =
+            PrivateKeyAgreement::from_raw_bytes(Curve::X25519, sender.get_private_bytes()).unwrap();
+        let public =
+            PublicKeyAgreement::from_raw_bytes(Curve::X25519, next.get_public_bytes()).unwrap();
+        let kid = format!("{did}#next");
+        let frame = authcrypt(
+            b"{}",
+            "did:web:peer.example#k",
+            &private,
+            &[(&kid, &public)],
+        );
+        let frame = frame.unwrap();
+        let delivery = delivery_with(vec![
+            Attachment::base64(BASE64_URL_SAFE_NO_PAD.encode(&frame))
+                .id("w".into())
+                .finalize(),
+        ]);
+        let out = MessagePickup {}
+            ._handle_delivery_classified(&atm, &profile, &delivery)
+            .await;
+        assert!(matches!(out[0].0, DeliveryOutcome::Retry));
+        assert_eq!(atm.inner.kept.awaited_keys(&did), [kid]);
+        let live = atm.unpack(&frame).await.unwrap_err();
+        assert!(!live.is_transient_unpack_failure(), "{live:?}");
     }
 
     /// Only a key our own document lists is waited for. One nobody has, one of

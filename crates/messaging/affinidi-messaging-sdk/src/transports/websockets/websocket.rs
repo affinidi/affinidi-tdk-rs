@@ -604,7 +604,7 @@ impl WebSocketTransport {
                         self.retry_kept(&atm).await;
                     },
                     _ = kept_check.tick() => {
-                        self.look_for_awaited_keys().await;
+                        self.shared.look_for_awaited_keys(&self.profile.inner.did).await;
                         if kept_retried_at.elapsed() >= KEPT_RETRY_INTERVAL {
                             kept_retried_at = tokio::time::Instant::now();
                             self.retry_kept(&atm).await;
@@ -1037,6 +1037,10 @@ impl WebSocketTransport {
         // arm now actually runs and says what arrived and why it can't be read.
         // If skip_unpack_messages is true, send the packed message directly
         if deliver_packed(self.skip_unpack_messages, &message) {
+            let (kept, did) = (&self.shared.kept, &self.profile.inner.did);
+            if kept.any(did) {
+                kept.hand_over(did, &sha256::digest(&message));
+            }
             // A packed frame has exactly three possible homes, tried in order:
             // an outstanding `Next` request, the direct channel, or the packed
             // cache. It must reach one of them — every arm that gives up on the
@@ -1401,25 +1405,6 @@ impl WebSocketTransport {
         self.publish_health();
     }
 
-    /// Whether a key that kept frames are sealed to has been loaded since.
-    async fn look_for_awaited_keys(&self) {
-        use affinidi_secrets_resolver::SecretsResolver;
-        let did = &self.profile.inner.did;
-        let awaited = self.shared.kept.awaited_keys(did);
-        if awaited.is_empty() {
-            return;
-        }
-        let found = self
-            .shared
-            .tdk_common
-            .secrets_resolver()
-            .find_secrets(&awaited)
-            .await;
-        if !found.is_empty() {
-            self.shared.kept.keys_loaded(did);
-        }
-    }
-
     /// Offer the frames that could not be read to this transport again, from
     /// the copies held here: the mediator offers what it stores only when live
     /// delivery is turned on.
@@ -1436,10 +1421,19 @@ impl WebSocketTransport {
             {
                 break;
             }
+            let id = sha256::digest(&copy);
             // Read by a drain, or given up, since the list was made.
-            if self.shared.kept.is_kept(&did, &sha256::digest(&copy)) {
-                self.process_inbound_didcomm_message(atm, copy).await;
+            if !self.shared.kept.is_kept(&did, &id) {
+                continue;
             }
+            // Handed on still packed, it waits for the application, which need
+            // not have it twice.
+            if deliver_packed(self.skip_unpack_messages, &copy)
+                && (self.packed_cache.contains(&copy) || !self.shared.kept.hand_over(&did, &id))
+            {
+                continue;
+            }
+            self.process_inbound_didcomm_message(atm, copy).await;
         }
     }
 
@@ -2845,11 +2839,11 @@ mod tests {
         assert_eq!(ws.health.unprocessable_retained, 1);
         assert_eq!(ws.health.unprocessable_retained_total, 1);
         assert_eq!(ws.held_frames(), 0);
-        ws.look_for_awaited_keys().await;
+        atm.inner.look_for_awaited_keys(&ws.profile.inner.did).await;
         assert!(!loaded.has_changed().unwrap());
 
         atm.get_tdk().secrets_resolver().insert(my_secret).await;
-        ws.look_for_awaited_keys().await;
+        atm.inner.look_for_awaited_keys(&ws.profile.inner.did).await;
         assert!(loaded.has_changed().unwrap(), "noticed without being told");
         ws.retry_kept(&atm).await;
         assert_eq!(ws.held_frames(), 1, "handed on");
@@ -2858,6 +2852,37 @@ mod tests {
         assert_eq!(ws.health.unprocessable_deleted, 0);
         ws.retry_kept(&atm).await;
         assert_eq!(ws.held_frames(), 1, "once");
+    }
+
+    /// A packed frame waits for the application once, however slow it is, and
+    /// is handed over again only after the application could not read it.
+    #[tokio::test]
+    async fn a_kept_packed_frame_is_never_queued_twice() {
+        use base64::prelude::*;
+        let atm = plaintext_atm().await;
+        let mut ws = test_transport(&atm);
+        let frame = BASE64_URL_SAFE_NO_PAD.encode([crate::tsp_wire::TSP_MAGIC_BYTE, 1, 2, 3]);
+        let id = sha256::digest(&frame);
+        let could_not_read = |ws: &WebSocketTransport| {
+            let err = ATMError::KeyNotAvailable("not loaded".into());
+            assert!(!atm.give_up_on_frame(&ws.profile, &id, &frame, &err));
+        };
+        ws.process_inbound_didcomm_message(&atm, frame.clone())
+            .await;
+        could_not_read(&ws);
+        for _ in 0..5 {
+            ws.retry_kept(&atm).await;
+            assert_eq!(ws.held_frames(), 1, "still queued");
+        }
+        ws.pop_packed().unwrap();
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 1, "tried again");
+        ws.pop_packed().unwrap();
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 0, "the application has it");
+        could_not_read(&ws);
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 1);
     }
 
     /// The mediator's answer to our own receive-leg probe is ours: it must not

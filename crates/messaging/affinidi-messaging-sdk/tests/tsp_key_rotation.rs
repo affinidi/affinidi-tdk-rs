@@ -991,10 +991,11 @@ async fn a_message_to_our_new_key_waits_for_the_key() {
     assert_eq!(payload, b"over TSP");
 }
 
-/// The first message to an id our document does not list has the document
-/// fetched, and is refused for good on its result.
+/// An id our document does not list is not nobody's on one look at it: the
+/// document is fetched, and the message kept. (That it is given up when the key
+/// is still missing minutes later is tested where the time can be set.)
 #[tokio::test]
-async fn a_message_to_a_key_of_ours_that_does_not_exist_is_refused() {
+async fn a_message_to_a_key_of_ours_that_is_not_listed_is_kept_at_first() {
     let sender = party(PLAIN).await;
     let receiver = party(ROTATING).await;
     let wire = {
@@ -1004,5 +1005,89 @@ async fn a_message_to_a_key_of_ours_that_does_not_exist_is_refused() {
         jwe.to_string()
     };
     let err = receiver.atm.unpack(&wire).await.expect_err("no such key");
-    assert!(matches!(err, ATMError::DidcommError(..)), "{err:?}");
+    assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{err:?}");
+    assert_eq!(fetched(&receiver), 1);
+}
+
+/// While our new document is on its way, the host may serve half of it, or a
+/// replica the one before. Neither says that the new key is nobody's.
+#[tokio::test]
+async fn a_failed_or_stale_fetch_of_our_own_document_keeps_the_message() {
+    for cut_short in [true, false] {
+        let sender = party(PLAIN).await;
+        let mut receiver = party(ROTATING).await;
+        receiver
+            .atm
+            .unpack(&authcrypt(&sender, "key-x", "key-x", &receiver))
+            .await
+            .expect("before");
+        let new = receiver.key("key-x2").clone();
+        let secrets = receiver.atm.get_tdk().secrets_resolver().clone();
+        secrets.remove_secret(&new.id).await;
+        let old = receiver.body.lock().unwrap().clone();
+        receiver.publish(&["key-ed", "key-x", "key-x2"], None).await;
+        let jwe = {
+            use affinidi_crypto::jose::key_agreement::{
+                Curve, PrivateKeyAgreement, PublicKeyAgreement,
+            };
+            affinidi_messaging_didcomm::jwe::encrypt::authcrypt(
+                serde_json::to_string(&didcomm(&sender, &receiver))
+                    .unwrap()
+                    .as_bytes(),
+                &format!("{}#key-x", sender.did),
+                &PrivateKeyAgreement::from_raw_bytes(Curve::X25519, &sender.private("key-x"))
+                    .unwrap(),
+                &[(
+                    new.id.as_str(),
+                    &PublicKeyAgreement::from_raw_bytes(Curve::X25519, new.get_public_bytes())
+                        .unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let wire = sealed_to_x25519(&sender, &receiver, "key-x2", b"over TSP");
+        {
+            let mut body = receiver.body.lock().unwrap();
+            *body = if cut_short {
+                body[..body.len() - 40].to_string()
+            } else {
+                old
+            };
+        }
+        let err = receiver.atm.unpack(&jwe).await.expect_err("not loaded");
+        assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{err:?}");
+        let err = receiver.open(&wire).await.expect_err("not loaded");
+        assert!(err.is_transient_unpack_failure(), "{err:?}");
+        secrets.insert(new).await;
+        receiver.atm.unpack(&jwe).await.expect("loaded");
+    }
+}
+
+/// A key its owner has withdrawn does not pass again because a replica still
+/// serves the log from before.
+#[tokio::test]
+async fn an_older_log_does_not_bring_a_withdrawn_key_back() {
+    let mut sender = party(ROTATING).await;
+    let receiver = party(PLAIN).await;
+    let old_log = sender.body.lock().unwrap().clone();
+    sender.publish(&["key-ed2", "key-x2"], None).await;
+    receiver
+        .atm
+        .unpack(&signed(&sender, "key-ed2", &receiver))
+        .await
+        .expect("the new key");
+    *sender.body.lock().unwrap() = old_log;
+    let resolver = receiver.atm.get_tdk().did_resolver().clone();
+    let refused = resolver.refresh(&sender.did).await.expect_err("older");
+    assert!(refused.to_string().contains("older than"), "{refused}");
+    receiver
+        .atm
+        .unpack(&signed(&sender, "key-ed", &receiver))
+        .await
+        .expect_err("withdrawn");
+    receiver
+        .atm
+        .unpack(&signed(&sender, "key-ed2", &receiver))
+        .await
+        .expect("still the new one");
 }

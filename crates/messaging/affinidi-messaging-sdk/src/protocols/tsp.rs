@@ -3629,7 +3629,7 @@ impl TspOps<'_> {
     /// Whether `qb2`, which none of the `held` keys opens, was tried with every
     /// key it may be sealed to: `Ok` when the failure stands,
     /// [`ATMError::KeyNotAvailable`] when `did`'s own document lists a
-    /// decryption key that is not loaded, or is not known to be the latest.
+    /// decryption key that is not loaded, or is not proven to be the latest.
     ///
     /// Reached only for a message whose sender's signature verified. The
     /// document is evidence under the rules DIDComm receive uses
@@ -3637,9 +3637,19 @@ impl TspOps<'_> {
     async fn own_keys_all_tried(&self, did: &str, held: usize, qb2: &[u8]) -> Result<(), ATMError> {
         use affinidi_did_common::document::DocumentExt;
         let inner = &self.atm.inner;
-        let Some((doc, latest)) = inner.own_document(did, &sha256::digest(qb2)).await? else {
+        // Of a message that is kept, its sender is proven.
+        let sender = MetaEnvelope::parse(qb2)
+            .ok()
+            .map(|envelope| envelope.sender);
+        inner.kept.sent_by(
+            &sha256::digest(BASE64_URL_SAFE_NO_PAD.encode(qb2)),
+            sender.as_deref(),
+        );
+        let frame = sha256::digest(qb2);
+        let Some(own) = inner.own_document(did, &frame).await? else {
             return Ok(());
         };
+        let doc = &own.doc;
         let mut not_loaded = Vec::new();
         for kid in doc.find_key_agreement(None) {
             let for_tsp = doc
@@ -3665,8 +3675,9 @@ impl TspOps<'_> {
         }
         // The document tried was an older copy, and this one lists a key that
         // is held: the next attempt opens it.
-        let newly_listed = self.held_decryption_keys(did, &doc).await?.len() > held;
-        if not_loaded.is_empty() && latest && !newly_listed {
+        let newly_listed = self.held_decryption_keys(did, doc).await?.len() > held;
+        let none = not_loaded.is_empty() && !newly_listed;
+        if inner.nothing_to_load(did, &frame, &own, none) {
             return Ok(());
         }
         inner.kept.await_keys(did, not_loaded);

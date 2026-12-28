@@ -1,5 +1,11 @@
 # Changelog — `affinidi-tdk`
 
+## [0.63.0] - 2026-12-27
+
+- **Changed:** affinidi-messaging-sdk 0.61, re-exported here. A message that cannot be read because
+  of a key rotation waits at the mediator for up to an hour instead of being deleted (receive and
+  ack behaviour, R3.6).
+
 ## [0.62.0] - 2026-12-22
 
 - **Changed:** affinidi-messaging-sdk 0.60, re-exported here. It requires

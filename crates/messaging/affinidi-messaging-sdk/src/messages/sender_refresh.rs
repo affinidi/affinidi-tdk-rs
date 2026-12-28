@@ -16,6 +16,11 @@
  *   all settled by the next one. A document from a cache server may be older
  *   than the fetch ([`SERVER_CACHE_AGE`]), and settles that much less.
  *
+ * Our own document is fetched under the same bounds, for a message sealed to a
+ * key of ours that is not held. That a key is missing from it is proof only
+ * when two fetches, [`ABSENT_FOR`] apart, say so ([`SenderRefreshes::absent`]):
+ * a replica may still serve the document from before a rotation.
+ *
  * The TSP receive path has a limiter of its own for a peer it holds a
  * relationship with (`KeyStateTracker`); its refreshes are recorded here too.
  */
@@ -35,6 +40,10 @@ const MAX_DIDS: usize = 256;
 /// How old a cache server's answer may be. The server keeps documents for a
 /// time of its own (five minutes by default), which this client cannot see.
 pub(crate) const SERVER_CACHE_AGE: Duration = Duration::from_secs(15 * 60);
+
+/// How long our own document must have lacked a key, from one fetch to a later
+/// one, before a message sealed to it is given up.
+pub(crate) const ABSENT_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// How long a frame is remembered as waiting for a fetch, and how many are.
 /// A forgotten frame waits for one more fetch, which costs nothing else.
@@ -74,6 +83,9 @@ struct Inner {
     fetches: HashMap<String, Fetch>,
     /// When each message kept for want of a fetch first failed.
     waiting: HashMap<String, Instant>,
+    /// When the first fetch started whose document did not list the key a
+    /// message needs, by message.
+    absent: HashMap<String, Instant>,
 }
 
 /// The fetches made for messages that did not check out ([`self`]).
@@ -120,7 +132,7 @@ impl SenderRefreshes {
         if decision == Decision::Settled {
             inner.waiting.remove(frame);
         } else {
-            inner.keep_waiting(frame, first_failed, now);
+            insert_bounded(&mut inner.waiting, frame, first_failed, now);
         }
         decision
     }
@@ -158,29 +170,45 @@ impl SenderRefreshes {
         settled
     }
 
-    /// `frame` needs no fetch any more.
-    pub(crate) fn forget(&self, frame: &str) {
-        self.lock().waiting.remove(frame);
+    /// The document of `did` last fetched, at most `age` old then and recent
+    /// enough for `frame`, does not list the key `frame` needs. Whether that is
+    /// proven: an earlier fetch, [`ABSENT_FOR`] before, did not list it either.
+    pub(crate) fn absent(&self, did: &str, frame: &str, age: Duration) -> bool {
+        let mut inner = self.lock();
+        let Some(fetched) = inner.fetches.get(did).map(|fetch| fetch.started) else {
+            return false;
+        };
+        let first = inner.absent.get(frame).copied();
+        if first.is_some_and(|first| fetched.saturating_duration_since(first) >= ABSENT_FOR + age) {
+            inner.absent.remove(frame);
+            return true;
+        }
+        if first.is_none() {
+            insert_bounded(&mut inner.absent, frame, fetched, fetched);
+        }
+        false
+    }
+
+    /// The key `frame` needs is listed.
+    pub(crate) fn listed(&self, frame: &str) {
+        self.lock().absent.remove(frame);
     }
 }
 
-impl Inner {
-    fn keep_waiting(&mut self, frame: &str, first_failed: Instant, now: Instant) {
-        if !self.waiting.contains_key(frame) && self.waiting.len() >= MAX_WAITING {
-            self.waiting
-                .retain(|_, first| now.saturating_duration_since(*first) < WAITING_TTL);
-            if self.waiting.len() >= MAX_WAITING
-                && let Some(oldest) = self
-                    .waiting
-                    .iter()
-                    .min_by_key(|(_, first)| **first)
-                    .map(|(frame, _)| frame.clone())
-            {
-                self.waiting.remove(&oldest);
-            }
+/// Set `frame`'s time in `times`, forgetting the oldest when it is full.
+fn insert_bounded(times: &mut HashMap<String, Instant>, frame: &str, at: Instant, now: Instant) {
+    if !times.contains_key(frame) && times.len() >= MAX_WAITING {
+        times.retain(|_, first| now.saturating_duration_since(*first) < WAITING_TTL);
+        if times.len() >= MAX_WAITING
+            && let Some(oldest) = times
+                .iter()
+                .min_by_key(|(_, first)| **first)
+                .map(|(frame, _)| frame.clone())
+        {
+            times.remove(&oldest);
         }
-        self.waiting.insert(frame.to_string(), first_failed);
     }
+    times.insert(frame.to_string(), at);
 }
 
 #[cfg(test)]
@@ -243,6 +271,38 @@ mod tests {
         let later = t + SERVER_CACHE_AGE;
         assert_eq!(refreshes.decide(DID, "a", later, later), Decision::Fetch);
         assert!(refreshes.finished(DID, "a", SERVER_CACHE_AGE));
+    }
+
+    /// One document without the key is no proof: a replica may be behind. Two,
+    /// minutes apart, are; a fetch that failed, or a document that lists the
+    /// key in between, is not one of them.
+    #[test]
+    fn a_missing_key_is_proven_by_two_fetches_minutes_apart() {
+        let refreshes = SenderRefreshes::default();
+        let t = Instant::now();
+        let fetch = |at: Instant| {
+            assert_eq!(refreshes.decide(DID, "a", at, at), Decision::Fetch);
+            assert!(refreshes.finished(DID, "a", Duration::ZERO));
+        };
+        fetch(t);
+        assert!(!refreshes.absent(DID, "a", Duration::ZERO));
+        assert!(!refreshes.absent(DID, "a", Duration::ZERO), "the same one");
+        fetch(t + secs(60));
+        assert!(!refreshes.absent(DID, "a", Duration::ZERO), "too soon");
+        // A fetch that fails is not reported here at all.
+        fetch(t + ABSENT_FOR);
+        assert!(
+            !refreshes.absent(DID, "a", SERVER_CACHE_AGE),
+            "may be cached"
+        );
+        assert!(refreshes.absent(DID, "a", Duration::ZERO));
+
+        let late = t + ABSENT_FOR * 2;
+        fetch(late);
+        assert!(!refreshes.absent(DID, "a", Duration::ZERO), "starts again");
+        refreshes.listed("a");
+        fetch(late + ABSENT_FOR);
+        assert!(!refreshes.absent(DID, "a", Duration::ZERO));
     }
 
     /// Invented senders cannot cause more fetches, or keep more state, than
