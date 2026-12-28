@@ -422,7 +422,13 @@ async fn tsp_to_inbound(atm: &ATM, profile: &Arc<ATMProfile>, packed: &str) -> O
             };
         match attempt_result {
             Ok(v) => break v,
-            Err(e) if is_transient_unpack_error(&e) && attempt < TSP_UNPACK_MAX_ATTEMPTS => {
+            // Not for a key that is not available yet: it will not be moments
+            // later, and whoever sends such frames must not slow this stream.
+            Err(e)
+                if is_transient_unpack_error(&e)
+                    && !matches!(e, ATMError::KeyNotAvailable(_))
+                    && attempt < TSP_UNPACK_MAX_ATTEMPTS =>
+            {
                 // A resolver hiccup must not cost us the frame. Retry in-process
                 // rather than waiting for the next redelivery — the bytes are
                 // still in hand, and the stream is sequential, so the budget is
@@ -442,14 +448,11 @@ async fn tsp_to_inbound(atm: &ATM, profile: &Arc<ATMProfile>, packed: &str) -> O
                 // confirmed after a silence (Rev 3 §7.4.2). Deleting it would
                 // lose a message that may well be valid, so it is left at the
                 // mediator (this stream polls with `auto_delete = false`) and
-                // offered again on the next reconnect or offline sync.
-                tracing::warn!(
-                    error = %e,
-                    attempts = attempt,
-                    frame = %ack,
-                    "cannot unpack an inbound TSP frame yet — leaving it queued at the mediator \
-                     for a later retry",
-                );
+                // offered again — for an hour, after which it counts as one
+                // that can never unpack.
+                if atm.give_up_on_frame(profile, &ack, packed, &e) {
+                    release_frame(atm, profile, &ack).await;
+                }
                 return None;
             }
             Err(e) => {

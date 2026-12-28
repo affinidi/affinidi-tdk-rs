@@ -549,12 +549,114 @@ impl ATM {
     /// signed with, the posture it is sealed under, and the listed keys
     /// receive tries beside those named by
     /// [`profile_set_tsp_decryption_kids`](Self::profile_set_tsp_decryption_kids).
+    ///
+    /// Messages left at the mediator because they could not be read are tried
+    /// again at once. (Without this call that happens within seconds of the
+    /// key being inserted, while the profile's websocket runs.)
     pub async fn profile_keys_changed(&self, profile: &ATMProfile) {
         self.inner
             .tdk_common
             .did_resolver()
             .remove(&profile.inner.did)
             .await;
+        self.inner.kept.keys_loaded(&profile.inner.did);
+    }
+
+    /// Name the keys of `profile`'s DID that are revoked or withdrawn and will
+    /// never be loaded here again. Replaces any list set before; an empty list
+    /// removes it.
+    ///
+    /// A message sealed to a key the DID document lists and this process does
+    /// not hold is left at the mediator for an hour, in case the key arrives.
+    /// One sealed to a key named here is deleted instead, although the
+    /// document may still list it for a moment: nothing will ever open it.
+    ///
+    /// # Errors
+    ///
+    /// [`ATMError::ConfigError`], and nothing is changed, when a kid is not a
+    /// key of the profile's own DID (`<did>#<fragment>`), or no profile with
+    /// that DID is registered with this ATM
+    /// ([`profile_add`](Self::profile_add)).
+    pub async fn profile_set_withdrawn_kids(
+        &self,
+        profile: &ATMProfile,
+        kids: Vec<String>,
+    ) -> Result<(), ATMError> {
+        let did = &profile.inner.did;
+        if let Some(kid) = kids.iter().find(|kid| {
+            kid.strip_prefix(did.as_str())
+                .and_then(|rest| rest.strip_prefix('#'))
+                .is_none_or(str::is_empty)
+        }) {
+            return Err(ATMError::ConfigError(format!(
+                "withdrawn key {kid} is not a key of {did}: name only keys of the profile's own \
+                 DID (<did>#<fragment>)"
+            )));
+        }
+        // Held across the update, as `profile_remove` holds it across its
+        // removal, so a list cannot outlive the last profile of its DID.
+        let profiles = self.inner.profiles.read().await;
+        if profiles.find_by_did(did).is_none() {
+            return Err(ATMError::ConfigError(format!(
+                "no profile with DID {did} is registered; add it with profile_add first"
+            )));
+        }
+        self.inner
+            .kept
+            .set_withdrawn(did, kids.into_iter().collect());
+        Ok(())
+    }
+
+    /// Changes when messages to `profile` that could not be read are worth
+    /// fetching again, because a key they need may have been loaded. For a
+    /// consumer that drains the queue with delivery requests: drain again then
+    /// rather than at the next interval.
+    pub fn kept_messages_readable(
+        &self,
+        profile: &ATMProfile,
+    ) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.kept.subscribe(&profile.inner.did)
+    }
+
+    /// Report that a frame handed over still packed (a TSP frame) could not be
+    /// unpacked, and learn what to do with it: `true` to delete it at the
+    /// mediator, `false` to leave it there.
+    ///
+    /// `message_id` is the mediator's id for the frame, `packed` the frame as
+    /// received and `err` what unpacking returned. A frame that may still
+    /// become readable
+    /// ([`is_transient_unpack_failure`](ATMError::is_transient_unpack_failure))
+    /// is left for up to an hour from the first failure and at least three
+    /// attempts, the rule the SDK applies to the frames it unpacks itself.
+    /// While it waits, the websocket hands it over again when a key it may
+    /// need is loaded, and from time to time.
+    ///
+    /// The frame is reported on the unprocessable-message channel the first
+    /// time, and again when it is given up.
+    pub fn give_up_on_frame(
+        &self,
+        profile: &ATMProfile,
+        message_id: &str,
+        packed: &str,
+        err: &ATMError,
+    ) -> bool {
+        use crate::messages::kept::Verdict;
+        use crate::protocols::message_pickup::emit_unprocessable;
+        let did = &profile.inner.did;
+        let kept = &self.inner.kept;
+        let verdict = kept.unreadable(&self.inner.config, did, message_id, Some(packed), err);
+        if verdict != (Verdict::Keep { first: false }) {
+            emit_unprocessable(
+                self,
+                Some(message_id.to_string()),
+                packed.to_string(),
+                err.to_string(),
+            );
+        }
+        if verdict == Verdict::Drop {
+            kept.dropped(did, message_id);
+        }
+        verdict == Verdict::Drop
     }
 
     /// Name the extra key ids TSP receive decrypts with for `profile`'s DID,
@@ -627,6 +729,7 @@ impl ATM {
             named.insert(did.clone(), kids);
         }
         drop(named);
+        self.inner.kept.keys_loaded(did);
         drop(profiles);
         Ok(())
     }
@@ -693,6 +796,7 @@ impl ATM {
                         .tdk_common
                         .authentication()
                         .set_login_signer(&profile.inner.did, None);
+                    self.inner.kept.remove_did(&profile.inner.did);
                     #[cfg(feature = "tsp")]
                     self.inner
                         .tsp_decryption_kids

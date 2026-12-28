@@ -35,6 +35,10 @@ use affinidi_did_common::{DID, DIDMethod, Document};
 /// - `Some(Err(e))`: this resolver handles the method but resolution failed
 pub type Resolution = Option<Result<Document, ResolverError>>;
 
+/// A [`Resolution`] with the version of the document, `None` when the resolver
+/// does not know one.
+pub type VersionedResolution = Option<Result<(Document, Option<u64>), ResolverError>>;
+
 /// Discriminant for DID method types — used as HashMap key for resolver dispatch.
 ///
 /// Unlike `DIDMethod` (which carries parsed data), this is a pure tag type
@@ -160,6 +164,23 @@ pub trait AsyncResolver: Send + Sync {
     /// Attempt to resolve the given DID to a Document.
     fn resolve<'a>(&'a self, did: &'a DID)
     -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>>;
+
+    /// [`resolve`](Self::resolve), with the number of the document's version
+    /// when the DID method numbers the versions of a history it verifies
+    /// (did:webvh, did:webs): a higher number is a later document.
+    ///
+    /// A caller that holds a document uses it to refuse an older one, which a
+    /// host that lags behind, or withholds the latest changes, still serves.
+    /// The default gives no version.
+    fn resolve_versioned<'a>(
+        &'a self,
+        did: &'a DID,
+    ) -> Pin<Box<dyn Future<Output = VersionedResolution> + Send + 'a>> {
+        Box::pin(async move {
+            let resolution = self.resolve(did).await?;
+            Some(resolution.map(|document| (document, None)))
+        })
+    }
 }
 
 /// Every sync [`Resolver`] is automatically an [`AsyncResolver`].

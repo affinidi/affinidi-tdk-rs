@@ -52,14 +52,18 @@ pub struct ReceiveHealth {
     /// How many times an unanswered probe forced a reconnect.
     pub probe_reconnects: u64,
     /// How many times the mediator's resync signal (a live push it could not
-    /// make) made the transport ask for the inbox to be redelivered.
+    /// make), or messages that could not be read yet, made the transport ask
+    /// for the inbox to be redelivered.
     pub resync_redeliveries: u64,
-    /// Inbound frames that could not be unpacked and were deleted from the
+    /// Inbound frames that could not be unpacked, on the live stream or a
+    /// pickup drain, and were deleted from the
     /// mediator so they stop counting against their sender's queue.
     pub unprocessable_deleted: u64,
-    /// Frames that failed to unpack transiently and are being left for
-    /// redelivery (bounded per frame).
+    /// Frames that could not be unpacked yet and are being left at the
+    /// mediator (bounded per frame).
     pub unprocessable_retained: u32,
+    /// How many frames were ever left at the mediator so.
+    pub unprocessable_retained_total: u64,
 }
 
 impl ReceiveHealth {

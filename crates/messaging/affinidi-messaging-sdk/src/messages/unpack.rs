@@ -139,6 +139,22 @@ fn resolution_may_recover(err: &affinidi_did_resolver_cache_sdk::errors::DIDCach
     )
 }
 
+/// Why a signature did not verify.
+#[derive(Debug)]
+enum SignatureFailure {
+    /// No key to verify it with.
+    Key(KeyResolutionError),
+    /// It is not a signature by the key resolved.
+    Invalid(String),
+}
+
+impl SignatureFailure {
+    /// Whether trying again against the same document would fail the same way.
+    fn is_final(&self) -> bool {
+        !matches!(self, Self::Key(KeyResolutionError::Unresolvable))
+    }
+}
+
 /// A resolved signer key: a classical one for `verify_parsed_signature`, or
 /// an opt-in ML-DSA key with the parameter set its multicodec names. The set
 /// is the key's, so the JWS header cannot choose it.
@@ -160,6 +176,80 @@ fn is_ml_dsa(alg: &str) -> bool {
     cfg!(feature = "post-quantum") && [ALG_ML_DSA_44, ALG_ML_DSA_65, ALG_ML_DSA_87].contains(&alg)
 }
 
+/// A sender's DID document, fetched again for a message that did not check
+/// out ([`SharedState::refresh_sender_document`]).
+#[must_use]
+pub(crate) struct RefreshedSender {
+    /// It is recent enough that a failure against it stands.
+    settles: bool,
+}
+
+impl RefreshedSender {
+    /// The message failed against this document too: `Ok` when that failure
+    /// stands, else keep the message.
+    pub(crate) fn settle(self) -> Result<(), ATMError> {
+        if self.settles {
+            Ok(())
+        } else {
+            Err(sender_key_not_known())
+        }
+    }
+}
+
+/// A message from a sender whose latest keys are not known now.
+pub(crate) fn sender_key_not_known() -> ATMError {
+    ATMError::KeyNotAvailable(
+        "the message does not check out against the sender's DID document held here, which may \
+         not be its latest; it is judged once a later one is fetched"
+            .into(),
+    )
+}
+
+/// A message sealed to a key of ours that is not loaded, or may not be.
+pub(crate) fn own_key_not_loaded() -> ATMError {
+    ATMError::KeyNotAvailable(
+        "the message is sealed to a key of ours that is not loaded; it is read once it is".into(),
+    )
+}
+
+/// The key ids a JWE's recipients name.
+fn recipient_kids(recipients: &[serde_json::Value]) -> impl Iterator<Item = &str> {
+    recipients
+        .iter()
+        .filter_map(|recipient| recipient["header"]["kid"].as_str())
+}
+
+/// The DID a key id belongs to, as it is resolved (its did:scid `src` kept).
+fn did_of(kid: &str) -> &str {
+    kid.split_once('#').map_or(kid, |(did, _)| did)
+}
+
+/// What a message is being read for.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    /// The id it is remembered by.
+    frame: &'a str,
+    /// The DID whose queue it was drained from, registered with this ATM or
+    /// not; `None` on the live stream and for a message of the application's.
+    receiver: Option<&'a str>,
+}
+
+/// Our own DID document, and what it proves ([`SharedState::own_document`]).
+pub(crate) struct OwnDocument {
+    pub(crate) doc: affinidi_did_common::Document,
+    evidence: Evidence,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// The DID determines it, so it lists all there is.
+    Fixed,
+    /// Fetched since the message first failed.
+    Fetched,
+    /// Older than that, or it may be.
+    Old,
+}
+
 /// One cryptographic layer removed while unwrapping a message, recorded
 /// outermost-first so the stack can be classified into a
 /// [`MessageWrappingType`] and checked for addressing consistency.
@@ -179,19 +269,24 @@ impl SharedState {
     pub async fn unpack(&self, message: &str) -> Result<(Message, UnpackMetadata), ATMError> {
         let _span = span!(Level::DEBUG, "unpack",);
 
-        async move { self.unpack_with(message, self.config.unpack_policy()).await }
-            .instrument(_span)
-            .await
+        async move {
+            self.unpack_with(message, self.config.unpack_policy(), None)
+                .await
+        }
+        .instrument(_span)
+        .await
     }
 
     /// Unpack a message enforcing an explicit [`UnpackPolicy`]. Used internally
     /// so the message-pickup drain can pass the configured policy explicitly;
     /// application code goes through [`Self::unpack`], which applies
-    /// `config.unpack_policy`.
+    /// `config.unpack_policy`. The drain also names the DID whose queue it reads
+    /// (`receiver`).
     pub(crate) async fn unpack_with(
         &self,
         message: &str,
         policy: &UnpackPolicy,
+        receiver: Option<&str>,
     ) -> Result<(Message, UnpackMetadata), ATMError> {
         let mut msg_string = message.to_string();
         let mut forward_depth: usize = 0;
@@ -210,8 +305,12 @@ impl SharedState {
 
             // Unwrap every cryptographic layer (JWE/JWS), building the layer
             // stack and metadata.
+            let reading = Reading {
+                frame: &sha256_hash,
+                receiver,
+            };
             let (msg, mut metadata, layers) = self
-                .unpack_layers(&msg_string, &sha256_hash, policy, &mut budget)
+                .unpack_layers(&msg_string, reading, policy, &mut budget)
                 .await?;
 
             if self.config.unpack_forwards && msg.typ == "https://didcomm.org/routing/2.0/forward" {
@@ -242,7 +341,7 @@ impl SharedState {
     async fn unpack_layers(
         &self,
         input: &str,
-        sha256_hash: &str,
+        reading: Reading<'_>,
         policy: &UnpackPolicy,
         budget: &mut usize,
     ) -> Result<(Message, UnpackMetadata, Vec<EnvLayer>), ATMError> {
@@ -280,8 +379,9 @@ impl SharedState {
 
             if is_jwe {
                 // JWE — decrypt one encryption layer.
-                let (plaintext, kind, skid, recipient_kid, post_quantum) =
-                    self.decrypt_layer(&current, &value, policy, budget).await?;
+                let (plaintext, kind, skid, recipient_kid, post_quantum) = self
+                    .decrypt_layer(&current, &value, reading, policy, budget)
+                    .await?;
                 encrypted = true;
                 all_layers_pq &= post_quantum;
                 if kind == EncLayerKind::Authcrypt {
@@ -299,8 +399,9 @@ impl SharedState {
                 continue;
             } else if is_jws {
                 // JWS — verify each signature and attribute the signers.
-                let (payload, verified_kids, unverified_kids) =
-                    self.verify_all_signatures(&current, policy, budget).await?;
+                let (payload, verified_kids, unverified_kids) = self
+                    .verify_all_signatures(&current, reading.frame, policy, budget)
+                    .await?;
                 non_repudiation = true;
                 // Accumulate across layers (outermost first) rather than
                 // overwrite — a second JWS layer must not erase the outer
@@ -331,7 +432,7 @@ impl SharedState {
                     encrypted_to_kids,
                     signers,
                     unverified_signers,
-                    sha256_hash: sha256_hash.to_string(),
+                    sha256_hash: reading.frame.to_string(),
                     post_quantum: encrypted && all_layers_pq,
                     ..Default::default()
                 };
@@ -355,10 +456,11 @@ impl SharedState {
         &self,
         jwe_str: &str,
         value: &serde_json::Value,
+        reading: Reading<'_>,
         policy: &UnpackPolicy,
         budget: &mut usize,
     ) -> Result<(String, EncLayerKind, Option<String>, String, bool), ATMError> {
-        use affinidi_crypto::jose::key_agreement::PrivateKeyAgreement;
+        use affinidi_crypto::jose::key_agreement::{PrivateKeyAgreement, PublicKeyAgreement};
         use affinidi_messaging_didcomm::jwe::decrypt::{
             SenderKey, authcrypt_sender_kid, decrypt_bound,
         };
@@ -385,7 +487,7 @@ impl SharedState {
         if affinidi_messaging_didcomm::jwe::decrypt::jwe_alg(jwe_str).is_ok_and(|alg| {
             alg == affinidi_messaging_didcomm::jwe::envelope::ALG_ANONCRYPT_HPKE_10_KE
         }) {
-            let decrypted = self.open_hpke_10_ke(jwe_str, recipients).await?;
+            let decrypted = self.open_hpke_10_ke(jwe_str, recipients, reading).await?;
             let plaintext = String::from_utf8(decrypted.plaintext).map_err(|e| {
                 ATMError::DidcommError("Decrypted payload is not valid UTF-8".into(), e.to_string())
             })?;
@@ -403,30 +505,29 @@ impl SharedState {
         let mut recipient_kid_str = String::new();
         let mut recipient_private: Option<PrivateKeyAgreement> = None;
 
-        for recipient in recipients {
-            if let Some(kid) = recipient["header"]["kid"].as_str()
-                && let Some(secret) = self.tdk_common.secrets_resolver().get_secret(kid).await
-            {
-                let Some(curve) = secret.get_key_type().key_agreement_curve() else {
-                    continue;
-                };
-                match PrivateKeyAgreement::from_raw_bytes(curve, secret.get_private_bytes()) {
-                    Ok(pk) => {
-                        recipient_kid_str = kid.to_string();
-                        recipient_private = Some(pk);
-                        break;
-                    }
-                    Err(_) => continue,
-                }
+        let mut missing = Vec::new();
+        for kid in recipient_kids(recipients) {
+            let Some(secret) = self.tdk_common.secrets_resolver().get_secret(kid).await else {
+                missing.push(kid);
+                continue;
+            };
+            let Some(curve) = secret.get_key_type().key_agreement_curve() else {
+                continue;
+            };
+            if let Ok(pk) = PrivateKeyAgreement::from_raw_bytes(curve, secret.get_private_bytes()) {
+                recipient_kid_str = kid.to_string();
+                recipient_private = Some(pk);
+                break;
             }
         }
 
-        let recipient_private = recipient_private.ok_or_else(|| {
-            ATMError::DidcommError(
+        let Some(recipient_private) = recipient_private else {
+            let no_key = ATMError::DidcommError(
                 "Couldn't unpack incoming message".into(),
                 "no local secret matches any JWE recipient".into(),
-            )
-        })?;
+            );
+            return Err(self.recipient_key_not_held(&missing, reading, no_key).await);
+        };
 
         // For authcrypt, the sender key id the header binds (`skid` ==
         // `apu`); a header naming two senders is refused here, before any
@@ -435,26 +536,12 @@ impl SharedState {
         let skid = authcrypt_sender_kid(jwe_str).map_err(|e| {
             ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
         })?;
-        // A sender DID that does not resolve is a `DIDError`, which is
-        // transient: the frame is kept for redelivery, not deleted as
-        // undecryptable. Only a missing or unusable key is "no sender key".
-        let sender_public = match &skid {
-            Some(skid) => self.resolve_sender_key_agreement(skid, budget).await?,
-            None => None,
-        };
-        let sender = skid
-            .as_deref()
-            .zip(sender_public.as_ref())
-            .map(|(kid, public)| SenderKey::new(kid, public));
-
         // A hybrid post-quantum envelope names this recipient's ML-KEM key
         // (`pq_kid`); load exactly that secret. A classical envelope has
         // none and decrypts as before.
         #[cfg(feature = "post-quantum")]
-        let decrypted = {
-            use affinidi_messaging_didcomm::jwe::decrypt::{
-                decrypt_bound_pq_for, recipient_pq_kid,
-            };
+        let pq_private = {
+            use affinidi_messaging_didcomm::jwe::decrypt::recipient_pq_kid;
             let pq_kid = recipient_pq_kid(jwe_str, &recipient_kid_str).map_err(|e| {
                 ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
             })?;
@@ -471,20 +558,54 @@ impl SharedState {
                             ),
                         ));
                     }
-                    let pq_private = self.ml_kem_secret(&pq_kid).await?;
-                    decrypt_bound_pq_for(
-                        jwe_str,
-                        &recipient_kid_str,
-                        &recipient_private,
-                        &pq_private,
-                        sender,
-                    )
+                    Some(self.ml_kem_secret(&pq_kid, reading).await?)
                 }
-                None => decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender),
+                None => None,
             }
         };
-        #[cfg(not(feature = "post-quantum"))]
-        let decrypted = decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender);
+        let open = |sender_public: Option<&PublicKeyAgreement>| {
+            let sender = skid
+                .as_deref()
+                .zip(sender_public)
+                .map(|(kid, public)| SenderKey::new(kid, public));
+            #[cfg(feature = "post-quantum")]
+            if let Some(pq_private) = &pq_private {
+                return affinidi_messaging_didcomm::jwe::decrypt::decrypt_bound_pq_for(
+                    jwe_str,
+                    &recipient_kid_str,
+                    &recipient_private,
+                    pq_private,
+                    sender,
+                );
+            }
+            decrypt_bound(jwe_str, &recipient_kid_str, &recipient_private, sender)
+        };
+
+        // A sender DID that does not resolve is a `DIDError`, which is
+        // transient: the frame is kept for redelivery, not deleted as
+        // undecryptable. Only a missing or unusable key is "no sender key".
+        let (sender_public, cached) = match &skid {
+            Some(skid) => self.resolve_sender_key_agreement(skid, budget).await?,
+            None => (None, false),
+        };
+        let mut decrypted = open(sender_public.as_ref());
+        // The sender may have rotated since its document was cached: the key
+        // is not listed, or the one listed is not the one it used.
+        if decrypted.is_err()
+            && cached
+            && let Some(skid) = &skid
+            && let Some(refreshed) = self
+                .refresh_sender_document(did_of(skid), reading.frame, budget)
+                .await?
+        {
+            let (fresh, _) = self.resolve_sender_key_agreement(skid, budget).await?;
+            if fresh.is_some() {
+                decrypted = open(fresh.as_ref());
+            }
+            if decrypted.is_err() {
+                refreshed.settle()?;
+            }
+        }
         let decrypted = decrypted.map_err(|e| {
             ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
         })?;
@@ -522,6 +643,7 @@ impl SharedState {
         &self,
         jwe_str: &str,
         recipients: &[serde_json::Value],
+        reading: Reading<'_>,
     ) -> Result<affinidi_messaging_didcomm::jwe::decrypt::DecryptedJwe, ATMError> {
         let refuse = || {
             ATMError::DidcommError(
@@ -529,11 +651,10 @@ impl SharedState {
                 "HPKE-10-KE envelope could not be opened".into(),
             )
         };
-        for recipient in recipients {
-            let Some(kid) = recipient["header"]["kid"].as_str() else {
-                continue;
-            };
+        let mut missing = Vec::new();
+        for kid in recipient_kids(recipients) {
             let Some(secret) = self.tdk_common.secrets_resolver().get_secret(kid).await else {
+                missing.push(kid);
                 continue;
             };
             let Ok(key) = secret.to_hpke_10_ke_key() else {
@@ -544,7 +665,9 @@ impl SharedState {
             )
             .map_err(|_| refuse());
         }
-        Err(refuse())
+        Err(self
+            .recipient_key_not_held(&missing, reading, refuse())
+            .await)
     }
 
     /// The ML-KEM private key (768 or 1024) held for `pq_kid`, for a hybrid
@@ -554,6 +677,7 @@ impl SharedState {
     async fn ml_kem_secret(
         &self,
         pq_kid: &str,
+        reading: Reading<'_>,
     ) -> Result<affinidi_crypto::ml_kem::MlKemPrivateKey, ATMError> {
         use affinidi_crypto::ml_kem::{MlKemPrivateKey, ParameterSet};
         let refuse = |why: &str| {
@@ -562,16 +686,191 @@ impl SharedState {
                 format!("post-quantum envelope: {why}"),
             )
         };
-        let secret = self
-            .tdk_common
-            .secrets_resolver()
-            .get_secret(pq_kid)
-            .await
-            .ok_or_else(|| refuse("no local ML-KEM secret for the recipient's PQ key"))?;
+        let Some(secret) = self.tdk_common.secrets_resolver().get_secret(pq_kid).await else {
+            let no_key = refuse("no local ML-KEM secret for the recipient's PQ key");
+            return Err(self
+                .recipient_key_not_held(&[pq_kid], reading, no_key)
+                .await);
+        };
         let set = ParameterSet::from_key_type(secret.get_key_type())
             .ok_or_else(|| refuse("the recipient's PQ key is not an ML-KEM key"))?;
         MlKemPrivateKey::from_bytes(set, secret.get_private_bytes())
             .map_err(|_| refuse("the local ML-KEM secret is unusable"))
+    }
+
+    /// The error for a message whose recipient keys `missing` are not held here,
+    /// and which none of the keys held opens.
+    ///
+    /// It is `no_key`, which no redelivery can change, unless one of `missing`
+    /// is a key of ours still to be loaded: a rotation published it and it has
+    /// not reached this process. Whoever sent the message chose the ids, so
+    /// only our own DID document says so. It is fetched for that at most once a
+    /// minute, whatever arrives, and a key counts as nobody's only when it is
+    /// missing from the document for minutes ([`Self::own_document`]).
+    ///
+    /// `missing` leaves out a key that is held: loading it changes nothing.
+    async fn recipient_key_not_held(
+        &self,
+        missing: &[&str],
+        reading: Reading<'_>,
+        no_key: ATMError,
+    ) -> ATMError {
+        let ours = |did: &str| {
+            missing
+                .iter()
+                .any(|kid| Self::base_did(kid) == Self::base_did(did))
+        };
+        let own = match reading.receiver {
+            Some(did) if ours(did) => Some(did.to_string()),
+            _ if missing.is_empty() => None,
+            _ => {
+                // Not waited for: adding a profile holds the lock while it
+                // connects, which may need this task.
+                let Ok(profiles) = self.profiles.try_read() else {
+                    return own_key_not_loaded();
+                };
+                profiles
+                    .0
+                    .values()
+                    .map(|profile| &profile.inner.did)
+                    .find(|did| ours(did))
+                    .cloned()
+            }
+        };
+        let Some(did) = own else {
+            return no_key;
+        };
+        let wanted: Vec<&str> = missing
+            .iter()
+            .copied()
+            .filter(|kid| Self::base_did(kid) == Self::base_did(&did))
+            .filter(|kid| !self.kept.is_withdrawn(&did, kid))
+            .collect();
+        if wanted.is_empty() {
+            return no_key;
+        }
+        use affinidi_did_common::{document::DocumentExt, scid::same_reference};
+        let own = match self.own_document(&did, reading.frame).await {
+            Ok(Some(own)) => own,
+            // Nothing says whose key it is. A drain leaves the message for
+            // when the key is there, and the live stream then leaves it alone
+            // too. It has never kept one itself.
+            Ok(None) if reading.receiver.is_some() || self.kept.is_kept(&did, reading.frame) => {
+                self.kept.await_keys(&did, wanted);
+                return own_key_not_loaded();
+            }
+            Ok(None) => return no_key,
+            Err(e) => return e,
+        };
+        let listed = own.doc.find_key_agreement(None);
+        let not_loaded: Vec<&str> = wanted
+            .into_iter()
+            .filter(|kid| listed.iter().any(|listed| same_reference(listed, kid)))
+            .collect();
+        if self.nothing_to_load(&did, reading.frame, &own, not_loaded.is_empty()) {
+            return no_key;
+        }
+        self.kept.await_keys(&did, not_loaded);
+        own_key_not_loaded()
+    }
+
+    /// Whether it is proven that no key still to be loaded opens the message
+    /// `frame`, given whether `own` lists `none`.
+    pub(crate) fn nothing_to_load(
+        &self,
+        did: &str,
+        frame: &str,
+        own: &OwnDocument,
+        none: bool,
+    ) -> bool {
+        if !none {
+            self.own_refreshes.listed(frame);
+            return false;
+        }
+        match own.evidence {
+            Evidence::Fixed => true,
+            Evidence::Fetched => self
+                .own_refreshes
+                .absent(did, frame, self.age_of_a_fetch(did)),
+            Evidence::Old => false,
+        }
+    }
+
+    /// Our own DID's document, as evidence of which keys are ours, for the
+    /// message `frame` that none of the held keys opens.
+    ///
+    /// `None` when the document proves nothing: one served without a history
+    /// or a key that signs it (`did:web`) is whatever its host answers. An
+    /// error, which keeps the message, when it cannot be fetched: whatever the
+    /// reason (a log cut short, a replica behind the version held here), that
+    /// says nothing about our keys.
+    pub(crate) async fn own_document(
+        &self,
+        did: &str,
+        frame: &str,
+    ) -> Result<Option<OwnDocument>, ATMError> {
+        use crate::messages::sender_refresh::Decision;
+        use affinidi_did_resolver_cache_sdk::DIDMethod;
+
+        let resolver = self.tdk_common.did_resolver();
+        let failed = |e| {
+            debug!(did, "couldn't fetch our own DID document: {e}");
+            own_key_not_loaded()
+        };
+        let response = resolver.resolve(did).await.map_err(failed)?;
+        let as_evidence = |doc, evidence| Ok(Some(OwnDocument { doc, evidence }));
+        if !response.method.is_mutable() {
+            return as_evidence(response.doc, Evidence::Fixed);
+        }
+        // The resolver has no name of its own for did:webs.
+        if !matches!(response.method, DIDMethod::WEBVH | DIDMethod::SCID)
+            && !did.starts_with("did:webs:")
+        {
+            return Ok(None);
+        }
+        let now = std::time::Instant::now();
+        let doc = match self.own_refreshes.decide(did, frame, now, now) {
+            Decision::Settled => return as_evidence(response.doc, Evidence::Fetched),
+            Decision::Wait => return as_evidence(response.doc, Evidence::Old),
+            // Not from the cache: it was fetched for this message just now.
+            Decision::Fetch if !response.cache_hit => response.doc,
+            Decision::Fetch => resolver.refresh(did).await.map_err(failed)?.doc,
+        };
+        let evidence = if self
+            .own_refreshes
+            .finished(did, frame, self.age_of_a_fetch(did))
+        {
+            Evidence::Fetched
+        } else {
+            Evidence::Old
+        };
+        as_evidence(doc, evidence)
+    }
+
+    /// Whether a key that `did`'s kept messages are sealed to has been loaded
+    /// since: announce it.
+    pub(crate) async fn look_for_awaited_keys(&self, did: &str) {
+        let awaited = self.kept.awaited_keys(did);
+        if awaited.is_empty() {
+            return;
+        }
+        let found = self
+            .tdk_common
+            .secrets_resolver()
+            .find_secrets(&awaited)
+            .await;
+        if !found.is_empty() {
+            self.kept.keys_loaded(did);
+        }
+    }
+
+    /// How old a document of `did` just fetched may be.
+    fn age_of_a_fetch(&self, did: &str) -> std::time::Duration {
+        if self.tdk_common.did_resolver().answered_by_cache_server(did) {
+            crate::messages::sender_refresh::SERVER_CACHE_AGE
+        } else {
+            std::time::Duration::ZERO
+        }
     }
 
     /// Resolve the key-agreement public key an authcrypt `skid` names.
@@ -588,16 +887,25 @@ impl SharedState {
     /// frame may unpack once the resolver recovers, so it is returned as a
     /// [`ATMError::DIDError`], which every inbound path treats as transient
     /// ([`ATMError::is_transient_unpack_failure`]).
+    ///
+    /// The flag says whether the document came from a cache, so that a fresh
+    /// fetch may answer differently ([`Self::refresh_sender_document`]).
     async fn resolve_sender_key_agreement(
         &self,
         skid: &str,
         budget: &mut usize,
-    ) -> Result<Option<affinidi_crypto::jose::key_agreement::PublicKeyAgreement>, ATMError> {
+    ) -> Result<
+        (
+            Option<affinidi_crypto::jose::key_agreement::PublicKeyAgreement>,
+            bool,
+        ),
+        ATMError,
+    > {
         let Some((sender_did, fragment)) = skid.split_once('#') else {
-            return Ok(None);
+            return Ok((None, false));
         };
         if sender_did.is_empty() || fragment.is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
 
         // Charge the per-message resolution budget before the (networked for
@@ -605,7 +913,7 @@ impl SharedState {
         // key": the authcrypt decrypt below then fails cleanly, without issuing
         // the outbound fetch.
         if *budget == 0 {
-            return Ok(None);
+            return Ok((None, false));
         }
         *budget -= 1;
 
@@ -621,8 +929,9 @@ impl SharedState {
             }
             // A fact about the DID (unsupported method, malformed, refused by
             // host policy, an invalid document): no sender key, now or later.
-            Err(_) => return Ok(None),
+            Err(_) => return Ok((None, false)),
         };
+        let cached = self.may_be_stale(sender_did, &sender_doc);
 
         use affinidi_did_common::{
             document::DocumentExt, scid::same_reference,
@@ -647,7 +956,7 @@ impl SharedState {
             _ => None,
         });
         let Some(vm) = vm else {
-            return Ok(None);
+            return Ok((None, cached));
         };
 
         // Single source of truth for verification-material parsing lives
@@ -655,15 +964,90 @@ impl SharedState {
         // `(multicodec, bytes)` onto a key-agreement key here.
         use affinidi_crypto::jose::key_agreement::{Curve, PublicKeyAgreement};
         let Ok((codec, key_bytes)) = vm.decode_public_key() else {
-            return Ok(None);
+            return Ok((None, cached));
         };
         let curve = match codec {
             affinidi_encoding::X25519_PUB => Curve::X25519,
             affinidi_encoding::P256_PUB => Curve::P256,
             affinidi_encoding::SECP256K1_PUB => Curve::K256,
-            _ => return Ok(None),
+            _ => return Ok((None, cached)),
         };
-        Ok(PublicKeyAgreement::from_raw_bytes(curve, &key_bytes).ok())
+        Ok((
+            PublicKeyAgreement::from_raw_bytes(curve, &key_bytes).ok(),
+            cached,
+        ))
+    }
+
+    /// Whether `response` may be an old copy of the document `did` has now.
+    pub(crate) fn may_be_stale(
+        &self,
+        did: &str,
+        response: &affinidi_did_resolver_cache_sdk::ResolveResponse,
+    ) -> bool {
+        response.method.is_mutable()
+            && (response.cache_hit || self.tdk_common.did_resolver().answered_by_cache_server(did))
+    }
+
+    /// Fetch the document of `did`, the sender a message (`frame`, its id)
+    /// names, again, because the message did not check out against the cached
+    /// copy. `Some` when it was fetched, and the message is worth one more
+    /// try; `None` when the failure stands.
+    ///
+    /// `did` is only what the message says, so the fetches are limited
+    /// ([`crate::messages::sender_refresh`]). When none is allowed now the
+    /// message can be neither read nor given up, which is
+    /// [`ATMError::KeyNotAvailable`]; when the resolver cannot reach what it
+    /// needs, [`ATMError::DIDError`]. Both leave it queued.
+    async fn refresh_sender_document(
+        &self,
+        did: &str,
+        frame: &str,
+        budget: &mut usize,
+    ) -> Result<Option<RefreshedSender>, ATMError> {
+        use crate::messages::sender_refresh::Decision;
+
+        // The fetch and the read of its result.
+        if *budget < 2 {
+            return Ok(None);
+        }
+        let now = std::time::Instant::now();
+        match self.sender_refreshes.decide(did, frame, now, now) {
+            Decision::Settled => return Ok(None),
+            Decision::Wait => return Err(sender_key_not_known()),
+            Decision::Fetch => {}
+        }
+        *budget -= 1;
+        self.fetch_sender_document(did, frame).await
+    }
+
+    /// Record that `did`'s document was just fetched, for the message `frame`;
+    /// whether that settles it.
+    pub(crate) fn note_sender_fetched(&self, did: &str, frame: &str) -> bool {
+        self.sender_refreshes
+            .finished(did, frame, self.age_of_a_fetch(did))
+    }
+
+    /// The fetch [`Decision::Fetch`](crate::messages::sender_refresh::Decision)
+    /// allowed: whether the document is there to check the message against.
+    pub(crate) async fn fetch_sender_document(
+        &self,
+        did: &str,
+        frame: &str,
+    ) -> Result<Option<RefreshedSender>, ATMError> {
+        match self.tdk_common.did_resolver().refresh(did).await {
+            Ok(_) => Ok(Some(RefreshedSender {
+                settles: self.note_sender_fetched(did, frame),
+            })),
+            Err(e) if resolution_may_recover(&e) => Err(ATMError::DIDError(format!(
+                "couldn't fetch the sender's DID document again: {e}"
+            ))),
+            // The document held resolved once, so this says nothing about the
+            // key: a log cut short, or a replica behind the version held.
+            Err(e) => {
+                debug!(did, "couldn't fetch the sender's DID document again: {e}");
+                Err(sender_key_not_known())
+            }
+        }
     }
 
     /// Verify signatures on a JWS layer, resolving each signer's key (Ed25519 /
@@ -713,12 +1097,11 @@ impl SharedState {
     async fn verify_all_signatures(
         &self,
         jws_str: &str,
+        frame: &str,
         policy: &UnpackPolicy,
         budget: &mut usize,
     ) -> Result<(String, Vec<String>, Vec<String>), ATMError> {
-        use affinidi_messaging_didcomm::jws::verify::{
-            JwsLimits, parse_jws_any_with_limits, verify_parsed_signature,
-        };
+        use affinidi_messaging_didcomm::jws::verify::{JwsLimits, parse_jws_any_with_limits};
 
         // Parsed at any signature length so an ML-DSA signature survives
         // to verification. Every other `alg` must still carry a 64-byte
@@ -841,72 +1224,73 @@ impl SharedState {
             // Charge the per-message resolution budget before resolving the
             // signer DID (a networked fetch for `did:web`).
             charge_resolution(budget)?;
-            let key = match self.resolve_verify_key(&kid).await {
-                Ok(key) => key,
-                Err(why) => {
-                    if tolerate {
-                        warn!(
-                            kid = ?kid,
-                            reason = ?why,
-                            "tolerating a signature whose verification key could not be \
-                             produced (allow_invalid_signatures is enabled); it is recorded \
-                             in UnpackMetadata::unverified_signers and MUST NOT be treated \
-                             as a valid co-signature"
-                        );
-                        unverified.push(kid);
-                        continue;
+            let (mut outcome, cached) = self.verify_signature(sig, &kid).await;
+            // The signer may have rotated since its document was cached: one
+            // more try, against its latest document.
+            if cached && outcome.as_ref().is_err_and(SignatureFailure::is_final) {
+                let refreshed = self
+                    .refresh_sender_document(did_of(&kid), frame, budget)
+                    .await;
+                let settled = match refreshed {
+                    Ok(None) => Ok(()),
+                    Ok(Some(refreshed)) => {
+                        charge_resolution(budget)?;
+                        outcome = self.verify_signature(sig, &kid).await.0;
+                        match &outcome {
+                            Err(failure) if failure.is_final() => refreshed.settle(),
+                            _ => Ok(()),
+                        }
                     }
-                    return match why {
-                        // The DID may resolve later, so keep this retryable
-                        // on every inbound path: a `DIDError` is transient
-                        // ([`ATMError::is_transient_unpack_failure`]), where a
-                        // `DidcommError` is deleted at once on the live stream.
-                        KeyResolutionError::Unresolvable => Err(ATMError::DIDError(format!(
-                            "couldn't verify JWS: could not resolve the signer DID for '{kid}'"
-                        ))),
-                        // Resolved, but no key this build can verify with. This
-                        // fails identically forever, so classify it as
-                        // deterministic or the pickup drain will re-queue it
-                        // every cycle.
-                        KeyResolutionError::Unusable => Err(ATMError::VerificationFailed(format!(
-                            "signer '{kid}': no verification key usable by this build (no such key \
-                             under the document's authentication, undecodable key material, or an unsupported \
-                             curve such as P-384/P-521)"
-                        ))),
-                    };
+                    Err(e) => Err(e),
+                };
+                // Of a co-signature that may be tolerated, not knowing yet is
+                // one more reason it is unverified. The sender's own is not
+                // given up while it may still verify.
+                let from_sender = payload_from
+                    .as_deref()
+                    .is_some_and(|from| Self::base_did(&kid) == Self::base_did(from));
+                if let Err(e) = settled
+                    && (!tolerate || from_sender)
+                {
+                    return Err(e);
                 }
-            };
-            let outcome = match &key {
-                SignerKeyMaterial::Classical(key) => sig
-                    .to_classical()
-                    .and_then(|sig| verify_parsed_signature(&sig, key)),
-                #[cfg(feature = "post-quantum")]
-                // The set is the resolved key's; a header `alg` naming another
-                // set is refused by `verify_ml_dsa_signature`.
-                SignerKeyMaterial::MlDsa(set, public) => {
-                    affinidi_messaging_didcomm::jws::verify::verify_ml_dsa_signature(
-                        sig, *set, public,
-                    )
-                }
-            };
+            }
             match outcome {
                 Ok(()) => verified.push(kid),
-                Err(e) => {
-                    // A verification failure (bad signature or alg/key mismatch)
-                    // is *deterministic* — the pickup drain purges it (distinct
-                    // `VerificationFailed` variant) rather than re-queuing.
-                    if tolerate {
-                        warn!(
-                            kid = ?kid,
-                            error = %e,
-                            "tolerating a signature that FAILED cryptographic verification \
-                             (allow_invalid_signatures is enabled); it is recorded in \
-                             UnpackMetadata::unverified_signers and MUST NOT be treated as \
-                             a valid co-signature"
-                        );
-                        unverified.push(kid);
-                        continue;
-                    }
+                Err(why) if tolerate => {
+                    warn!(
+                        kid = ?kid,
+                        reason = ?why,
+                        "tolerating a signature that could not be verified \
+                         (allow_invalid_signatures is enabled); it is recorded in \
+                         UnpackMetadata::unverified_signers and MUST NOT be treated as a valid \
+                         co-signature"
+                    );
+                    unverified.push(kid);
+                }
+                // The DID may resolve later, so keep this retryable on every
+                // inbound path: a `DIDError` is transient
+                // ([`ATMError::is_transient_unpack_failure`]), where a
+                // `DidcommError` is deleted at once on the live stream.
+                Err(SignatureFailure::Key(KeyResolutionError::Unresolvable)) => {
+                    return Err(ATMError::DIDError(format!(
+                        "couldn't verify JWS: could not resolve the signer DID for '{kid}'"
+                    )));
+                }
+                // Resolved, but no key this build can verify with. This fails
+                // identically forever, so classify it as deterministic or the
+                // pickup drain will re-queue it every cycle.
+                Err(SignatureFailure::Key(KeyResolutionError::Unusable)) => {
+                    return Err(ATMError::VerificationFailed(format!(
+                        "signer '{kid}': no verification key usable by this build (no such key \
+                         under the document's authentication, undecodable key material, or an \
+                         unsupported curve such as P-384/P-521)"
+                    )));
+                }
+                // A verification failure (bad signature or alg/key mismatch) is
+                // *deterministic* — the pickup drain purges it (distinct
+                // `VerificationFailed` variant) rather than re-queuing.
+                Err(SignatureFailure::Invalid(e)) => {
                     return Err(ATMError::VerificationFailed(format!("signer '{kid}': {e}")));
                 }
             }
@@ -917,6 +1301,38 @@ impl SharedState {
         })?;
 
         Ok((payload, verified, unverified))
+    }
+
+    /// Verify `sig` with the key its signer `kid` names. The flag says whether
+    /// the signer's document came from a cache, so that a fresh fetch may
+    /// answer differently ([`Self::refresh_sender_document`]).
+    async fn verify_signature(
+        &self,
+        sig: &affinidi_messaging_didcomm::jws::verify::AnyParsedSignature,
+        kid: &str,
+    ) -> (Result<(), SignatureFailure>, bool) {
+        use affinidi_messaging_didcomm::jws::verify::verify_parsed_signature;
+
+        let (key, cached) = self.resolve_verify_key(kid).await;
+        let key = match key {
+            Ok(key) => key,
+            Err(why) => return (Err(SignatureFailure::Key(why)), cached),
+        };
+        let outcome = match &key {
+            SignerKeyMaterial::Classical(key) => sig
+                .to_classical()
+                .and_then(|sig| verify_parsed_signature(&sig, key)),
+            #[cfg(feature = "post-quantum")]
+            // The set is the resolved key's; a header `alg` naming another
+            // set is refused by `verify_ml_dsa_signature`.
+            SignerKeyMaterial::MlDsa(set, public) => {
+                affinidi_messaging_didcomm::jws::verify::verify_ml_dsa_signature(sig, *set, public)
+            }
+        };
+        (
+            outcome.map_err(|e| SignatureFailure::Invalid(e.to_string())),
+            cached,
+        )
     }
 
     /// Resolve a signer's public verification key for a `kid` by resolving its
@@ -932,27 +1348,34 @@ impl SharedState {
     /// (the key exists but this build cannot handle its curve, e.g. P-384). The
     /// two need opposite retry behaviour: re-queuing a deterministic failure
     /// poison-loops the pickup drain forever.
-    async fn resolve_verify_key(&self, kid: &str) -> Result<SignerKeyMaterial, KeyResolutionError> {
+    ///
+    /// The flag says whether the document came from a cache.
+    async fn resolve_verify_key(
+        &self,
+        kid: &str,
+    ) -> (Result<SignerKeyMaterial, KeyResolutionError>, bool) {
+        let did = kid.split('#').next().unwrap_or(kid);
+        // The DID itself did not resolve — network / registry / cache. Retrying
+        // later may succeed, so this is the *transient* arm.
+        match self.tdk_common.did_resolver().resolve(did).await {
+            Ok(response) => (
+                Self::verify_key_in(&response.doc, kid),
+                self.may_be_stale(did, &response),
+            ),
+            Err(e) if resolution_may_recover(&e) => (Err(KeyResolutionError::Unresolvable), false),
+            Err(_) => (Err(KeyResolutionError::Unusable), false),
+        }
+    }
+
+    /// The verification key `doc` lists under `authentication` for `kid`.
+    fn verify_key_in(
+        doc: &affinidi_did_common::Document,
+        kid: &str,
+    ) -> Result<SignerKeyMaterial, KeyResolutionError> {
         use affinidi_did_common::{
             document::DocumentExt, verification_method::VerificationRelationship,
         };
         use affinidi_messaging_didcomm::jws::verify::VerifyKey;
-
-        let did = kid.split('#').next().unwrap_or(kid);
-        // The DID itself did not resolve — network / registry / cache. Retrying
-        // later may succeed, so this is the *transient* arm.
-        let doc = self
-            .tdk_common
-            .did_resolver()
-            .resolve(did)
-            .await
-            .map_err(|e| {
-                if resolution_may_recover(&e) {
-                    KeyResolutionError::Unresolvable
-                } else {
-                    KeyResolutionError::Unusable
-                }
-            })?;
 
         // Fragment-qualified kid → that exact key; bare DID → first
         // authentication key.
@@ -960,7 +1383,7 @@ impl SharedState {
         let lookup_kid: &str = if kid.contains('#') {
             kid
         } else {
-            let auth = doc.doc.find_authentication(None);
+            let auth = doc.find_authentication(None);
             lookup_owned = auth
                 .first()
                 .ok_or(KeyResolutionError::Unusable)?
@@ -972,7 +1395,6 @@ impl SharedState {
         // property of *this* document and this build, so it fails identically on
         // every retry — the deterministic arm.
         let vm = doc
-            .doc
             .authentication
             .iter()
             .find_map(|a| match a {
@@ -984,7 +1406,7 @@ impl SharedState {
                 VerificationRelationship::Reference(id)
                     if affinidi_did_common::scid::same_reference(id.as_str(), lookup_kid) =>
                 {
-                    doc.doc.get_verification_method(lookup_kid)
+                    doc.get_verification_method(lookup_kid)
                 }
                 _ => None,
             })

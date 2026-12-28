@@ -398,7 +398,9 @@ mod resolver_impl {
     use std::pin::Pin;
 
     use affinidi_did_common::{DID, DIDMethod};
-    use affinidi_did_resolver_traits::{AsyncResolver, Resolution, ResolverError};
+    use affinidi_did_resolver_traits::{
+        AsyncResolver, Resolution, ResolverError, VersionedResolution,
+    };
 
     use super::WebsResolver;
     use crate::{DidWebs, DidWebsError};
@@ -428,6 +430,18 @@ mod resolver_impl {
             did: &'a DID,
         ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
             Box::pin(async move {
+                let resolution = self.resolve_versioned(did).await?;
+                Some(resolution.map(|(document, _)| document))
+            })
+        }
+
+        /// The version is the sequence number of the last key event the
+        /// document reflects.
+        fn resolve_versioned<'a>(
+            &'a self,
+            did: &'a DID,
+        ) -> Pin<Box<dyn Future<Output = VersionedResolution> + Send + 'a>> {
+            Box::pin(async move {
                 if !matches!(did.method_ref(), DIDMethod::Webs { .. }) {
                     return None;
                 }
@@ -437,7 +451,10 @@ mod resolver_impl {
                 };
                 Some(
                     resolution
-                        .and_then(super::Resolution::into_document)
+                        .and_then(|resolution| {
+                            let version = resolution.metadata.version_id;
+                            Ok((resolution.into_document()?, Some(version)))
+                        })
                         .map_err(resolver_error),
                 )
             })

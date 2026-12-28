@@ -10,12 +10,18 @@ impl DIDCacheClient {
     /// Resolvers for the method are tried front-to-back. Each returns `None` if
     /// it declines, `Some(Ok(doc))` on success, or `Some(Err(e))` on failure.
     /// The first resolver that returns `Some` wins.
-    pub(crate) async fn local_resolve(&self, did: &DID) -> Result<Document, DIDCacheError> {
+    ///
+    /// The number beside the document is its version, for a method whose
+    /// resolver gives one.
+    pub(crate) async fn local_resolve_versioned(
+        &self,
+        did: &DID,
+    ) -> Result<(Document, Option<u64>), DIDCacheError> {
         let method_name: MethodName = MethodName::from(&did.method());
 
         if let Some(chain) = self.resolvers.get(&method_name) {
             for resolver in chain.iter() {
-                if let Some(result) = resolver.resolve(did).await {
+                if let Some(result) = resolver.resolve_versioned(did).await {
                     return result.map_err(|e| match e {
                         ResolverError::NetworkFetch(fetch) => DIDCacheError::NetworkFetch(fetch),
                         other => DIDCacheError::DIDError(other.to_string()),
@@ -49,6 +55,11 @@ impl DIDCacheClient {
                 "no resolver registered for DID method '{method_name}'"
             ))),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn local_resolve(&self, did: &DID) -> Result<Document, DIDCacheError> {
+        self.local_resolve_versioned(did).await.map(|(doc, _)| doc)
     }
 }
 

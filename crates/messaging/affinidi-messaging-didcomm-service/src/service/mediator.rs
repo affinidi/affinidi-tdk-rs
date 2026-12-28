@@ -114,6 +114,9 @@ struct BatchOutcome {
 impl OfflineSync {
     pub(crate) async fn run(&self, shutdown: &CancellationToken) {
         let profile_alias = self.profile.inner.alias.clone();
+        // Messages left queued for want of a key are fetched again as soon as
+        // it is loaded.
+        let mut readable = self.atm.kept_messages_readable(&self.profile);
         loop {
             // Drain the offline/queued backlog at the TOP of the loop, so it runs
             // immediately on connect rather than only after the first interval.
@@ -145,6 +148,7 @@ impl OfflineSync {
                     debug!(profile = %profile_alias, "Offline sync task shutting down");
                     break;
                 }
+                Ok(()) = readable.changed() => {}
                 _ = tokio::time::sleep(Duration::from_secs(next_delay_secs)) => {}
             }
         }

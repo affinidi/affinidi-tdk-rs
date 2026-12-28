@@ -11,18 +11,23 @@
 //!   hold ends;
 //! - a key is held before the update that publishes it (staged).
 //!
+//! And the other side of a rotation: a receiver holding the sender's document
+//! from before it reads what the sender's new keys made, over TSP and DIDComm.
+//!
 //! Each party is a did:webvh served on loopback, so a rotation can publish a
 //! second log entry.
 #![cfg(all(feature = "tsp", feature = "post-quantum"))]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use affinidi_did_resolver_cache_sdk::{
     DIDCacheClient, config::DIDCacheConfigBuilder, network_resolvers::HostPolicy,
 };
 use affinidi_messaging_sdk::ATM;
-use affinidi_messaging_sdk::config::ATMConfig;
+use affinidi_messaging_sdk::config::{ATMConfig, UnpackPolicy};
 use affinidi_messaging_sdk::errors::ATMError;
+use affinidi_messaging_sdk::messages::wrapping::MessageWrappingType;
 use affinidi_messaging_sdk::profiles::ATMProfile;
 use affinidi_secrets_resolver::SecretsResolver;
 use affinidi_secrets_resolver::secrets::Secret;
@@ -42,8 +47,9 @@ const MEDIATOR: &str = "did:key:z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv
 
 /// Serves the current `body` as `did.jsonl` to every request on a loopback
 /// port, so a test can publish a new log entry by replacing it.
-async fn serve(listener: TcpListener, body: Arc<Mutex<String>>) {
+async fn serve(listener: TcpListener, body: Arc<Mutex<String>>, fetches: Arc<AtomicUsize>) {
     while let Ok((mut stream, _)) = listener.accept().await {
+        fetches.fetch_add(1, Ordering::SeqCst);
         let body = body.lock().unwrap().clone();
         tokio::spawn(async move {
             let mut request = [0u8; 4096];
@@ -91,6 +97,8 @@ struct Party {
     state: DIDWebVHState,
     update_key: Secret,
     body: Arc<Mutex<String>>,
+    /// Requests its DID's host has served.
+    fetches: Arc<AtomicUsize>,
 }
 
 /// The DID document `id` publishes for `listed`.
@@ -174,7 +182,8 @@ async fn party(layout: Layout) -> Party {
         .await
         .unwrap();
     let body = Arc::new(Mutex::new(jsonl(&state)));
-    tokio::spawn(serve(listener, body.clone()));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(serve(listener, body.clone(), fetches.clone()));
 
     let did = state.log_entries()[0].log_entry.get_did_document().unwrap()["id"]
         .as_str()
@@ -204,6 +213,13 @@ async fn party(layout: Layout) -> Party {
     // relationship gate.
     let config = ATMConfig::builder()
         .with_tsp_relationship_gating(false)
+        .with_unpack_policy(UnpackPolicy {
+            expected: vec![
+                MessageWrappingType::AuthcryptPlaintext,
+                MessageWrappingType::SignedPlaintext,
+            ],
+            ..Default::default()
+        })
         .build()
         .unwrap();
     let atm = ATM::new(config, tdk).await.unwrap();
@@ -225,6 +241,7 @@ async fn party(layout: Layout) -> Party {
         state,
         update_key,
         body,
+        fetches,
     }
 }
 
@@ -721,4 +738,404 @@ async fn a_dead_secrets_resolver_fails_the_receive() {
         }
         other => panic!("expected a SecretsError, got {other:?}"),
     }
+}
+
+// ─── the sender rotated ──────────────────────────────────────────────────
+
+/// A sender that rotates `key-ed` and `key-x` to `key-ed2` and `key-x2`.
+const ROTATING: Layout = Layout {
+    listed: &[("key-ed", Kind::Ed25519), ("key-x", Kind::X25519)],
+    held_only: &[("key-ed2", Kind::Ed25519), ("key-x2", Kind::X25519)],
+    encryption_key: None,
+};
+
+const PLAIN: Layout = Layout {
+    listed: &[("key-ed", Kind::Ed25519), ("key-x", Kind::X25519)],
+    held_only: &[],
+    encryption_key: None,
+};
+
+fn didcomm(from: &Party, to: &Party) -> affinidi_messaging_didcomm::Message {
+    affinidi_messaging_didcomm::Message::build(
+        uuid::Uuid::new_v4().to_string(),
+        "https://example.com/test/1.0/ping".to_string(),
+        json!({}),
+    )
+    .from(from.did.clone())
+    .to(to.did.clone())
+    .finalize()
+}
+
+/// An authcrypt message from `from`'s X25519 `key`, naming `skid`.
+fn authcrypt(from: &Party, key: &str, skid: &str, to: &Party) -> String {
+    use affinidi_crypto::jose::key_agreement::{Curve, PrivateKeyAgreement, PublicKeyAgreement};
+    let private = PrivateKeyAgreement::from_raw_bytes(Curve::X25519, &from.private(key)).unwrap();
+    let public = PublicKeyAgreement::from_raw_bytes(Curve::X25519, &to.public_32("key-x")).unwrap();
+    affinidi_messaging_didcomm::jwe::encrypt::authcrypt(
+        serde_json::to_string(&didcomm(from, to))
+            .unwrap()
+            .as_bytes(),
+        &format!("{}#{skid}", from.did),
+        &private,
+        &[(format!("{}#key-x", to.did).as_str(), &public)],
+    )
+    .unwrap()
+}
+
+fn signed(from: &Party, key: &str, to: &Party) -> String {
+    affinidi_messaging_didcomm::message::pack::pack_signed(
+        &didcomm(from, to),
+        &format!("{}#{key}", from.did),
+        &from.private(key),
+    )
+    .unwrap()
+}
+
+/// A TSP message signed with `from`'s Ed25519 `key`.
+fn tsp(from: &Party, key: &str, to: &Party) -> Vec<u8> {
+    direct::pack(
+        b"after the rotation",
+        MessageType::Direct,
+        &from.did,
+        &to.did,
+        &from.private(key),
+        &to.public_32("key-x"),
+    )
+    .unwrap()
+    .bytes
+}
+
+fn fetched(party: &Party) -> usize {
+    party.fetches.load(Ordering::SeqCst)
+}
+
+/// The receiver cached the sender's document before the sender rotated. The
+/// first message made with a new key has the document fetched once more and is
+/// read, over each protocol.
+#[tokio::test]
+async fn a_message_from_a_rotated_senders_new_key_is_read() {
+    for protocol in ["authcrypt", "signed", "tsp"] {
+        let mut sender = party(ROTATING).await;
+        let receiver = party(PLAIN).await;
+        let read = |ed: &'static str, x: &'static str, sender: &Party| {
+            let (jwe, jws, wire) = (
+                authcrypt(sender, x, x, &receiver),
+                signed(sender, ed, &receiver),
+                tsp(sender, ed, &receiver),
+            );
+            let receiver = &receiver;
+            async move {
+                match protocol {
+                    "authcrypt" => receiver.atm.unpack(&jwe).await.map(|_| ()),
+                    "signed" => receiver.atm.unpack(&jws).await.map(|_| ()),
+                    _ => receiver.open(&wire).await.map(|_| ()),
+                }
+            }
+        };
+        read("key-ed", "key-x", &sender).await.expect("before");
+        let before = fetched(&sender);
+
+        sender.publish(&["key-ed2", "key-x2"], None).await;
+        read("key-ed2", "key-x2", &sender)
+            .await
+            .unwrap_or_else(|e| panic!("{protocol}: {e}"));
+        assert_eq!(fetched(&sender), before + 1, "{protocol}: fetched once");
+        read("key-ed2", "key-x2", &sender)
+            .await
+            .expect("cached now");
+        assert_eq!(fetched(&sender), before + 1, "{protocol}: and not again");
+    }
+}
+
+/// As above, where the new key took the old one's id.
+#[tokio::test]
+async fn a_key_replaced_under_its_id_is_read_after_a_fresh_fetch() {
+    let mut sender = party(ROTATING).await;
+    let receiver = party(PLAIN).await;
+    let jwe = authcrypt(&sender, "key-x", "key-x", &receiver);
+    receiver.atm.unpack(&jwe).await.expect("before");
+
+    // Swap the two keys' material, so `#key-x` now names the new key.
+    let new = sender.key("key-x2").clone();
+    for (fragment, _, secret) in &mut sender.keys {
+        if *fragment == "key-x" {
+            let id = secret.id.clone();
+            *secret = new.clone();
+            secret.id = id;
+        }
+    }
+    sender.publish(&["key-ed", "key-x"], None).await;
+    let jwe = authcrypt(&sender, "key-x", "key-x", &receiver);
+    receiver.atm.unpack(&jwe).await.expect("after");
+}
+
+/// Noise naming a real sender costs one fetch, and is refused for good on its
+/// result. More of it is kept, without a fetch, since the sender may have
+/// rotated in the meantime.
+#[tokio::test]
+async fn noise_naming_a_sender_causes_one_fetch() {
+    let sender = party(ROTATING).await;
+    let receiver = party(PLAIN).await;
+    receiver
+        .atm
+        .unpack(&authcrypt(&sender, "key-x", "key-x", &receiver))
+        .await
+        .expect("a genuine message");
+    let before = fetched(&sender);
+
+    let noise = authcrypt(&sender, "key-x2", "key-x2", &receiver);
+    let err = receiver.atm.unpack(&noise).await.expect_err("unlisted");
+    assert!(matches!(err, ATMError::DidcommError(..)), "{err:?}");
+    assert_eq!(fetched(&sender), before + 1);
+    let err = receiver.atm.unpack(&noise).await.expect_err("unlisted");
+    assert!(err.is_transient_unpack_failure(), "{err:?}");
+
+    for n in 0..20 {
+        let err = match n % 3 {
+            0 => receiver
+                .atm
+                .unpack(&authcrypt(&sender, "key-x2", "key-9", &receiver))
+                .await
+                .map(|_| ()),
+            1 => receiver
+                .atm
+                .unpack(&signed(&sender, "key-ed2", &receiver))
+                .await
+                .map(|_| ()),
+            _ => receiver
+                .open(&tsp(&sender, "key-ed2", &receiver))
+                .await
+                .map(|_| ()),
+        }
+        .expect_err("noise");
+        assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{n}: {err:?}");
+        assert!(err.is_transient_unpack_failure());
+    }
+    assert_eq!(fetched(&sender), before + 1, "no further fetch");
+}
+
+/// The first message a peer ever gets from a sender has its document fetched
+/// for it, so a failure stands without another fetch.
+#[tokio::test]
+async fn a_document_just_fetched_is_not_fetched_again() {
+    let sender = party(ROTATING).await;
+    let receiver = party(PLAIN).await;
+    let err = receiver
+        .open(&tsp(&sender, "key-ed2", &receiver))
+        .await
+        .expect_err("signed by an unlisted key");
+    assert!(matches!(err, ATMError::MsgReceiveError(_)), "{err:?}");
+    assert_eq!(fetched(&sender), 1);
+}
+
+// ─── our own key is not loaded yet ───────────────────────────────────────
+
+/// The receiver published a new key that this process has not loaded. What is
+/// sealed to it is kept, and read once the key is there; its document is
+/// fetched once to tell, and shows that a made-up key is nobody's.
+#[tokio::test]
+async fn a_message_to_our_new_key_waits_for_the_key() {
+    let sender = party(PLAIN).await;
+    let mut receiver = party(ROTATING).await;
+    receiver
+        .atm
+        .unpack(&authcrypt(&sender, "key-x", "key-x", &receiver))
+        .await
+        .expect("before");
+    let secrets = receiver.atm.get_tdk().secrets_resolver().clone();
+    let new = receiver.key("key-x2").clone();
+    secrets.remove_secret(&new.id).await;
+    receiver.publish(&["key-ed", "key-x", "key-x2"], None).await;
+    let before = fetched(&receiver);
+
+    let to_new = {
+        use affinidi_crypto::jose::key_agreement::{
+            Curve, PrivateKeyAgreement, PublicKeyAgreement,
+        };
+        let private =
+            PrivateKeyAgreement::from_raw_bytes(Curve::X25519, &sender.private("key-x")).unwrap();
+        let public =
+            PublicKeyAgreement::from_raw_bytes(Curve::X25519, new.get_public_bytes()).unwrap();
+        move |kid: &str, sender: &Party, receiver: &Party| {
+            affinidi_messaging_didcomm::jwe::encrypt::authcrypt(
+                serde_json::to_string(&didcomm(sender, receiver))
+                    .unwrap()
+                    .as_bytes(),
+                &format!("{}#key-x", sender.did),
+                &private,
+                &[(format!("{}#{kid}", receiver.did).as_str(), &public)],
+            )
+            .unwrap()
+        }
+    };
+    let jwe = to_new("key-x2", &sender, &receiver);
+    let err = receiver.atm.unpack(&jwe).await.expect_err("not loaded");
+    assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{err:?}");
+    assert_eq!(fetched(&receiver), before + 1);
+
+    // Made-up ids cause no further fetch, and are kept until one is due.
+    for n in 0..5 {
+        let noise = to_new(&format!("made-up-{n}"), &sender, &receiver);
+        let err = receiver.atm.unpack(&noise).await.expect_err("no such key");
+        assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{err:?}");
+    }
+    assert_eq!(fetched(&receiver), before + 1);
+
+    let wire = sealed_to_x25519(&sender, &receiver, "key-x2", b"over TSP");
+    let err = receiver.open(&wire).await.expect_err("not loaded");
+    assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{err:?}");
+
+    secrets.insert(new).await;
+    receiver.atm.unpack(&jwe).await.expect("loaded");
+    let (payload, _) = receiver.open(&wire).await.expect("loaded");
+    assert_eq!(payload, b"over TSP");
+}
+
+/// A peer that sends any number of messages for keys of ours that do not exist,
+/// before we rotate or while a sender does, costs nobody a message: what is
+/// sealed to our new key, and what a rotated sender signs, stays queued.
+#[tokio::test]
+async fn made_up_keys_cost_no_other_message() {
+    let mut sender = party(ROTATING).await;
+    let mut receiver = party(ROTATING).await;
+    receiver
+        .atm
+        .unpack(&authcrypt(&sender, "key-x", "key-x", &receiver))
+        .await
+        .expect("before");
+    let renamed = |kid: &str, sender: &Party, receiver: &Party| {
+        let jwe = authcrypt(sender, "key-x", "key-x", receiver);
+        let mut jwe: Value = serde_json::from_str(&jwe).unwrap();
+        jwe["recipients"][0]["header"]["kid"] = format!("{}#{kid}", receiver.did).into();
+        jwe.to_string()
+    };
+    let stays = async |receiver: &Party, frame: &str| {
+        let err = receiver.atm.unpack(frame).await.expect_err("unreadable");
+        let id = sha256::digest(frame);
+        let gone = receiver
+            .atm
+            .give_up_on_frame(&receiver.profile, &id, frame, &err);
+        assert!(!gone, "{err:?}");
+    };
+    for n in 0..300 {
+        stays(
+            &receiver,
+            &renamed(&format!("made-up-{n}"), &sender, &receiver),
+        )
+        .await;
+    }
+
+    let new = receiver.key("key-x2").clone();
+    let secrets = receiver.atm.get_tdk().secrets_resolver().clone();
+    secrets.remove_secret(&new.id).await;
+    receiver.publish(&["key-ed", "key-x", "key-x2"], None).await;
+    stays(&receiver, &renamed("key-x2", &sender, &receiver)).await;
+
+    // A second rotation inside the minute in which one fetch is allowed.
+    sender.publish(&["key-ed2", "key-x2"], None).await;
+    let rotated = authcrypt(&sender, "key-x2", "key-x2", &receiver);
+    receiver.atm.unpack(&rotated).await.expect("fetched");
+    sender.publish(&["key-ed", "key-x"], None).await;
+    stays(&receiver, &authcrypt(&sender, "key-x", "key-x", &receiver)).await;
+}
+
+/// An id our document does not list is not nobody's on one look at it: the
+/// document is fetched, and the message kept. (That it is given up when the key
+/// is still missing minutes later is tested where the time can be set.)
+#[tokio::test]
+async fn a_message_to_a_key_of_ours_that_is_not_listed_is_kept_at_first() {
+    let sender = party(PLAIN).await;
+    let receiver = party(ROTATING).await;
+    let wire = {
+        let jwe = authcrypt(&sender, "key-x", "key-x", &receiver);
+        let mut jwe: Value = serde_json::from_str(&jwe).unwrap();
+        jwe["recipients"][0]["header"]["kid"] = json!(format!("{}#key-9", receiver.did));
+        jwe.to_string()
+    };
+    let err = receiver.atm.unpack(&wire).await.expect_err("no such key");
+    assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{err:?}");
+    assert_eq!(fetched(&receiver), 1);
+}
+
+/// While our new document is on its way, the host may serve half of it, or a
+/// replica the one before. Neither says that the new key is nobody's.
+#[tokio::test]
+async fn a_failed_or_stale_fetch_of_our_own_document_keeps_the_message() {
+    for cut_short in [true, false] {
+        let sender = party(PLAIN).await;
+        let mut receiver = party(ROTATING).await;
+        receiver
+            .atm
+            .unpack(&authcrypt(&sender, "key-x", "key-x", &receiver))
+            .await
+            .expect("before");
+        let new = receiver.key("key-x2").clone();
+        let secrets = receiver.atm.get_tdk().secrets_resolver().clone();
+        secrets.remove_secret(&new.id).await;
+        let old = receiver.body.lock().unwrap().clone();
+        receiver.publish(&["key-ed", "key-x", "key-x2"], None).await;
+        let jwe = {
+            use affinidi_crypto::jose::key_agreement::{
+                Curve, PrivateKeyAgreement, PublicKeyAgreement,
+            };
+            affinidi_messaging_didcomm::jwe::encrypt::authcrypt(
+                serde_json::to_string(&didcomm(&sender, &receiver))
+                    .unwrap()
+                    .as_bytes(),
+                &format!("{}#key-x", sender.did),
+                &PrivateKeyAgreement::from_raw_bytes(Curve::X25519, &sender.private("key-x"))
+                    .unwrap(),
+                &[(
+                    new.id.as_str(),
+                    &PublicKeyAgreement::from_raw_bytes(Curve::X25519, new.get_public_bytes())
+                        .unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let wire = sealed_to_x25519(&sender, &receiver, "key-x2", b"over TSP");
+        {
+            let mut body = receiver.body.lock().unwrap();
+            *body = if cut_short {
+                body[..body.len() - 40].to_string()
+            } else {
+                old
+            };
+        }
+        let err = receiver.atm.unpack(&jwe).await.expect_err("not loaded");
+        assert!(matches!(err, ATMError::KeyNotAvailable(_)), "{err:?}");
+        let err = receiver.open(&wire).await.expect_err("not loaded");
+        assert!(err.is_transient_unpack_failure(), "{err:?}");
+        secrets.insert(new).await;
+        receiver.atm.unpack(&jwe).await.expect("loaded");
+    }
+}
+
+/// A key its owner has withdrawn does not pass again because a replica still
+/// serves the log from before.
+#[tokio::test]
+async fn an_older_log_does_not_bring_a_withdrawn_key_back() {
+    let mut sender = party(ROTATING).await;
+    let receiver = party(PLAIN).await;
+    let old_log = sender.body.lock().unwrap().clone();
+    sender.publish(&["key-ed2", "key-x2"], None).await;
+    receiver
+        .atm
+        .unpack(&signed(&sender, "key-ed2", &receiver))
+        .await
+        .expect("the new key");
+    *sender.body.lock().unwrap() = old_log;
+    let resolver = receiver.atm.get_tdk().did_resolver().clone();
+    let refused = resolver.refresh(&sender.did).await.expect_err("older");
+    assert!(refused.to_string().contains("older than"), "{refused}");
+    receiver
+        .atm
+        .unpack(&signed(&sender, "key-ed", &receiver))
+        .await
+        .expect_err("withdrawn");
+    receiver
+        .atm
+        .unpack(&signed(&sender, "key-ed2", &receiver))
+        .await
+        .expect("still the new one");
 }

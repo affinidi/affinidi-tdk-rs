@@ -5,13 +5,13 @@
 use super::{
     ReceiveHealth, WebSocketResponses,
     receive_leg::{
-        CONSUMER_STALL_AFTER, ProbeStep, UnpackFailure, UnpackSightings, classify_unpack_failure,
-        consumer_stalled, frame_hint, probe_step, unpack_failure_disposition,
+        CONSUMER_STALL_AFTER, ProbeStep, UnpackFailure, classify_unpack_failure, consumer_stalled,
+        frame_hint, probe_step,
     },
     resync::{Resync, STATUS_TYPE, is_resync_signal},
     ws_cache::MessageCache,
 };
-use crate::{ATM, SharedState, errors::ATMError, profiles::ATMProfile};
+use crate::{ATM, SharedState, errors::ATMError, messages::kept::Verdict, profiles::ATMProfile};
 use affinidi_messaging_core::ConnState;
 use ahash::{HashMap, HashMapExt};
 use futures_util::{SinkExt, StreamExt};
@@ -105,6 +105,17 @@ fn new_watchdog() -> Interval {
 fn rearm_watchdog(watchdog: &mut Interval) {
     watchdog.reset();
 }
+
+/// How often the transport looks whether a key that unreadable frames wait for
+/// has been loaded, how often it tries them again regardless, and how long it
+/// spends on that at a time.
+const KEPT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const KEPT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const KEPT_RETRY_BUDGET: Duration = Duration::from_secs(5);
+
+/// How often the mediator is asked for the inbox again while frames wait there
+/// that no copy is held of. Often enough for each to be given up in its time.
+const KEPT_REDELIVERY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// What the watchdog does on a tick.
 #[derive(Debug, PartialEq, Eq)]
@@ -256,9 +267,6 @@ pub(crate) struct WebSocketTransport {
 
     /// When a consumer last took a frame.
     last_take_at: Option<tokio::time::Instant>,
-
-    /// Frames that failed to unpack transiently, counted per mediator id.
-    unpack_sightings: UnpackSightings,
 
     /// The current receive-leg health, and where it is published.
     health: ReceiveHealth,
@@ -469,7 +477,6 @@ impl WebSocketTransport {
             resync: Resync::default(),
             held_since: None,
             last_take_at: None,
-            unpack_sightings: UnpackSightings::default(),
             health: ReceiveHealth::default(),
             health_tx,
             conn_state_tx,
@@ -490,6 +497,13 @@ impl WebSocketTransport {
             // Ping the mediator every `WATCHDOG_INTERVAL` — see `new_watchdog`
             // for why ticks missed while disconnected are never replayed.
             let mut watchdog = new_watchdog();
+
+            // Frames left at the mediator because they could not be read yet.
+            let mut keys_loaded = self.shared.kept.subscribe(&self.profile.inner.did);
+            let mut kept_check = tokio::time::interval(KEPT_CHECK_INTERVAL);
+            kept_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut kept_retried_at = tokio::time::Instant::now();
+            let mut kept_redelivered_at = kept_retried_at;
 
             let mut notify_connection: Option<oneshot::Sender<Result<(), ATMError>>> = None;
 
@@ -590,6 +604,23 @@ impl WebSocketTransport {
                     // re-enables this arm, and the redelivery is still owed.
                     Some(_) = Self::conditional_refresh(resync_at), if self.web_socket.is_some() && !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
                         self.redeliver_on_resync(&atm).await;
+                    },
+                    Ok(()) = keys_loaded.changed(), if !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
+                        self.retry_kept(&atm).await;
+                        self.owe_kept_redelivery();
+                        kept_redelivered_at = tokio::time::Instant::now();
+                    },
+                    _ = kept_check.tick() => {
+                        self.shared.look_for_awaited_keys(&self.profile.inner.did).await;
+                        if kept_retried_at.elapsed() >= KEPT_RETRY_INTERVAL {
+                            kept_retried_at = tokio::time::Instant::now();
+                            self.retry_kept(&atm).await;
+                        }
+                        if kept_redelivered_at.elapsed() >= KEPT_REDELIVERY_INTERVAL {
+                            kept_redelivered_at = tokio::time::Instant::now();
+                            self.owe_kept_redelivery();
+                        }
+                        self.publish_kept();
                     },
                     _ = watchdog.tick(), if self.web_socket.is_some() => {
                         let reads_paused =
@@ -1017,6 +1048,10 @@ impl WebSocketTransport {
         // arm now actually runs and says what arrived and why it can't be read.
         // If skip_unpack_messages is true, send the packed message directly
         if deliver_packed(self.skip_unpack_messages, &message) {
+            let (kept, did) = (&self.shared.kept, &self.profile.inner.did);
+            if kept.any(did) {
+                kept.hand_over(did, &sha256::digest(&message));
+            }
             // A packed frame has exactly three possible homes, tried in order:
             // an outstanding `Next` request, the direct channel, or the packed
             // cache. It must reach one of them — every arm that gives up on the
@@ -1104,6 +1139,9 @@ impl WebSocketTransport {
         };
         match unpacked {
             Ok((message, metadata)) => {
+                self.shared
+                    .kept
+                    .forget(&self.profile.inner.did, &metadata.sha256_hash);
                 // The answer to our own receive-leg probe or resync
                 // redelivery. Already counted as evidence of delivery when
                 // its frame arrived; it is ours, not the application's, and
@@ -1283,14 +1321,6 @@ impl WebSocketTransport {
                 // mediator message id — the id the pickup drain reports, and
                 // the one a delete names.
                 let id = sha256::digest(&message);
-                // Reported first, whatever happens next, so a consumer can
-                // observe or quarantine the frame.
-                crate::protocols::message_pickup::emit_unprocessable(
-                    atm,
-                    Some(id.clone()),
-                    message.clone(),
-                    e.to_string(),
-                );
                 self.handle_unprocessable(atm, &id, &message, &e);
             }
         }
@@ -1324,82 +1354,119 @@ impl WebSocketTransport {
     /// once, which is what the pickup drain already did; each deletion is
     /// logged at WARN with what can be read off the envelope.
     /// `with_delete_unprocessable(false)` keeps every frame instead.
+    ///
+    /// The count, the age and the decision are shared with the pickup drains
+    /// ([`crate::messages::kept`]).
     fn handle_unprocessable(&mut self, atm: &ATM, id: &str, raw: &str, err: &ATMError) {
-        let class = classify_unpack_failure(err);
-        let now = tokio::time::Instant::now();
-        let sightings = self.unpack_sightings.record(id, now);
-        let age = self
-            .unpack_sightings
-            .first_seen(id)
-            .map_or(std::time::Duration::ZERO, |first| {
-                now.saturating_duration_since(first)
-            });
-        let config = &self.shared.config;
-        let delete = unpack_failure_disposition(
-            class,
-            sightings,
-            age,
-            config.delete_unprocessable(),
-            config.purge_policy_rejected_messages(),
-        );
-        let hint = frame_hint(raw);
-        let sender = hint.sender.as_deref().unwrap_or("<not named>");
-        let kind = hint.kind.as_deref().unwrap_or("<unknown>");
-
-        if !delete {
-            let reason = if !config.delete_unprocessable() {
-                "deletion of unprocessable frames is disabled"
-            } else if class == UnpackFailure::LocalConfig {
-                "this profile lacks the key it was sent to; kept, never deleted"
-            } else if class == UnpackFailure::PolicyRejected {
-                "policy rejects are retained (purge_policy_rejected_messages = false)"
+        let did = self.profile.inner.did.clone();
+        let kept = &self.shared.kept;
+        let verdict = kept.unreadable(&self.shared.config, &did, id, Some(raw), err);
+        // Reported when it is first left at the mediator, and before it is
+        // deleted, so a consumer can observe or quarantine the frame.
+        if verdict != (Verdict::Keep { first: false }) {
+            crate::protocols::message_pickup::emit_unprocessable(
+                atm,
+                Some(id.to_string()),
+                raw.to_string(),
+                err.to_string(),
+            );
+        }
+        if verdict == Verdict::Drop {
+            // Never park the transport task on the deletion handler: a full
+            // queue leaves the frame for redelivery, where this runs again.
+            if atm.try_delete_message_background(&self.profile, id) {
+                let class = classify_unpack_failure(err);
+                if matches!(
+                    class,
+                    UnpackFailure::Permanent | UnpackFailure::PolicyRejected
+                ) {
+                    let hint = frame_hint(raw);
+                    warn!(
+                        profile = %self.profile.inner.alias,
+                        frame = %id,
+                        envelope = hint.envelope,
+                        sender = hint.sender.as_deref().unwrap_or("<not named>"),
+                        kind = hint.kind.as_deref().unwrap_or("<unknown>"),
+                        class = ?class,
+                        error = %err,
+                        "deleting an inbound message this profile cannot unpack, so it stops being \
+                         redelivered and stops counting against its sender's mediator queue"
+                    );
+                }
+                kept.dropped(&did, id);
             } else {
-                "failure may be transient; left at the mediator for redelivery"
-            };
-            warn!(
-                profile = %self.profile.inner.alias,
-                frame = %id,
-                envelope = hint.envelope,
-                sender,
-                kind,
-                class = ?class,
-                sightings,
-                error = %err,
-                "could not unpack an inbound message — {reason}"
-            );
-            self.health.unprocessable_retained = self.unpack_sightings.len() as u32;
-            self.publish_health();
-            return;
+                warn!(
+                    profile = %self.profile.inner.alias,
+                    frame = %id,
+                    "could not queue the deletion of an unprocessable inbound message (deletion \
+                     handler busy) — it will be redelivered and tried again"
+                );
+            }
         }
+        self.publish_kept();
+    }
 
-        // Never park the transport task on the deletion handler: a full queue
-        // leaves the frame for redelivery, where this runs again.
-        if atm.try_delete_message_background(&self.profile, id) {
-            warn!(
-                profile = %self.profile.inner.alias,
-                frame = %id,
-                envelope = hint.envelope,
-                sender,
-                kind,
-                class = ?class,
-                sightings,
-                error = %err,
-                "deleting an inbound message this profile cannot unpack, so it stops being \
-                 redelivered and stops counting against its sender's mediator queue"
-            );
-            self.unpack_sightings.forget(id);
-            self.health.unprocessable_deleted += 1;
-        } else {
-            warn!(
-                profile = %self.profile.inner.alias,
-                frame = %id,
-                sender,
-                "could not queue the deletion of an unprocessable inbound message (deletion \
-                 handler busy) — it will be redelivered and tried again"
-            );
-        }
-        self.health.unprocessable_retained = self.unpack_sightings.len() as u32;
+    /// Put the counts of unreadable frames, which the pickup drains change
+    /// too, into the receive health.
+    fn publish_kept(&mut self) {
+        let counts = self.shared.kept.counts(&self.profile.inner.did);
+        self.health.unprocessable_retained = counts.waiting;
+        self.health.unprocessable_retained_total = counts.kept_total;
+        self.health.unprocessable_deleted = counts.dropped_total;
         self.publish_health();
+    }
+
+    /// Offer the frames that could not be read to this transport again, from
+    /// the copies held here: the mediator offers what it stores only when live
+    /// delivery is turned on.
+    ///
+    /// Bounded in time, so a slow resolver does not hold up the socket; the
+    /// copies come in no particular order, so another turn starts elsewhere.
+    async fn retry_kept(&mut self, atm: &ATM) {
+        let did = self.profile.inner.did.clone();
+        let started = tokio::time::Instant::now();
+        for copy in self.shared.kept.copies(&did) {
+            if started.elapsed() >= KEPT_RETRY_BUDGET
+                || self.inbound_cache.is_full()
+                || self.packed_cache_is_full()
+            {
+                break;
+            }
+            let id = sha256::digest(&copy);
+            // Read by a drain, or given up, since the list was made.
+            if !self.shared.kept.is_kept(&did, &id) {
+                continue;
+            }
+            // Handed on still packed, it waits for the application, which need
+            // not have it twice.
+            if deliver_packed(self.skip_unpack_messages, &copy)
+                && (self.packed_cache.contains(&copy) || !self.shared.kept.hand_over(&did, &id))
+            {
+                continue;
+            }
+            self.process_inbound_didcomm_message(atm, copy).await;
+        }
+    }
+
+    /// Ask the mediator for the inbox again, when kept frames wait there that
+    /// [`Self::retry_kept`] holds no copy of. Under the same settings, and no
+    /// more often, than on the mediator's resync signal
+    /// ([`Self::redeliver_on_resync`]); otherwise they come with the next
+    /// connect.
+    fn owe_kept_redelivery(&mut self) {
+        if self.may_ask_for_redelivery() && self.shared.kept.has_uncopied(&self.profile.inner.did) {
+            self.resync.raise();
+        }
+    }
+
+    /// Whether this transport may turn live delivery off and on to have the
+    /// inbox redelivered: it is connected, the application has not turned that
+    /// off (`with_inbox_resync`), and does not manage live delivery itself
+    /// (`skip_toggle_live_delivery`).
+    fn may_ask_for_redelivery(&self) -> bool {
+        self.shared.config.inbox_resync()
+            && !self.skip_toggle_live_delivery
+            && self.web_socket.is_some()
     }
 
     /// Frames held in the caches, waiting for the application.
@@ -1530,19 +1597,13 @@ impl WebSocketTransport {
 
     /// Whether an unpacked inbound message is the mediator's resync signal and
     /// this transport should act on it. See [`is_resync_signal`] for what is
-    /// checked; on top of that, the transport must be connected, the
-    /// application must not have turned the behaviour off
-    /// (`with_inbox_resync`), and it must not manage live delivery itself
-    /// (`skip_toggle_live_delivery`).
+    /// checked, on top of [`Self::may_ask_for_redelivery`].
     fn resync_signal(
         &self,
         message: &affinidi_messaging_didcomm::message::Message,
         metadata: &crate::messages::compat::UnpackMetadata,
     ) -> bool {
-        if !self.shared.config.inbox_resync()
-            || self.skip_toggle_live_delivery
-            || self.web_socket.is_none()
-        {
+        if !self.may_ask_for_redelivery() {
             return false;
         }
         let Ok((own_did, mediator_did)) = self.profile.dids() else {
@@ -1613,7 +1674,8 @@ impl WebSocketTransport {
         }
         info!(
             profile = %self.profile.inner.alias,
-            "the mediator could not push some messages live; asked it to redeliver the inbox"
+            "messages wait at the mediator that it could not push live, or that could not be read \
+             yet; asked it to redeliver the inbox"
         );
         self.health.resync_redeliveries += 1;
         self.publish_health();
@@ -2669,7 +2731,11 @@ mod tests {
         .expect("handling an unprocessable frame must not block the transport task");
 
         assert_eq!(ws.health.unprocessable_deleted, 1, "queued for deletion");
-        assert_eq!(ws.unpack_sightings.len(), 0, "nothing left to retry");
+        assert_eq!(
+            atm.inner.kept.counts(&ws.profile.inner.did).waiting,
+            0,
+            "nothing left to retry"
+        );
         let reported = rx.try_recv().expect("still reported on the channel");
         assert_eq!(reported.attachment_id, Some(sha256::digest(&raw)));
     }
@@ -2742,6 +2808,136 @@ mod tests {
             tokio::time::advance(super::super::receive_leg::TRANSIENT_UNPACK_MIN_AGE).await;
         }
         assert_eq!(ws.health.unprocessable_deleted, 0);
+    }
+
+    /// A frame that could not be read is offered again from the copy held here,
+    /// without the mediator redelivering it, and is handed on once it reads.
+    #[tokio::test]
+    async fn a_kept_frame_is_read_from_its_copy_once_its_key_is_loaded() {
+        use crate::config::ATMConfig;
+        use crate::profiles::ATMProfileInner;
+        use affinidi_messaging_didcomm::message::Message as DcMessage;
+        use affinidi_secrets_resolver::SecretsResolver;
+        use affinidi_tdk_common::{TDKSharedState, config::TDKConfig};
+
+        let (me, my_secret) = peer_party();
+        let (sender, sender_secret) = peer_party();
+        let atm_holding = |secret| async {
+            let tdk = Arc::new(
+                TDKSharedState::new(TDKConfig::headless().unwrap())
+                    .await
+                    .unwrap(),
+            );
+            tdk.secrets_resolver().insert(secret).await;
+            ATM::new(ATMConfig::builder().build().unwrap(), tdk)
+                .await
+                .unwrap()
+        };
+        let theirs = atm_holding(sender_secret).await;
+        let msg = DcMessage::build(
+            "late".to_string(),
+            "example/v1".to_string(),
+            serde_json::json!({}),
+        )
+        .from(sender.clone())
+        .to(me.clone())
+        .finalize();
+        let frame = theirs
+            .pack_encrypted(&msg, &me, Some(&sender), None)
+            .await
+            .unwrap()
+            .0;
+
+        let mut unrelated = my_secret.clone();
+        unrelated.id = "did:example:other#k".into();
+        let atm = atm_holding(unrelated).await;
+        let mut ws = test_transport(&atm);
+        ws.profile = Arc::new(ATMProfile {
+            inner: Arc::new(ATMProfileInner {
+                did: me.clone(),
+                alias: "me".into(),
+                mediator: Arc::new(None),
+            }),
+        });
+        ws.profile = atm.profile_add(&ws.profile, false).await.unwrap();
+
+        let loaded = atm.kept_messages_readable(&ws.profile);
+        ws.process_inbound_didcomm_message(&atm, frame).await;
+        assert_eq!(ws.health.unprocessable_retained, 1);
+        assert_eq!(ws.health.unprocessable_retained_total, 1);
+        assert_eq!(ws.held_frames(), 0);
+        atm.inner.look_for_awaited_keys(&ws.profile.inner.did).await;
+        assert!(!loaded.has_changed().unwrap());
+
+        atm.get_tdk().secrets_resolver().insert(my_secret).await;
+        atm.inner.look_for_awaited_keys(&ws.profile.inner.did).await;
+        assert!(loaded.has_changed().unwrap(), "noticed without being told");
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 1, "handed on");
+        ws.publish_kept();
+        assert_eq!(ws.health.unprocessable_retained, 0);
+        assert_eq!(ws.health.unprocessable_deleted, 0);
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 1, "once");
+    }
+
+    /// Frames that wait at the mediator with no copy here make the transport
+    /// ask for the inbox again; those it holds a copy of do not.
+    #[tokio::test]
+    async fn kept_frames_without_a_copy_are_asked_for_again() {
+        let world = resync_world(true).await;
+        let mut ws = world.transport();
+        let (client, _frames, _server) = recording_socket().await;
+        ws.web_socket = Some(client);
+        let err = ATMError::KeyNotAvailable("not loaded".into());
+        let keep = |ws: &mut WebSocketTransport, n: usize| {
+            ws.handle_unprocessable(&world.atm, &format!("f{n}"), "frame", &err);
+        };
+        keep(&mut ws, 0);
+        ws.owe_kept_redelivery();
+        assert!(!ws.resync.is_owed(), "it has a copy");
+        for n in 1..200 {
+            keep(&mut ws, n);
+        }
+        assert_eq!(ws.health.unprocessable_retained, 200, "none deleted");
+        ws.owe_kept_redelivery();
+        assert!(ws.resync.is_owed());
+
+        ws.resync.clear();
+        ws.skip_toggle_live_delivery = true;
+        ws.owe_kept_redelivery();
+        assert!(!ws.resync.is_owed(), "the application does it");
+    }
+
+    /// A packed frame waits for the application once, however slow it is, and
+    /// is handed over again only after the application could not read it.
+    #[tokio::test]
+    async fn a_kept_packed_frame_is_never_queued_twice() {
+        use base64::prelude::*;
+        let atm = plaintext_atm().await;
+        let mut ws = test_transport(&atm);
+        let frame = BASE64_URL_SAFE_NO_PAD.encode([crate::tsp_wire::TSP_MAGIC_BYTE, 1, 2, 3]);
+        let id = sha256::digest(&frame);
+        let could_not_read = |ws: &WebSocketTransport| {
+            let err = ATMError::KeyNotAvailable("not loaded".into());
+            assert!(!atm.give_up_on_frame(&ws.profile, &id, &frame, &err));
+        };
+        ws.process_inbound_didcomm_message(&atm, frame.clone())
+            .await;
+        could_not_read(&ws);
+        for _ in 0..5 {
+            ws.retry_kept(&atm).await;
+            assert_eq!(ws.held_frames(), 1, "still queued");
+        }
+        ws.pop_packed().unwrap();
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 1, "tried again");
+        ws.pop_packed().unwrap();
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 0, "the application has it");
+        could_not_read(&ws);
+        ws.retry_kept(&atm).await;
+        assert_eq!(ws.held_frames(), 1);
     }
 
     /// The mediator's answer to our own receive-leg probe is ours: it must not

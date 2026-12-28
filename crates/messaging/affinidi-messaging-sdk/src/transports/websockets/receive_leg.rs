@@ -53,8 +53,11 @@ pub(crate) const TRANSIENT_UNPACK_MIN_AGE: Duration = Duration::from_secs(3600);
 
 /// Bounds on the transient-failure memory: entries, and how long one is kept.
 /// Longer than [`TRANSIENT_UNPACK_MIN_AGE`], so an entry outlives the age it
-/// has to reach.
-const SIGHTINGS_CAPACITY: usize = 1024;
+/// has to reach. An inbox holds at most 1,000 messages at a mediator, and a
+/// message deleted here leaves no entry, so there is room for several inboxes
+/// of messages that others took off the queue meanwhile. A frame that finds no
+/// room is kept without its hour being counted until there is.
+const SIGHTINGS_CAPACITY: usize = 4096;
 const SIGHTINGS_TTL: Duration = Duration::from_secs(6 * 3600);
 
 /// What the receive-leg probe does on a watchdog tick.
@@ -222,20 +225,20 @@ pub(crate) struct UnpackSightings {
 
 impl UnpackSightings {
     /// Record one more failed offer of `id` and return how many there have
-    /// been, this one included.
+    /// been, this one included. 0 when the memory is full and `id` is not in
+    /// it: those already there keep their place, so that a flood cannot
+    /// restart the time any of them has left.
     pub(crate) fn record(&mut self, id: &str, now: Instant) -> u32 {
         self.expire(now);
         if let Some((count, _)) = self.counts.get_mut(id) {
             *count += 1;
             return *count;
         }
+        if self.counts.len() >= SIGHTINGS_CAPACITY {
+            return 0;
+        }
         self.counts.insert(id.to_string(), (1, now));
         self.order.push_back(id.to_string());
-        while self.order.len() > SIGHTINGS_CAPACITY {
-            if let Some(evicted) = self.order.pop_front() {
-                self.counts.remove(&evicted);
-            }
-        }
         1
     }
 

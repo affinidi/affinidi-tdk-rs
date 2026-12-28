@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.7"
+version = "0.11.8"
 description = "Affinidi DID Resolver SDK"
 edition.workspace = true
 authors.workspace = true
@@ -65,7 +65,7 @@ affinidi-did-common = { version = "0.6.7", path = "../affinidi-did-common" }
 affinidi-encoding = { version = "0.2.4", path = "../../core/affinidi-encoding", optional = true }
 # 0.1.4 introduced `ResolverError::NetworkFetch`, which this crate matches on;
 # 0.1.5 converts a `NetworkError` into it, with its `Retry-After`.
-affinidi-did-resolver-traits = { version = "0.3.0", path = "../affinidi-did-resolver-traits" }
+affinidi-did-resolver-traits = { version = "0.3.1", path = "../affinidi-did-resolver-traits" }
 # Shared background-task supervision (network mode only)
 affinidi-task-utils = { version = "0.2", path = "../../core/affinidi-task-utils", optional = true }
 did-example = { version = "0.7.0", path = "../did-methods/did-example", optional = true }
@@ -77,7 +77,7 @@ did-scid = { version = "0.9.0", path = "../did-methods/did-scid", optional = tru
 # 0.1.10: `EbsiResolver` is an `AsyncResolver` (`resolver-traits`).
 did-ebsi = { version = "0.3.0", path = "../did-methods/did-ebsi", optional = true }
 # 0.13.8: `WebsResolver` is an `AsyncResolver` (`resolver-traits`).
-affinidi-did-webs = { version = "0.17.0", path = "../did-methods/did-webs", optional = true }
+affinidi-did-webs = { version = "0.17.1", path = "../did-methods/did-webs", optional = true }
 
 # External Crates
 ahash.workspace = true

@@ -2,6 +2,14 @@
 
 All notable changes to this crate are documented here.
 
+## [0.17.1] - 2026-12-27
+
+The `AsyncResolver` of `WebsResolver` gives the document's version
+
+- **Added:** with the `resolver-traits` feature, `WebsResolver` implements
+  `AsyncResolver::resolve_versioned`: the version is the sequence number of the last key event the
+  document reflects.
+
 ## [0.17.0] - 2026-12-13
 
 **Breaking (R3.6): moves to affinidi-keri 0.11** (affinidi-keri-core, -crypto and affinidi-keri), whose types appear in this crate's public API (`KeyState`, `ParsedMessage`, `TransIdxSigGroup`, `Threshold`, `SadValue`, `InceptionConfig`). No change to this crate's own code. keri 0.11 has no `chrono` dependency (#1176), so `chrono` leaves this crate's dependency tree.

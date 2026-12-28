@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.49.0] - 2026-12-27
+
+A message for a key that is not loaded yet waits for the key
+
+**Breaking (R3.6): what the listener acknowledges changes**, with `affinidi-messaging-sdk` 0.61; no
+signature does.
+
+- **Fixed (receive behaviour, R1.6, R3.6):** a TSP frame sealed to a key of the listener's DID that
+  is not loaded yet, or signed with a key its sender has only just published, stays queued at the
+  mediator and is handled once the key is there. It was acknowledged, and so deleted. The same
+  holds for DIDComm (`affinidi-messaging-sdk` 0.61.0).
+- **Changed (receive behaviour):** a TSP frame that cannot be unpacked for a passing reason is given
+  up after an hour. It stayed queued for as long as the mediator kept it.
+- **Changed:** the offline sync runs as soon as a key such messages may need is loaded, not only at
+  its next interval.
+
 ## [0.48.1] - 2026-12-24
 
 On-connect hook: a host configures each new listener ATM before the listener dispatches anything or unpacks a TSP frame.

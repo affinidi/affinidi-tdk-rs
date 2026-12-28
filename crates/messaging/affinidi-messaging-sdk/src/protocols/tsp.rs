@@ -3219,6 +3219,12 @@ impl TspOps<'_> {
         }
 
         let unpacked = self.receive_verified(profile_did, qb2).await?.unpacked;
+        let kept = &self.atm.inner.kept;
+        if kept.any(profile_did) {
+            // The mediator's id for it: the hash of the form it stores.
+            let id = sha256::digest(BASE64_URL_SAFE_NO_PAD.encode(qb2));
+            kept.forget(profile_did, &id);
+        }
 
         self.learn_tsp_supported(profile_did, &unpacked.sender, CapabilitySource::Observed)
             .await?;
@@ -3537,6 +3543,15 @@ impl TspOps<'_> {
     /// the per-peer rate limit bounds how often that is attempted, and a
     /// failed refresh backs the next one off.
     ///
+    /// The shared path stops there. Two gaps it leaves would lose a message
+    /// whose sender has rotated: a sender with no relationship yet (its first
+    /// invite after the rotation, checked against a cached document), and a
+    /// rotation less than the rate limit after the last refresh. So a
+    /// signature that fails against a cached document has the document fetched
+    /// again under the limits DIDComm receive uses
+    /// ([`crate::messages::sender_refresh`]), which bound what a stranger's
+    /// noise can cause, and is tried once more.
+    ///
     /// A message the configured receive policy refuses
     /// ([`with_tsp_receive_policy`](crate::config::ATMConfigBuilder::with_tsp_receive_policy):
     /// a signed-only message, under
@@ -3553,9 +3568,11 @@ impl TspOps<'_> {
         let own = self.own_tsp_keys_from(profile_did, &doc).await?;
         let policy = self.atm.inner.config.tsp_key_state_policy();
         let receive_policy = self.atm.inner.config.tsp_receive_policy();
+        let arrived = std::time::Instant::now();
         let sources = ReceiveSources {
             ops: self,
             failure: std::sync::Mutex::new(None),
+            cached: std::sync::atomic::AtomicBool::new(false),
         };
         let ctx = affinidi_tsp::receive::ReceiveContext {
             resolver: &sources,
@@ -3564,20 +3581,119 @@ impl TspOps<'_> {
             policy: &policy,
             now_ms: self.atm.inner.config.clock().unix_millis() as u64,
         };
-        match affinidi_tsp::receive::receive_with_keys(
-            &ctx,
-            &receive_policy,
-            profile_did,
-            &held.decryption_keys(),
-            own.require_pq(),
-            qb2,
-        )
-        .await
+        let receive = || async {
+            affinidi_tsp::receive::receive_with_keys(
+                &ctx,
+                &receive_policy,
+                profile_did,
+                &held.decryption_keys(),
+                own.require_pq(),
+                qb2,
+            )
+            .await
+        };
+        let mut result = receive().await;
+        let mut refreshed = None;
+        if let Err(e) = &result
+            && names_unknown_sender_key(e)
+            && !sources.failed()
+            && sources.cached.load(std::sync::atomic::Ordering::Relaxed)
+            && let Ok(envelope) = MetaEnvelope::parse(qb2)
         {
+            refreshed = self
+                .refresh_sender_after_failure(&envelope.sender, qb2, arrived)
+                .await?;
+            if refreshed.is_some() {
+                result = receive().await;
+            }
+        }
+        match result {
             Ok(verified) => Ok(verified),
-            // A resolver or store failure is reported as the SDK error it was,
-            // not as an unpack failure.
-            Err(e) => Err(sources.take_failure().unwrap_or_else(|| receive_error(e))),
+            Err(e) => {
+                if let Some(refreshed) = refreshed
+                    && names_unknown_sender_key(&e)
+                {
+                    refreshed.settle()?;
+                }
+                if cannot_be_opened(&e) {
+                    self.own_keys_all_tried(profile_did, held.len(), qb2)
+                        .await?;
+                }
+                // A resolver or store failure is reported as the SDK error it
+                // was, not as an unpack failure.
+                Err(sources.take_failure().unwrap_or_else(|| receive_error(e)))
+            }
+        }
+    }
+
+    /// Whether `qb2`, which none of the `held` keys opens, was tried with every
+    /// key it may be sealed to: `Ok` when the failure stands,
+    /// [`ATMError::KeyNotAvailable`] when `did`'s own document lists a
+    /// decryption key that is not loaded, or is not proven to be the latest.
+    ///
+    /// Reached only for a message whose sender's signature verified. The
+    /// document is evidence under the rules DIDComm receive uses
+    /// ([`own_document`](crate::SharedState::own_document)).
+    async fn own_keys_all_tried(&self, did: &str, held: usize, qb2: &[u8]) -> Result<(), ATMError> {
+        use affinidi_did_common::document::DocumentExt;
+        let inner = &self.atm.inner;
+        let frame = sha256::digest(qb2);
+        let Some(own) = inner.own_document(did, &frame).await? else {
+            return Ok(());
+        };
+        let doc = &own.doc;
+        let mut not_loaded = Vec::new();
+        for kid in doc.find_key_agreement(None) {
+            let for_tsp = doc
+                .get_verification_method(kid)
+                .and_then(|vm| vm.decode_public_key().ok())
+                .is_some_and(|(codec, _)| {
+                    codec == affinidi_encoding::X25519_PUB
+                        || (cfg!(feature = "post-quantum")
+                            && codec == affinidi_did_common::posture::MLKEM768_X25519_PUB)
+                });
+            if for_tsp
+                && !inner.kept.is_withdrawn(did, kid)
+                && inner
+                    .tdk_common
+                    .secrets_resolver()
+                    .try_get_secret(kid)
+                    .await
+                    .map_err(|e| ATMError::SecretsError(e.to_string()))?
+                    .is_none()
+            {
+                not_loaded.push(kid);
+            }
+        }
+        // The document tried was an older copy, and this one lists a key that
+        // is held: the next attempt opens it.
+        let newly_listed = self.held_decryption_keys(did, doc).await?.len() > held;
+        let none = not_loaded.is_empty() && !newly_listed;
+        if inner.nothing_to_load(did, &frame, &own, none) {
+            return Ok(());
+        }
+        inner.kept.await_keys(did, not_loaded);
+        Err(crate::messages::unpack::own_key_not_loaded())
+    }
+
+    /// Fetch `sender`'s document again after `qb2`, read since `arrived`, did
+    /// not check out against the cached one, as
+    /// [`SharedState::refresh_sender_document`](crate::SharedState) does for
+    /// DIDComm.
+    async fn refresh_sender_after_failure(
+        &self,
+        sender: &str,
+        qb2: &[u8],
+        arrived: std::time::Instant,
+    ) -> Result<Option<crate::messages::unpack::RefreshedSender>, ATMError> {
+        use crate::messages::sender_refresh::Decision;
+        let inner = &self.atm.inner;
+        let frame = sha256::digest(qb2);
+        let now = std::time::Instant::now();
+        match inner.sender_refreshes.decide(sender, &frame, arrived, now) {
+            Decision::Settled => Ok(None),
+            Decision::Wait => Err(crate::messages::unpack::sender_key_not_known()),
+            Decision::Fetch => inner.fetch_sender_document(sender, &frame).await,
         }
     }
 
@@ -4065,6 +4181,28 @@ fn receive_error(e: affinidi_tsp::TspError) -> ATMError {
     }
 }
 
+/// Whether the message may be a sender's whose latest key is not the one it
+/// was checked against: its signature does not verify, or it is signed with an
+/// ML-DSA-65 key where the document lists none.
+fn names_unknown_sender_key(e: &affinidi_tsp::TspError) -> bool {
+    use affinidi_tsp::TspError;
+    match e {
+        TspError::Verification(_) | TspError::DidResolution(_) => true,
+        TspError::RevisionMismatch { source, .. } => names_unknown_sender_key(source),
+        _ => false,
+    }
+}
+
+/// Whether no key tried opens the message.
+fn cannot_be_opened(e: &affinidi_tsp::TspError) -> bool {
+    use affinidi_tsp::TspError;
+    match e {
+        TspError::Hpke(_) | TspError::SealedBox(_) => true,
+        TspError::RevisionMismatch { source, .. } => cannot_be_opened(source),
+        _ => false,
+    }
+}
+
 /// The SDK's resolver and relationship store, as the shared TSP receive path
 /// ([`affinidi_tsp::receive`]) reads them.
 ///
@@ -4076,6 +4214,8 @@ fn receive_error(e: affinidi_tsp::TspError) -> ATMError {
 struct ReceiveSources<'a, 'b> {
     ops: &'a TspOps<'b>,
     failure: std::sync::Mutex<Option<ATMError>>,
+    /// The sender's document last resolved may be an old copy.
+    cached: std::sync::atomic::AtomicBool,
 }
 
 impl ReceiveSources<'_, '_> {
@@ -4091,6 +4231,13 @@ impl ReceiveSources<'_, '_> {
         affinidi_tsp::TspError::DidResolution(message)
     }
 
+    fn failed(&self) -> bool {
+        self.failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     fn take_failure(&self) -> Option<ATMError> {
         self.failure
             .lock()
@@ -4104,6 +4251,22 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
         &self,
         vid: &str,
     ) -> Result<affinidi_tsp::ResolvedVid, affinidi_tsp::TspError> {
+        // Resolved here first only to learn whether it was cached: the read
+        // below then finds it in the cache. A failure is reported by that read.
+        if let Ok(response) = self
+            .ops
+            .atm
+            .inner
+            .tdk_common
+            .did_resolver()
+            .resolve(vid)
+            .await
+        {
+            self.cached.store(
+                self.ops.atm.inner.may_be_stale(vid, &response),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         self.ops.resolve_vid(vid).await.map_err(|e| self.keep(e))
     }
 
@@ -4111,10 +4274,17 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
         &self,
         vid: &str,
     ) -> Result<affinidi_tsp::ResolvedVid, affinidi_tsp::TspError> {
-        self.ops
+        let inner = &self.ops.atm.inner;
+        inner
+            .sender_refreshes
+            .started(vid, std::time::Instant::now());
+        let resolved = self
+            .ops
             .refresh_vid(vid)
             .await
-            .map_err(|e| affinidi_tsp::TspError::DidResolution(e.to_string()))
+            .map_err(|e| affinidi_tsp::TspError::DidResolution(e.to_string()))?;
+        inner.note_sender_fetched(vid, "");
+        Ok(resolved)
     }
 
     #[cfg(feature = "post-quantum")]

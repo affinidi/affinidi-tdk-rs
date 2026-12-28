@@ -648,6 +648,7 @@ impl Listener {
                 // senders could cost is memory and head-of-line delay, so
                 // `SenderOrder` bounds both: past its limits a frame is
                 // handled unordered, as it was before ordering existed.
+                let message_id = claim.id().to_string();
                 let slot = affinidi_tsp::MetaEnvelope::parse(&qb2)
                     .ok()
                     .and_then(|meta| {
@@ -681,7 +682,7 @@ impl Listener {
                         &atm,
                         &profile,
                         &tsp_handler,
-                        &qb2,
+                        (&message_id, &packed, &qb2),
                         done,
                         sign_messages,
                     )
@@ -828,7 +829,7 @@ impl Listener {
             atm,
             profile,
             handler,
-            &qb2,
+            (message_id, &packed, &qb2),
             None,
             sign_messages,
         )
@@ -841,7 +842,11 @@ impl Listener {
     /// once it was handled or refused for good, `false` when unpacking failed
     /// for a reason that may clear
     /// ([`ATMError::is_transient_unpack_failure`](affinidi_messaging_sdk::errors::ATMError::is_transient_unpack_failure)),
-    /// so it stays queued for a later sync.
+    /// so it stays queued for a later attempt, for as long as
+    /// [`ATM::give_up_on_frame`] says.
+    ///
+    /// `message_id` is the mediator's id for the frame and `packed` the form it
+    /// was received in, `qb2` the same decoded.
     ///
     /// `order` is this frame's place in its sender's queue (see
     /// [`SenderOrder`]). It is released — dropped — as soon as the frame is
@@ -854,24 +859,20 @@ impl Listener {
         atm: &ATM,
         profile: &Arc<ATMProfile>,
         handler: &Arc<dyn TspHandler>,
-        qb2: &[u8],
+        (message_id, packed, qb2): (&str, &str, &[u8]),
         order: Option<OrderSlot>,
         sign_messages: bool,
     ) -> bool {
         let inbound = match atm.tsp().unpack_message(profile, qb2).await {
             Ok(v) => v,
-            // A failure that may clear — the sender's DID did not resolve, or
+            // A failure that may clear — the sender's DID did not resolve,
             // its key state is not confirmed after a silence (Rev 3 §7.4.2)
-            // because a refresh failed. The frame may well be valid, so it is
-            // not acked: it stays queued at the mediator and the next offline
-            // sync offers it again.
+            // because a refresh failed, or the key of ours it is sealed to is
+            // not loaded yet. The frame may well be valid, so it is not acked:
+            // it stays queued at the mediator and is offered again, until it
+            // has failed for an hour. The SDK logs both.
             Err(e) if e.is_transient_unpack_failure() => {
-                warn!(
-                    profile = %profile.inner.alias,
-                    error = %e,
-                    "Could not unpack an inbound TSP frame yet; left queued for a later retry"
-                );
-                return false;
+                return atm.give_up_on_frame(profile, message_id, packed, &e);
             }
             Err(e) => {
                 // Includes an application message the relationship gate

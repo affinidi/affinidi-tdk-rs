@@ -31,6 +31,19 @@ pub enum DIDCacheError {
     /// protocol carries errors as text.
     #[error("{0}")]
     NetworkFetch(NetworkFetchError),
+    /// The document found is an older version of the DID than the one held, so
+    /// it was not taken: a statement about the host, which may lag behind or
+    /// withhold the latest changes. Trying again later may find the current
+    /// one.
+    #[error("the document found for {did} is version {found}, older than version {held} held here")]
+    OlderVersion {
+        /// The DID.
+        did: String,
+        /// The version of the document found.
+        found: u64,
+        /// The version of the document held.
+        held: u64,
+    },
     /// Unsupported DID Method
     #[error("Unsupported DID method: {0}")]
     UnsupportedMethod(String),

@@ -10,8 +10,6 @@ use std::pin::Pin;
 use affinidi_did_common::DID;
 #[cfg(any(feature = "did-webvh", feature = "did-scid", feature = "did-ebsi"))]
 use affinidi_did_common::DIDMethod;
-#[cfg(feature = "did-webvh")]
-use affinidi_did_resolver_traits::NetworkFetchError;
 #[cfg(any(
     test,
     feature = "did-webvh",
@@ -20,6 +18,8 @@ use affinidi_did_resolver_traits::NetworkFetchError;
 ))]
 use affinidi_did_resolver_traits::ResolverError;
 use affinidi_did_resolver_traits::{AsyncResolver, Resolution};
+#[cfg(feature = "did-webvh")]
+use affinidi_did_resolver_traits::{NetworkFetchError, VersionedResolution};
 pub use affinidi_did_web::HostPolicy;
 use tracing::error;
 
@@ -42,6 +42,12 @@ fn webvh_network_error(url: String, status_code: Option<u16>, message: String) -
         fetch = fetch.with_status(status);
     }
     ResolverError::NetworkFetch(fetch)
+}
+
+/// The number of a did:webvh `versionId` (`N-<hash>`).
+#[cfg(feature = "did-webvh")]
+pub(crate) fn webvh_version(version_id: &str) -> Option<u64> {
+    version_id.split_once('-')?.0.parse().ok()
 }
 
 /// The error for a did:webvh whose log ends in a deactivation.
@@ -216,6 +222,17 @@ impl AsyncResolver for WebvhResolver {
         did: &'a DID,
     ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
         Box::pin(async move {
+            let resolution = self.resolve_versioned(did).await?;
+            Some(resolution.map(|(document, _)| document))
+        })
+    }
+
+    /// The version is the number of the log's last entry.
+    fn resolve_versioned<'a>(
+        &'a self,
+        did: &'a DID,
+    ) -> Pin<Box<dyn Future<Output = VersionedResolution> + Send + 'a>> {
+        Box::pin(async move {
             if !matches!(did.method(), DIDMethod::Webvh { .. }) {
                 return None;
             }
@@ -233,16 +250,19 @@ impl AsyncResolver for WebvhResolver {
                         webvh_deactivated(&did_str).to_string(),
                     ))
                 }
-                Ok((log_entry, _)) => {
+                Ok((log_entry, metadata)) => {
+                    let version = webvh_version(&metadata.version_id);
                     let doc_value = log_entry.get_did_document().map_err(|e| {
                         ResolverError::InvalidDocument(format!(
                             "Resolved webvh DID but couldn't convert to DID Document: {e}"
                         ))
                     });
                     match doc_value {
-                        Ok(value) => serde_json::from_value(value).map_err(|e| {
-                            ResolverError::InvalidDocument(format!("Invalid document: {e}"))
-                        }),
+                        Ok(value) => serde_json::from_value(value)
+                            .map(|document| (document, version))
+                            .map_err(|e| {
+                                ResolverError::InvalidDocument(format!("Invalid document: {e}"))
+                            }),
                         Err(e) => Err(e),
                     }
                 }
