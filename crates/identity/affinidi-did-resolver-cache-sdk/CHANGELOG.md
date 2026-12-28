@@ -8,7 +8,9 @@ A caller with evidence that a cached document is out of date can have it resolve
   document with the result. When the resolution fails the cached document stays, so a peer that
   can provoke a refresh cannot take a document away. Concurrent calls share one resolution, and a
   DID whose document derives from the DID itself is resolved as usual. Every call is a resolution:
-  the caller limits how often a peer can cause one.
+  the caller limits how often a peer can cause one. A did:webvh or did:webs document of a lower
+  version than the cached one is refused with the new `DIDCacheError::OlderVersion`: a replica that
+  lags behind does not bring back a key the DID has withdrawn.
 - **Added:** `DIDCacheClient::answered_by_cache_server(did)` says whether this client asks a cache
   server for a DID. Such an answer may be older than the DID's latest document, also after
   `refresh`.

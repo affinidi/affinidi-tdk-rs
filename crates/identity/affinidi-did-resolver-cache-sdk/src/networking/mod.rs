@@ -524,6 +524,13 @@ impl WebvhVersionFloor {
         version_id.split_once('-')?.0.parse().ok()
     }
 
+    /// The number of the version recorded for `did`'s SCID.
+    pub(crate) fn number(&self, did: &str) -> Option<u64> {
+        let seen = self.seen.lock().ok()?;
+        seen.get(Self::scid(did)?)
+            .map(|(number, _)| u64::from(*number))
+    }
+
     #[cfg(all(test, feature = "agent-names"))]
     pub(crate) fn len(&self) -> usize {
         self.seen.lock().map(|seen| seen.len()).unwrap_or_default()

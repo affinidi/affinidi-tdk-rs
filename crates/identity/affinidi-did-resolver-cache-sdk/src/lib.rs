@@ -37,9 +37,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::{fmt, time::Duration};
 #[cfg(feature = "network")]
 use tokio::sync::{Mutex, mpsc, watch};
-use tracing::debug;
-#[cfg(feature = "network")]
-use tracing::warn;
+use tracing::{debug, warn};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::*;
 
@@ -55,7 +53,7 @@ mod single_flight;
 
 // Re-export resolver traits and network resolver implementations
 pub use affinidi_did_resolver_traits::{
-    AsyncResolver, MethodName, Resolution, Resolver, ResolverError,
+    AsyncResolver, MethodName, Resolution, Resolver, ResolverError, VersionedResolution,
 };
 pub use resolver::network_resolvers;
 
@@ -378,6 +376,9 @@ impl Expiry<[u64; 2], Document> for DIDExpiry {
 pub struct DIDCacheClient {
     config: DIDCacheConfig,
     cache: Cache<[u64; 2], Document>,
+    /// The version of a cached document, for a DID method that numbers them.
+    /// Says nothing once the document has left `cache`.
+    versions: Cache<[u64; 2], u64>,
     #[cfg(feature = "network")]
     network_task_tx: Option<mpsc::Sender<WSCommands>>,
     /// The connection state the network task publishes (see
@@ -431,6 +432,7 @@ impl Clone for DIDCacheClient {
         Self {
             config: self.config.clone(),
             cache: self.cache.clone(),
+            versions: self.versions.clone(),
             #[cfg(feature = "network")]
             network_task_tx: self.network_task_tx.clone(),
             #[cfg(feature = "network")]
@@ -520,6 +522,12 @@ fn is_mutable_did(did: &str) -> bool {
         .nth(1)
         .is_none_or(|m| DIDMethod::try_from(m).map_or(true, |m| m.is_mutable()))
 }
+
+/// How many cached documents' versions are remembered.
+const MAX_VERSIONS: u64 = 100_000;
+
+/// A resolved document, where it came from and its version, if known.
+type Resolved = (Document, Origin, Option<u64>);
 
 /// Where a resolved document came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,6 +743,12 @@ impl DIDCacheClient {
     /// expires when the resolution fails: a caller acting on what a peer says
     /// must not be a way to take a document away from everyone else.
     ///
+    /// Nor does an older version take its place: for did:webvh and did:webs a
+    /// document with a lower version than the cached one is refused with
+    /// [`DIDCacheError::OlderVersion`]. A host that lags behind, or answers
+    /// with the history as it was, would otherwise bring back a key the DID
+    /// has withdrawn.
+    ///
     /// Every call is a resolution, so the caller must limit how often a peer
     /// can cause one. A DID whose document derives from the DID itself
     /// (did:key, did:peer) cannot have changed and is resolved as usual.
@@ -759,9 +773,21 @@ impl DIDCacheClient {
             }
         };
         match self.resolve_once(did, &parsed_did, &method, hash).await {
-            Ok((doc, origin)) => {
+            Ok((doc, origin, version)) => {
+                if let (Some(found), Some(held)) = (version, self.held_version(did, &hash).await)
+                    && found < held
+                {
+                    warn!("{did}: the document found is version {found}; keeping version {held}");
+                    let error = DIDCacheError::OlderVersion {
+                        did: did.to_string(),
+                        found,
+                        held,
+                    };
+                    leadership.fail(&error);
+                    return Err(error);
+                }
                 if cacheable(did, &doc, origin) {
-                    self.cache.insert(hash, doc.clone()).await;
+                    self.keep(hash, doc.clone(), version).await;
                 } else {
                     self.cache.remove(&hash).await;
                 }
@@ -781,6 +807,29 @@ impl DIDCacheClient {
                 Err(error)
             }
         }
+    }
+
+    /// Cache `doc`, whose version is `version`.
+    async fn keep(&self, hash: [u64; 2], doc: Document, version: Option<u64>) {
+        match version {
+            Some(version) => self.versions.insert(hash, version).await,
+            None => self.versions.invalidate(&hash).await,
+        }
+        self.cache.insert(hash, doc).await;
+    }
+
+    /// The version of the document cached for `did`, if one is and its version
+    /// is known.
+    async fn held_version(&self, did: &str, hash: &[u64; 2]) -> Option<u64> {
+        if !self.cache.contains_key(hash) {
+            return None;
+        }
+        let kept = self.versions.get(hash).await;
+        #[cfg(all(feature = "network", feature = "did-webvh"))]
+        let kept = kept.max(self.webvh_versions.number(did));
+        #[cfg(not(all(feature = "network", feature = "did-webvh")))]
+        let _ = did;
+        kept
     }
 
     /// Whether this client asks a cache server for `did` rather than resolving
@@ -884,17 +933,17 @@ impl DIDCacheClient {
 
                     let result = self.resolve_once(did, parsed_did, method, hash).await;
                     match &result {
-                        Ok((doc, origin)) => {
+                        Ok((doc, origin, version)) => {
                             if cacheable(did, doc, *origin) {
                                 debug!("DID cached: {}", did);
-                                self.cache.insert(hash, doc.clone()).await;
+                                self.keep(hash, doc.clone(), *version).await;
                             }
                             drop(leadership);
                         }
                         Err(error) => leadership.fail(error),
                     }
 
-                    return result.map(|(doc, _)| ResolveResponse {
+                    return result.map(|(doc, ..)| ResolveResponse {
                         did: did.to_string(),
                         method: method.clone(),
                         did_hash: hash,
@@ -920,7 +969,7 @@ impl DIDCacheClient {
         parsed_did: &DID,
         method: &DIDMethod,
         hash: [u64; 2],
-    ) -> Result<(Document, Origin), DIDCacheError> {
+    ) -> Result<Resolved, DIDCacheError> {
         let _ = (did, hash, method); // some are unused without the `network` feature
 
         #[cfg(feature = "network")]
@@ -929,18 +978,19 @@ impl DIDCacheClient {
                 && !self.resolves_locally_in_network_mode(parsed_did)
                 && let Some(doc) = self.network_resolve(did, hash).await?
             {
-                return Ok((doc, Origin::Server));
+                // The version of a did:webvh answer is in `webvh_versions`.
+                return Ok((doc, Origin::Server, None));
             }
-            self.local_resolve(parsed_did)
+            self.local_resolve_versioned(parsed_did)
                 .await
-                .map(|doc| (doc, Origin::Local))
+                .map(|(doc, version)| (doc, Origin::Local, version))
         }
 
         #[cfg(not(feature = "network"))]
         {
-            self.local_resolve(parsed_did)
+            self.local_resolve_versioned(parsed_did)
                 .await
-                .map(|doc| (doc, Origin::Local))
+                .map(|(doc, version)| (doc, Origin::Local, version))
         }
     }
 
@@ -1018,14 +1068,16 @@ impl DIDCacheClient {
     /// Removes the specified DID from the cache
     /// Returns the removed DID Document if it was in the cache, or None if it was not
     pub async fn remove(&self, did: &str) -> Option<Document> {
-        self.cache.remove(&DIDCacheClient::cache_key(did)).await
+        let hash = DIDCacheClient::cache_key(did);
+        self.versions.invalidate(&hash).await;
+        self.cache.remove(&hash).await
     }
 
     /// Add a DID Document to the cache manually
     pub async fn add_did_document(&mut self, did: &str, doc: Document) {
         let hash = DIDCacheClient::cache_key(did);
         debug!("DID manually cached: {}", did);
-        self.cache.insert(hash, doc).await;
+        self.keep(hash, doc, None).await;
     }
 
     /// The did:scid source book: where each SCID's log was last found, and
@@ -1174,6 +1226,7 @@ impl DIDCacheClient {
         let mut client = Self {
             config,
             cache,
+            versions: Cache::new(MAX_VERSIONS),
             network_task_tx: None,
             network_signal: None,
             network_shutdown: None,
@@ -1197,6 +1250,7 @@ impl DIDCacheClient {
         let client = Self {
             config,
             cache,
+            versions: Cache::new(MAX_VERSIONS),
             #[cfg(feature = "did_example")]
             did_example_cache: did_example::DiDExampleCache::new(),
             resolvers,
@@ -2251,6 +2305,72 @@ mod tests {
             );
         }
         assert!(!client.answered_by_cache_server(did));
+    }
+
+    /// Answers with document after document, each with its version.
+    struct VersionedResolver(std::sync::Mutex<VecDeque<(Document, Option<u64>)>>);
+
+    impl AsyncResolver for VersionedResolver {
+        fn name(&self) -> &str {
+            "versioned-test-resolver"
+        }
+        fn resolve<'a>(
+            &'a self,
+            did: &'a DID,
+        ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+            Box::pin(async move {
+                let resolution = self.resolve_versioned(did).await?;
+                Some(resolution.map(|(doc, _)| doc))
+            })
+        }
+        fn resolve_versioned<'a>(
+            &'a self,
+            _did: &'a DID,
+        ) -> Pin<Box<dyn Future<Output = VersionedResolution> + Send + 'a>> {
+            let next = self.0.lock().unwrap().pop_front();
+            Box::pin(async move { Some(Ok(next.expect("no scripted answer left"))) })
+        }
+    }
+
+    /// A replica that lags behind, or a host that answers with the history as
+    /// it was, does not bring an older document back while a later one is
+    /// cached.
+    #[tokio::test]
+    async fn refresh_refuses_a_version_older_than_the_cached_one() {
+        let did = "did:web:example.com";
+        let doc = |version: u64| {
+            let mut doc = Document::new(did).unwrap();
+            doc.also_known_as = vec![format!("https://v{version}.example")];
+            doc
+        };
+        let mut client = basic_local_client().await;
+        let answers = [Some(2), Some(1), Some(2), Some(3), None, Some(1)];
+        client.set_resolver(
+            MethodName::Web,
+            Box::new(VersionedResolver(std::sync::Mutex::new(
+                answers.map(|v| (doc(v.unwrap_or(0)), v)).into(),
+            ))),
+        );
+        client.resolve(did).await.unwrap();
+        let refused = client.refresh(did).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                DIDCacheError::OlderVersion {
+                    found: 1,
+                    held: 2,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(client.resolve(did).await.unwrap().doc, doc(2));
+        for version in [2, 3] {
+            assert_eq!(client.refresh(did).await.unwrap().doc, doc(version));
+        }
+        // Nothing to compare with: a document without a version, or none held.
+        assert_eq!(client.refresh(did).await.unwrap().doc, doc(0));
+        assert_eq!(client.refresh(did).await.unwrap().doc, doc(1));
     }
 
     /// A document derived from its DID cannot have changed.
