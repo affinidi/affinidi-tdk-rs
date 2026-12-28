@@ -712,6 +712,10 @@ impl ATMConfigBuilder {
     /// apart, and none is asked for while the socket is down or while the
     /// transport's own caches are full.
     ///
+    /// The same is done for messages that could not be read yet, when more
+    /// than 64 of them wait at the mediator: on a key being loaded, and every
+    /// ten minutes. With this off they come with the next connect.
+    ///
     /// The status itself still reaches the application, as before. Turn this
     /// off if the application asks for redelivery on that status itself, or
     /// manages live delivery itself.

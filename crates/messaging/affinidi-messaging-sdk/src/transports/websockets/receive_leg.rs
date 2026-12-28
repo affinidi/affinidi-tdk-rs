@@ -53,8 +53,11 @@ pub(crate) const TRANSIENT_UNPACK_MIN_AGE: Duration = Duration::from_secs(3600);
 
 /// Bounds on the transient-failure memory: entries, and how long one is kept.
 /// Longer than [`TRANSIENT_UNPACK_MIN_AGE`], so an entry outlives the age it
-/// has to reach.
-const SIGHTINGS_CAPACITY: usize = 1024;
+/// has to reach. An inbox holds at most 1,000 messages at a mediator, and a
+/// message deleted here leaves no entry, so there is room for several inboxes
+/// of messages that others took off the queue meanwhile. A frame that finds no
+/// room is kept without its hour being counted until there is.
+const SIGHTINGS_CAPACITY: usize = 4096;
 const SIGHTINGS_TTL: Duration = Duration::from_secs(6 * 3600);
 
 /// What the receive-leg probe does on a watchdog tick.

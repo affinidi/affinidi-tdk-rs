@@ -52,7 +52,8 @@ pub struct ReceiveHealth {
     /// How many times an unanswered probe forced a reconnect.
     pub probe_reconnects: u64,
     /// How many times the mediator's resync signal (a live push it could not
-    /// make) made the transport ask for the inbox to be redelivered.
+    /// make), or messages that could not be read yet, made the transport ask
+    /// for the inbox to be redelivered.
     pub resync_redeliveries: u64,
     /// Inbound frames that could not be unpacked, on the live stream or a
     /// pickup drain, and were deleted from the

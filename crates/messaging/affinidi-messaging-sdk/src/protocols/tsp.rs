@@ -3637,14 +3637,6 @@ impl TspOps<'_> {
     async fn own_keys_all_tried(&self, did: &str, held: usize, qb2: &[u8]) -> Result<(), ATMError> {
         use affinidi_did_common::document::DocumentExt;
         let inner = &self.atm.inner;
-        // Of a message that is kept, its sender is proven.
-        let sender = MetaEnvelope::parse(qb2)
-            .ok()
-            .map(|envelope| envelope.sender);
-        inner.kept.sent_by(
-            &sha256::digest(BASE64_URL_SAFE_NO_PAD.encode(qb2)),
-            sender.as_deref(),
-        );
         let frame = sha256::digest(qb2);
         let Some(own) = inner.own_document(did, &frame).await? else {
             return Ok(());

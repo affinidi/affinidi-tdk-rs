@@ -23,10 +23,13 @@ unreadable message being gone after one attempt, or that acknowledges what
   minute. A key is nobody's, and the message is deleted, only when two fetches at least five minutes
   apart do not list it; a fetch that failed says nothing. A key that is held is never waited for. A
   document nothing proves (`did:web`) is no evidence: a pickup drain keeps such a message, and the
-  live stream deletes it as before.
-- **What waits for a key is bounded**, as its sender chooses the key: 100 messages for a DID from
-  senders that are not proven, 50 from one that is, 150 together. One past that is deleted at once,
-  as all of them were.
+  live stream deletes it as before, unless a drain has kept it already. A mediator offers the inbox
+  to the live stream when that connects, so a consumer that uses both may still lose one there.
+- **No message is deleted because many wait.** Whoever sends a message chooses the key it names, so
+  a limit here would let a stranger use up the places and have others' messages deleted. The
+  mediator's limits, per peer and for the inbox, bound the queue. The live stream holds copies of at
+  most 64 waiting messages per DID (4 MiB) to try again; while there are more it asks the mediator for
+  the inbox again when a key is loaded and every ten minutes, unless `with_inbox_resync(false)`.
 - **Changed (receive behaviour): what cannot be read is given up after an hour**, also on the pickup
   drains and for TSP frames, where a message that kept failing for a passing reason stayed queued
   for as long as the mediator kept it. The hour is one for the message, whichever way it is
@@ -37,8 +40,11 @@ unreadable message being gone after one attempt, or that acknowledges what
 - **Changed (receive behaviour): kept messages do not block a drain.** `send_delivery_request`,
   `send_delivery_request_frames` and `send_delivery_request_classified` read past them, with a
   larger request and then over REST. When neither reaches behind them, a warning says that newer
-  messages may be waiting. A TSP frame the caller could not read is returned again when a key was
-  loaded, and after a minute, in addition to the number asked for.
+  messages may be waiting.
+- **Changed: a TSP frame the caller could not read is returned again**, when a key was loaded and
+  otherwise about once a minute. Such frames come on top of the number asked for: up to 100 more with
+  a limit of 10. A caller that neither reports such a frame with `give_up_on_frame` nor
+  acknowledges it goes on getting it.
 - **Changed: `send_delivery_request_frames` leaves out a message that may become readable.** It
   returned it as `(None, id)`, which means "acknowledge it".
 - **Added:** `ATM::profile_set_withdrawn_kids` names keys that will never be loaded again. A message

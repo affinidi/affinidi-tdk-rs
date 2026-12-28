@@ -753,8 +753,9 @@ impl SharedState {
         let own = match self.own_document(&did, reading.frame).await {
             Ok(Some(own)) => own,
             // Nothing says whose key it is. A drain leaves the message for
-            // when the key is there; the live stream has never kept one.
-            Ok(None) if reading.receiver.is_some() => {
+            // when the key is there, and the live stream then leaves it alone
+            // too. It has never kept one itself.
+            Ok(None) if reading.receiver.is_some() || self.kept.is_kept(&did, reading.frame) => {
                 self.kept.await_keys(&did, wanted);
                 return own_key_not_loaded();
             }

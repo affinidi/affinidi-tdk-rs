@@ -11,11 +11,12 @@
  * it is deleted. The live stream, the pickup drains and TSP receive all count
  * here, so a frame's hour is one hour whichever of them offers it.
  *
- * A frame that waits for a key is one its sender chose the key of, so how many
- * of those are kept is bounded too: past [`MAX_UNPROVEN`] or
- * [`MAX_PER_SENDER`] one is deleted at once, as every such frame is without
- * this module. A mediator holds a few hundred messages for a DID and then
- * refuses more, so without a bound one peer could fill the queue.
+ * However many frames wait, none is deleted for that: whoever sends one chooses
+ * the key it names, so a stranger could otherwise use up the places before a
+ * rotation and have the messages of others deleted. The mediator bounds the
+ * queue, for each peer and altogether. What is bounded here is memory: past
+ * [`MAX_COPIES`] a frame waits at the mediator without a copy, and the live
+ * stream asks for the inbox again ([`KeptFrames::has_uncopied`]).
  *
  * It also holds what keeps such a frame from getting in the way: which ids a
  * drain has to read past, how far it has read past them over REST, a copy of
@@ -39,18 +40,6 @@ use crate::{
         UnpackFailure, UnpackSightings, classify_unpack_failure, unpack_failure_disposition,
     },
 };
-
-/// How many frames are kept for want of a key, per DID of ours: those whose
-/// sender is not proven, all together, those of one proven sender, and all of
-/// them. A mediator holds 200 by default (`queued_receive_messages_soft`).
-const MAX_UNPROVEN: usize = 100;
-const MAX_PER_SENDER: usize = 50;
-const MAX_WAITING_FOR_KEYS: usize = 150;
-
-/// How many frames' senders are remembered between their check and the
-/// decision about the frame.
-#[cfg(feature = "tsp")]
-const MAX_SENDERS: usize = 1024;
 
 /// How long a drain leaves a kept frame alone after it was last tried, unless a
 /// key is loaded.
@@ -83,8 +72,8 @@ struct Kept {
     sightings: UnpackSightings,
     copies: HashMap<String, String>,
     copied_bytes: usize,
-    /// The frames that wait for a key, with their sender where it is proven.
-    for_keys: HashMap<String, Option<String>>,
+    /// The frames the live stream offered and there was no room to copy.
+    uncopied: HashSet<String>,
     /// When a frame was last tried or handed over, and the value of `loaded`
     /// then.
     tried: HashMap<String, (u64, Instant)>,
@@ -110,7 +99,7 @@ impl Default for Kept {
             sightings: UnpackSightings::default(),
             copies: HashMap::new(),
             copied_bytes: 0,
-            for_keys: HashMap::new(),
+            uncopied: HashSet::new(),
             tried: HashMap::new(),
             handed_over: HashSet::new(),
             awaited: BTreeSet::new(),
@@ -129,7 +118,7 @@ impl Kept {
         if let Some(copy) = self.copies.remove(id) {
             self.copied_bytes -= copy.len();
         }
-        self.for_keys.remove(id);
+        self.uncopied.remove(id);
         self.tried.remove(id);
         self.handed_over.remove(id);
         if self.sightings.len() == 0 {
@@ -138,22 +127,23 @@ impl Kept {
         }
     }
 
-    /// Whether another frame from `sender` may wait for a key.
-    fn room_for(&mut self, sender: Option<&str>) -> bool {
-        // One whose record expired has been given up on.
-        let sightings = &self.sightings;
-        self.for_keys
-            .retain(|id, _| sightings.first_seen(id).is_some());
-        let of_sender = self
-            .for_keys
-            .values()
-            .filter(|from| from.as_deref() == sender)
-            .count();
-        let limit = match sender {
-            Some(_) => MAX_PER_SENDER,
-            None => MAX_UNPROVEN,
-        };
-        self.for_keys.len() < MAX_WAITING_FOR_KEYS && of_sender < limit
+    /// Drop what is recorded of frames whose sighting expired: they were taken
+    /// off the queue by somebody else, or by the mediator.
+    fn forget_expired(&mut self) {
+        let Self {
+            sightings,
+            uncopied,
+            tried,
+            handed_over,
+            ..
+        } = self;
+        let most = sightings.len();
+        if tried.len() > most || uncopied.len() > most || handed_over.len() > most {
+            let live = |id: &String| sightings.first_seen(id).is_some();
+            tried.retain(|id, _| live(id));
+            uncopied.retain(&live);
+            handed_over.retain(live);
+        }
     }
 
     fn note_tried(&mut self, id: &str) {
@@ -176,8 +166,6 @@ pub(crate) struct KeptFrames {
     by_did: Mutex<HashMap<String, Kept>>,
     /// Our own keys that will never be loaded again, by DID.
     withdrawn: Mutex<HashMap<String, HashSet<String>>>,
-    /// The proven sender of a frame that has yet to be decided on.
-    senders: Mutex<HashMap<String, String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -201,26 +189,11 @@ impl KeptFrames {
     ) -> Verdict {
         let class = classify_unpack_failure(err);
         let now = Instant::now();
-        let sender = lock(&self.senders).remove(id);
         let mut by_did = lock(&self.by_did);
         let kept = by_did.entry(did.to_string()).or_default();
         kept.handed_over.remove(id);
-        if matches!(err, ATMError::KeyNotAvailable(_))
-            && config.delete_unprocessable()
-            && kept.sightings.first_seen(id).is_none()
-        {
-            if !kept.room_for(sender.as_deref()) {
-                warn!(
-                    did,
-                    frame = id,
-                    waiting = kept.for_keys.len(),
-                    "too many inbound messages wait for a key; deleting this one at the mediator"
-                );
-                return Verdict::Drop;
-            }
-            kept.for_keys.insert(id.to_string(), sender);
-        }
         let sightings = kept.sightings.record(id, now);
+        kept.forget_expired();
         let age = kept
             .sightings
             .first_seen(id)
@@ -253,11 +226,14 @@ impl KeptFrames {
             && may_become_readable
             && !kept.copies.contains_key(id)
             && kept.sightings.first_seen(id).is_some()
-            && kept.copies.len() < MAX_COPIES
-            && kept.copied_bytes + copy.len() <= MAX_COPY_BYTES
         {
-            kept.copied_bytes += copy.len();
-            kept.copies.insert(id.to_string(), copy.to_string());
+            if kept.copies.len() < MAX_COPIES && kept.copied_bytes + copy.len() <= MAX_COPY_BYTES {
+                kept.copied_bytes += copy.len();
+                kept.copies.insert(id.to_string(), copy.to_string());
+                kept.uncopied.remove(id);
+            } else {
+                kept.uncopied.insert(id.to_string());
+            }
         }
         if sightings > 0 {
             kept.note_tried(id);
@@ -304,18 +280,13 @@ impl KeptFrames {
             .is_some_and(|kept| kept.sightings.first_seen(id).is_some())
     }
 
-    /// The sender of the frame `id`, which is about to be reported unreadable,
-    /// is proven.
-    #[cfg(feature = "tsp")]
-    pub(crate) fn sent_by(&self, id: &str, sender: Option<&str>) {
-        let mut senders = lock(&self.senders);
-        if let Some(sender) = sender {
-            // Only frames whose consumer did not report them are left behind.
-            if senders.len() >= MAX_SENDERS {
-                senders.clear();
-            }
-            senders.insert(id.to_string(), sender.to_string());
-        }
+    /// Whether the live stream has to ask the mediator for `did`'s inbox to try
+    /// all of its kept frames again: some have no copy here.
+    pub(crate) fn has_uncopied(&self, did: &str) -> bool {
+        lock(&self.by_did).get(did).is_some_and(|kept| {
+            let live = |id: &String| kept.sightings.first_seen(id).is_some();
+            kept.uncopied.iter().any(live)
+        })
     }
 
     /// Whether a drain should try the kept frame `id` again: a key was loaded
@@ -536,11 +507,11 @@ mod tests {
         let kept = KeptFrames::default();
         let config = config();
         let outage = ATMError::DIDError("the resolver is down".into());
-        for n in 0..3000 {
+        for n in 0..6000 {
             kept.unreadable(&config, DID, &format!("f{n}"), Some("x"), &outage);
         }
         assert!(kept.copies(DID).len() <= MAX_COPIES);
-        assert!(kept.counts(DID).waiting < 3000);
+        assert!(kept.counts(DID).waiting < 6000);
         tokio::time::advance(TRANSIENT_UNPACK_MIN_AGE).await;
         kept.unreadable(&config, DID, "f0", None, &outage);
         assert_eq!(
@@ -549,37 +520,38 @@ mod tests {
         );
     }
 
-    /// Nobody can fill the queue with messages for keys that never come: not a
-    /// stranger, one peer, or several.
-    #[cfg(feature = "tsp")]
-    #[tokio::test]
-    async fn frames_that_wait_for_a_key_are_bounded() {
+    /// However many frames wait, one more is kept too: those of a stranger, who
+    /// can make up any number, never cost another sender a message. Past the
+    /// copies held, the live stream is to ask for the inbox again.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_deleted_because_many_frames_wait() {
         let kept = KeptFrames::default();
         let config = config();
-        let offer = |id: &str, sender: Option<&str>| {
-            kept.sent_by(id, sender);
-            let verdict = kept.unreadable(&config, DID, id, None, &not_held());
-            verdict != Verdict::Drop
-        };
-        let kept_of = |prefix: &str, sender: Option<&str>| {
-            (0..300)
-                .filter(|n| offer(&format!("{prefix}{n}"), sender))
-                .count()
-        };
-        assert_eq!(kept_of("peer", Some("did:web:a.example")), MAX_PER_SENDER);
-        assert_eq!(kept_of("anyone", None), MAX_UNPROVEN);
-        assert!(!offer("other", Some("did:web:b.example")), "all together");
-        assert!(offer("peer0", None), "one that is kept already stays");
-        let outage = ATMError::DIDError("the resolver is down".into());
-        assert_eq!(
-            kept.unreadable(&config, DID, "outage", None, &outage),
-            Verdict::Keep { first: true },
-            "not one that waits for a key"
-        );
-        for n in 0..MAX_PER_SENDER {
-            kept.forget(DID, &format!("peer{n}"));
+        let offer = |id: &str| kept.unreadable(&config, DID, id, Some("x"), &not_held());
+        for n in 0..MAX_COPIES {
+            assert_eq!(offer(&format!("noise{n}")), Verdict::Keep { first: true });
         }
-        assert!(offer("other", Some("did:web:b.example")), "room again");
+        assert!(!kept.has_uncopied(DID));
+        // All an inbox holds, and more.
+        for n in MAX_COPIES..5000 {
+            assert_ne!(offer(&format!("noise{n}")), Verdict::Drop);
+        }
+        assert_ne!(offer("honest"), Verdict::Drop);
+        assert!(kept.has_uncopied(DID));
+        assert_eq!(kept.copies(DID).len(), MAX_COPIES);
+
+        // One without a copy has its hour too.
+        let uncopied = format!("noise{}", MAX_COPIES + 1);
+        tokio::time::advance(TRANSIENT_UNPACK_MIN_AGE).await;
+        offer(&uncopied);
+        assert_eq!(offer(&uncopied), Verdict::Drop);
+
+        for n in 0..5000 {
+            kept.forget(DID, &format!("noise{n}"));
+        }
+        assert!(!kept.has_uncopied(DID));
+        assert_eq!(offer("honest"), Verdict::Keep { first: true });
+        assert_eq!(kept.copies(DID).len(), 1, "room again");
     }
 
     #[tokio::test(start_paused = true)]

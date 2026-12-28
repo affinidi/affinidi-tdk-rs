@@ -113,6 +113,10 @@ const KEPT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const KEPT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const KEPT_RETRY_BUDGET: Duration = Duration::from_secs(5);
 
+/// How often the mediator is asked for the inbox again while frames wait there
+/// that no copy is held of. Often enough for each to be given up in its time.
+const KEPT_REDELIVERY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
 /// What the watchdog does on a tick.
 #[derive(Debug, PartialEq, Eq)]
 enum WatchdogStep {
@@ -499,6 +503,7 @@ impl WebSocketTransport {
             let mut kept_check = tokio::time::interval(KEPT_CHECK_INTERVAL);
             kept_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut kept_retried_at = tokio::time::Instant::now();
+            let mut kept_redelivered_at = kept_retried_at;
 
             let mut notify_connection: Option<oneshot::Sender<Result<(), ATMError>>> = None;
 
@@ -602,12 +607,18 @@ impl WebSocketTransport {
                     },
                     Ok(()) = keys_loaded.changed(), if !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
                         self.retry_kept(&atm).await;
+                        self.owe_kept_redelivery();
+                        kept_redelivered_at = tokio::time::Instant::now();
                     },
                     _ = kept_check.tick() => {
                         self.shared.look_for_awaited_keys(&self.profile.inner.did).await;
                         if kept_retried_at.elapsed() >= KEPT_RETRY_INTERVAL {
                             kept_retried_at = tokio::time::Instant::now();
                             self.retry_kept(&atm).await;
+                        }
+                        if kept_redelivered_at.elapsed() >= KEPT_REDELIVERY_INTERVAL {
+                            kept_redelivered_at = tokio::time::Instant::now();
+                            self.owe_kept_redelivery();
                         }
                         self.publish_kept();
                     },
@@ -1437,6 +1448,27 @@ impl WebSocketTransport {
         }
     }
 
+    /// Ask the mediator for the inbox again, when kept frames wait there that
+    /// [`Self::retry_kept`] holds no copy of. Under the same settings, and no
+    /// more often, than on the mediator's resync signal
+    /// ([`Self::redeliver_on_resync`]); otherwise they come with the next
+    /// connect.
+    fn owe_kept_redelivery(&mut self) {
+        if self.may_ask_for_redelivery() && self.shared.kept.has_uncopied(&self.profile.inner.did) {
+            self.resync.raise();
+        }
+    }
+
+    /// Whether this transport may turn live delivery off and on to have the
+    /// inbox redelivered: it is connected, the application has not turned that
+    /// off (`with_inbox_resync`), and does not manage live delivery itself
+    /// (`skip_toggle_live_delivery`).
+    fn may_ask_for_redelivery(&self) -> bool {
+        self.shared.config.inbox_resync()
+            && !self.skip_toggle_live_delivery
+            && self.web_socket.is_some()
+    }
+
     /// Frames held in the caches, waiting for the application.
     fn held_frames(&self) -> usize {
         self.inbound_cache.len() + self.packed_cache.len()
@@ -1565,19 +1597,13 @@ impl WebSocketTransport {
 
     /// Whether an unpacked inbound message is the mediator's resync signal and
     /// this transport should act on it. See [`is_resync_signal`] for what is
-    /// checked; on top of that, the transport must be connected, the
-    /// application must not have turned the behaviour off
-    /// (`with_inbox_resync`), and it must not manage live delivery itself
-    /// (`skip_toggle_live_delivery`).
+    /// checked, on top of [`Self::may_ask_for_redelivery`].
     fn resync_signal(
         &self,
         message: &affinidi_messaging_didcomm::message::Message,
         metadata: &crate::messages::compat::UnpackMetadata,
     ) -> bool {
-        if !self.shared.config.inbox_resync()
-            || self.skip_toggle_live_delivery
-            || self.web_socket.is_none()
-        {
+        if !self.may_ask_for_redelivery() {
             return false;
         }
         let Ok((own_did, mediator_did)) = self.profile.dids() else {
@@ -1648,7 +1674,8 @@ impl WebSocketTransport {
         }
         info!(
             profile = %self.profile.inner.alias,
-            "the mediator could not push some messages live; asked it to redeliver the inbox"
+            "messages wait at the mediator that it could not push live, or that could not be read \
+             yet; asked it to redeliver the inbox"
         );
         self.health.resync_redeliveries += 1;
         self.publish_health();
@@ -2852,6 +2879,34 @@ mod tests {
         assert_eq!(ws.health.unprocessable_deleted, 0);
         ws.retry_kept(&atm).await;
         assert_eq!(ws.held_frames(), 1, "once");
+    }
+
+    /// Frames that wait at the mediator with no copy here make the transport
+    /// ask for the inbox again; those it holds a copy of do not.
+    #[tokio::test]
+    async fn kept_frames_without_a_copy_are_asked_for_again() {
+        let world = resync_world(true).await;
+        let mut ws = world.transport();
+        let (client, _frames, _server) = recording_socket().await;
+        ws.web_socket = Some(client);
+        let err = ATMError::KeyNotAvailable("not loaded".into());
+        let keep = |ws: &mut WebSocketTransport, n: usize| {
+            ws.handle_unprocessable(&world.atm, &format!("f{n}"), "frame", &err);
+        };
+        keep(&mut ws, 0);
+        ws.owe_kept_redelivery();
+        assert!(!ws.resync.is_owed(), "it has a copy");
+        for n in 1..200 {
+            keep(&mut ws, n);
+        }
+        assert_eq!(ws.health.unprocessable_retained, 200, "none deleted");
+        ws.owe_kept_redelivery();
+        assert!(ws.resync.is_owed());
+
+        ws.resync.clear();
+        ws.skip_toggle_live_delivery = true;
+        ws.owe_kept_redelivery();
+        assert!(!ws.resync.is_owed(), "the application does it");
     }
 
     /// A packed frame waits for the application once, however slow it is, and

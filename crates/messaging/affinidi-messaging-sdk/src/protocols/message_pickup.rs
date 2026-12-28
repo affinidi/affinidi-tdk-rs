@@ -2403,7 +2403,7 @@ mod tests {
 
     /// A `did:web` document proves nothing, so a drain waits for any key of
     /// that DID, listed or not. The live stream deletes such a message, as it
-    /// always has.
+    /// always has, but not one a drain has kept.
     #[cfg(feature = "tsp")]
     #[tokio::test]
     async fn a_drain_keeps_messages_to_a_did_web_key_that_is_not_loaded() {
@@ -2444,9 +2444,11 @@ mod tests {
             &[(&kid, &public)],
         );
         let frame = frame.unwrap();
+        let live = atm.unpack(&frame).await.unwrap_err();
+        assert!(!live.is_transient_unpack_failure(), "{live:?}");
         let delivery = delivery_with(vec![
             Attachment::base64(BASE64_URL_SAFE_NO_PAD.encode(&frame))
-                .id("w".into())
+                .id(sha256::digest(&frame))
                 .finalize(),
         ]);
         let out = MessagePickup {}
@@ -2455,7 +2457,7 @@ mod tests {
         assert!(matches!(out[0].0, DeliveryOutcome::Retry));
         assert_eq!(atm.inner.kept.awaited_keys(&did), [kid]);
         let live = atm.unpack(&frame).await.unwrap_err();
-        assert!(!live.is_transient_unpack_failure(), "{live:?}");
+        assert!(matches!(live, ATMError::KeyNotAvailable(_)), "{live:?}");
     }
 
     /// Only a key our own document lists is waited for. One nobody has, one of

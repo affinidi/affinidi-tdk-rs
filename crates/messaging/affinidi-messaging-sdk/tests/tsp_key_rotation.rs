@@ -991,6 +991,54 @@ async fn a_message_to_our_new_key_waits_for_the_key() {
     assert_eq!(payload, b"over TSP");
 }
 
+/// A peer that sends any number of messages for keys of ours that do not exist,
+/// before we rotate or while a sender does, costs nobody a message: what is
+/// sealed to our new key, and what a rotated sender signs, stays queued.
+#[tokio::test]
+async fn made_up_keys_cost_no_other_message() {
+    let mut sender = party(ROTATING).await;
+    let mut receiver = party(ROTATING).await;
+    receiver
+        .atm
+        .unpack(&authcrypt(&sender, "key-x", "key-x", &receiver))
+        .await
+        .expect("before");
+    let renamed = |kid: &str, sender: &Party, receiver: &Party| {
+        let jwe = authcrypt(sender, "key-x", "key-x", receiver);
+        let mut jwe: Value = serde_json::from_str(&jwe).unwrap();
+        jwe["recipients"][0]["header"]["kid"] = format!("{}#{kid}", receiver.did).into();
+        jwe.to_string()
+    };
+    let stays = async |receiver: &Party, frame: &str| {
+        let err = receiver.atm.unpack(frame).await.expect_err("unreadable");
+        let id = sha256::digest(frame);
+        let gone = receiver
+            .atm
+            .give_up_on_frame(&receiver.profile, &id, frame, &err);
+        assert!(!gone, "{err:?}");
+    };
+    for n in 0..300 {
+        stays(
+            &receiver,
+            &renamed(&format!("made-up-{n}"), &sender, &receiver),
+        )
+        .await;
+    }
+
+    let new = receiver.key("key-x2").clone();
+    let secrets = receiver.atm.get_tdk().secrets_resolver().clone();
+    secrets.remove_secret(&new.id).await;
+    receiver.publish(&["key-ed", "key-x", "key-x2"], None).await;
+    stays(&receiver, &renamed("key-x2", &sender, &receiver)).await;
+
+    // A second rotation inside the minute in which one fetch is allowed.
+    sender.publish(&["key-ed2", "key-x2"], None).await;
+    let rotated = authcrypt(&sender, "key-x2", "key-x2", &receiver);
+    receiver.atm.unpack(&rotated).await.expect("fetched");
+    sender.publish(&["key-ed", "key-x"], None).await;
+    stays(&receiver, &authcrypt(&sender, "key-x", "key-x", &receiver)).await;
+}
+
 /// An id our document does not list is not nobody's on one look at it: the
 /// document is fetched, and the message kept. (That it is given up when the key
 /// is still missing minutes later is tested where the time can be set.)
