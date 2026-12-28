@@ -691,34 +691,7 @@ impl DIDCacheClient {
         &self,
         did: &str,
     ) -> Result<ResolveResponse, DIDCacheError> {
-        // Size and part-count guards, on the raw string before any decode or
-        // parse. With the `ml-dsa` feature one ML-DSA public key the DID
-        // carries does not count (see `did_size`).
-        did_size::check(
-            did,
-            self.config.max_did_size_in_bytes,
-            self.config.max_did_parts,
-        )?;
-
-        // Parse the DID string (validates "did:method:specific-id" format).
-        // This decodes each key once, and is what confirms that a key the
-        // size guard left uncounted is an ML-DSA key.
-        let parsed_did: DID = did
-            .parse()
-            .map_err(|e| DIDCacheError::DIDError(format!("Failed to parse DID: {e}")))?;
-
-        // Map the parsed method onto the cache's method tag. An unknown method is
-        // tagged `OTHER` (rather than rejected) so a registered custom resolver
-        // can still handle it; if none is registered, `local_resolve` reports it
-        // as unsupported.
-        let method: DIDMethod = parsed_did
-            .method()
-            .to_string()
-            .as_str()
-            .try_into()
-            .unwrap_or(DIDMethod::OTHER);
-
-        let hash = DIDCacheClient::cache_key(did);
+        let (parsed_did, method, hash) = self.parse_target(did)?;
 
         #[cfg(feature = "did_example")]
         // Short-circuit for example DIDs
@@ -750,6 +723,116 @@ impl DIDCacheClient {
             debug!("DID cache miss: {}", did);
             self.resolve_uncached(did, &parsed_did, &method, hash).await
         }
+    }
+
+    /// Resolve `did` again, bypassing this client's cache, and keep the
+    /// document found in place of the cached one.
+    ///
+    /// For a caller with evidence that the cached document is out of date: a
+    /// message naming a key it does not list, say, after its sender rotated.
+    /// Unlike [`remove`](Self::remove) followed by [`resolve`](Self::resolve),
+    /// the cached document stays while the resolution runs, and until it
+    /// expires when the resolution fails: a caller acting on what a peer says
+    /// must not be a way to take a document away from everyone else.
+    ///
+    /// Every call is a resolution, so the caller must limit how often a peer
+    /// can cause one. A DID whose document derives from the DID itself
+    /// (did:key, did:peer) cannot have changed and is resolved as usual.
+    /// Where [`answered_by_cache_server`](Self::answered_by_cache_server)
+    /// holds, the answer may still come from that server's own cache.
+    pub async fn refresh(&self, did: &str) -> Result<ResolveResponse, DIDCacheError> {
+        let (parsed_did, method, hash) = self.parse_target(did)?;
+        if !is_mutable_did(did) {
+            return self.resolve_document(did).await;
+        }
+        let leadership = loop {
+            match single_flight::claim(&self.inflight, hash) {
+                single_flight::Role::Leader(leadership) => break leadership,
+                // Whether that resolution finished or was cancelled does not
+                // show, so its answer is not taken for a fresh one; its failure
+                // is.
+                single_flight::Role::Follower(receiver) => {
+                    if let Some(error) = single_flight::follow(receiver).await {
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        match self.resolve_once(did, &parsed_did, &method, hash).await {
+            Ok((doc, origin)) => {
+                if cacheable(did, &doc, origin) {
+                    self.cache.insert(hash, doc.clone()).await;
+                } else {
+                    self.cache.remove(&hash).await;
+                }
+                drop(leadership);
+                debug!("DID refreshed: {}", did);
+                Ok(ResolveResponse {
+                    did: did.to_string(),
+                    method,
+                    did_hash: hash,
+                    doc,
+                    cache_hit: false,
+                    shortcut: None,
+                })
+            }
+            Err(error) => {
+                leadership.fail(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether this client asks a cache server for `did` rather than resolving
+    /// it itself. The server keeps a cache of its own, so its answer, even to
+    /// [`refresh`](Self::refresh), may be older than the DID's latest
+    /// document.
+    pub fn answered_by_cache_server(&self, did: &str) -> bool {
+        #[cfg(feature = "network")]
+        {
+            self.config.service_address.is_some()
+                && did
+                    .parse::<DID>()
+                    .is_ok_and(|did| !self.resolves_locally_in_network_mode(&did))
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = did;
+            false
+        }
+    }
+
+    /// Check `did`'s size, parse it, and give the method and cache key it
+    /// resolves under.
+    fn parse_target(&self, did: &str) -> Result<(DID, DIDMethod, [u64; 2]), DIDCacheError> {
+        // Size and part-count guards, on the raw string before any decode or
+        // parse. With the `ml-dsa` feature one ML-DSA public key the DID
+        // carries does not count (see `did_size`).
+        did_size::check(
+            did,
+            self.config.max_did_size_in_bytes,
+            self.config.max_did_parts,
+        )?;
+
+        // Parse the DID string (validates "did:method:specific-id" format).
+        // This decodes each key once, and is what confirms that a key the
+        // size guard left uncounted is an ML-DSA key.
+        let parsed_did: DID = did
+            .parse()
+            .map_err(|e| DIDCacheError::DIDError(format!("Failed to parse DID: {e}")))?;
+
+        // Map the parsed method onto the cache's method tag. An unknown method is
+        // tagged `OTHER` (rather than rejected) so a registered custom resolver
+        // can still handle it; if none is registered, `local_resolve` reports it
+        // as unsupported.
+        let method: DIDMethod = parsed_did
+            .method()
+            .to_string()
+            .as_str()
+            .try_into()
+            .unwrap_or(DIDMethod::OTHER);
+
+        Ok((parsed_did, method, DIDCacheClient::cache_key(did)))
     }
 
     /// Resolve a DID that wasn't in the cache, with single-flight dedup: when
@@ -2105,6 +2188,77 @@ mod tests {
             1,
             "10 concurrent misses for one DID must trigger exactly one resolution"
         );
+    }
+
+    /// Answers in turn, then fails.
+    struct ScriptedResolver(std::sync::Mutex<VecDeque<Result<Document, ResolverError>>>);
+
+    impl AsyncResolver for ScriptedResolver {
+        fn name(&self) -> &str {
+            "scripted-test-resolver"
+        }
+        fn resolve<'a>(
+            &'a self,
+            _did: &'a DID,
+        ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+            let next = self.0.lock().unwrap().pop_front();
+            Box::pin(async move { Some(next.expect("no scripted answer left")) })
+        }
+    }
+
+    /// `refresh` replaces the cached document with the one it finds, and
+    /// keeps the cached one when it fails.
+    #[tokio::test]
+    async fn refresh_replaces_the_cached_document_and_a_failure_keeps_it() {
+        let did = "did:web:example.com";
+        let doc = |also: &str| {
+            let mut doc = Document::new(did).unwrap();
+            doc.also_known_as = vec![also.to_string()];
+            doc
+        };
+        let outage = || {
+            ResolverError::NetworkFetch(affinidi_did_resolver_traits::NetworkFetchError::new(
+                "connection refused",
+            ))
+        };
+        let mut client = basic_local_client().await;
+        client.set_resolver(
+            MethodName::Web,
+            Box::new(ScriptedResolver(std::sync::Mutex::new(VecDeque::from([
+                Ok(doc("https://one.example")),
+                Ok(doc("https://two.example")),
+                Err(outage()),
+                Err(ResolverError::ResolutionFailed("gone".into())),
+            ])))),
+        );
+
+        assert_eq!(
+            client.resolve(did).await.unwrap().doc,
+            doc("https://one.example")
+        );
+        let refreshed = client.refresh(did).await.unwrap();
+        assert!(!refreshed.cache_hit);
+        assert_eq!(refreshed.doc, doc("https://two.example"));
+        let cached = client.resolve(did).await.unwrap();
+        assert!(cached.cache_hit);
+        assert_eq!(cached.doc, doc("https://two.example"));
+
+        for _ in 0..2 {
+            assert!(client.refresh(did).await.is_err());
+            assert_eq!(
+                client.resolve(did).await.unwrap().doc,
+                doc("https://two.example")
+            );
+        }
+        assert!(!client.answered_by_cache_server(did));
+    }
+
+    /// A document derived from its DID cannot have changed.
+    #[tokio::test]
+    async fn refresh_of_an_immutable_did_uses_the_cache() {
+        let client = basic_local_client().await;
+        client.resolve(DID_KEY).await.unwrap();
+        assert!(client.refresh(DID_KEY).await.unwrap().cache_hit);
     }
 
     /// A caller that times out cancels the leader mid-resolution. The next
