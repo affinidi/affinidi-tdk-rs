@@ -104,6 +104,12 @@ mediator whose DID document has no websocket endpoint is refused at once with
   `send_delivery_request_frames` drain the mediator's queue. A delivered
   message keeps its sender's `id`; acknowledge it with
   `UnpackMetadata::sha256_hash`, the mediator's id for it.
+- A message that cannot be read yet stays at the mediator for up to an hour: its
+  sender's DID document cannot be fetched, or it is sealed to a key our own DID
+  document lists and this process has not loaded. It is tried again when a key
+  is loaded (`profile_keys_changed` makes that immediate), and newer messages
+  are read past it. After the hour it is deleted. Name keys you have withdrawn
+  with `profile_set_withdrawn_kids`: a message sealed to one is deleted at once.
 
 ### One inbound channel for every profile
 
@@ -138,7 +144,10 @@ if let Some(health) = alice.receive_health().await {
 
 `ReceiveHealth` also reports the receive-leg probe (a live-delivery request
 sent when inbound has been silent for `with_receive_probe`, default 60s, with
-a reconnect if it goes unanswered) and frames that could not be unpacked.
+a reconnect if it goes unanswered) and frames that could not be unpacked:
+`unprocessable_retained` are waiting at the mediator,
+`unprocessable_retained_total` ever waited, `unprocessable_deleted` were given
+up.
 
 When the mediator cannot push a message live to a connected socket, it keeps
 it in the inbox and sends an unthreaded Message Pickup `status` saying how many

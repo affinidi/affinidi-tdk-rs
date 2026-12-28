@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.60.2"
+version = "0.60.3"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -80,7 +80,7 @@ async-trait.workspace = true
 ## Pure-TSP auth handler needs the resolver-cache types named by the
 ## `CustomAuthHandler` trait it implements (tsp feature only).
 # Always on: unpack classifies a resolver failure by its error type.
-affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+affinidi-did-resolver-cache-sdk = { version = "0.11.8", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 ## The HTTP client type `affinidi-tdk-common` hands out. Named directly so a
 ## non-success response can be read into `HttpStatusError` with its headers.
 ## Named only to recognise hyper's `IncompleteMessage` / closed-connection
@@ -130,7 +130,7 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 # A did:scid sender, from a signed did:webvh log served on loopback.
 didwebvh-rs = "0.11"
-affinidi-did-resolver-cache-sdk = { version = "0.11.0", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+affinidi-did-resolver-cache-sdk = { version = "0.11.8", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 clap = { workspace = true, features = ["derive"] }
 console = "0.16"
 dialoguer = "0.12"

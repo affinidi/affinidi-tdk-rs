@@ -551,12 +551,7 @@ async fn ml_dsa_44_and_87_signed_messages_verify_against_the_signer_document() {
 #[tokio::test]
 async fn an_ml_dsa_signature_of_another_parameter_set_than_the_key_is_refused() {
     use affinidi_messaging_didcomm::jws::verify::MlDsaParameterSet;
-    let (alice, bob) = (party(OptIn::None).await, party(OptIn::None).await);
-    let message = Message::build("m-4", "example/v1", json!({"k": 4}))
-        .from(alice.did.clone())
-        .to(bob.did.clone())
-        .finalize();
-    let payload = message.to_json().unwrap();
+    let alice = party(OptIn::None).await;
     // (kid's key, set and key the JWS is actually signed with)
     for (fragment, set, secret) in [
         ("key-sig", MlDsaParameterSet::MlDsa44, &alice.signing_44),
@@ -569,6 +564,14 @@ async fn an_ml_dsa_signature_of_another_parameter_set_than_the_key_is_refused() 
             &alice.signing_44,
         ),
     ] {
+        // A receiver of its own: one receiver fetches the signer's document
+        // again once a minute at most, and until then only keeps the message.
+        let bob = party(OptIn::None).await;
+        let message = Message::build("m-4", "example/v1", json!({"k": 4}))
+            .from(alice.did.clone())
+            .to(bob.did.clone())
+            .finalize();
+        let payload = message.to_json().unwrap();
         let kid = format!("{}#{fragment}", alice.did);
         let jws = sign::sign_ml_dsa(&payload, &kid, set, &seed_of(secret)).unwrap();
         let Err(err) = bob.atm.unpack(&jws).await else {

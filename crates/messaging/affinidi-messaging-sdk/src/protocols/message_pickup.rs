@@ -22,7 +22,9 @@ use uuid::Uuid;
 use crate::{
     ATM,
     errors::ATMError,
-    messages::GenericDataStruct,
+    messages::{
+        FetchDeletePolicy, GenericDataStruct, MessageList, fetch::FetchOptions, kept::Verdict,
+    },
     profiles::ATMProfile,
     transports::{
         SendMessageResponse,
@@ -95,8 +97,10 @@ enum RejectKind {
     /// Refused by the configured unpack policy (`UnexpectedEnvelope`,
     /// `AddressingMismatch`).
     PolicyRejected,
-    /// Failed for a reason that may clear later (e.g. an unresolvable signer).
-    Transient,
+    /// Not readable now, but maybe later (e.g. an unresolvable signer, or one
+    /// of our keys that is not loaded). Left at the mediator, within the
+    /// bounds of [`crate::messages::kept`].
+    Kept,
 }
 
 /// A rejected delivery attachment: what went wrong, the raw payload as
@@ -121,12 +125,16 @@ enum Classified {
 /// Classify one delivery attachment: decode it, sniff TSP, and DIDComm-unpack
 /// anything else under the configured unpack policy.
 ///
-/// The single classifier behind both pickup drains
+/// The single classifier behind every pickup drain
 /// ([`MessagePickup::_handle_delivery`] and, with the `tsp` feature,
 /// `MessagePickup::_handle_delivery_frames`), so they agree on what each
 /// attachment is (#1148). It reports and deletes nothing: each drain applies
 /// its own disposition to the result.
-async fn classify_attachment(atm: &ATM, attachment: &Attachment) -> Classified {
+async fn classify_attachment(
+    atm: &ATM,
+    profile: &ATMProfile,
+    attachment: &Attachment,
+) -> Classified {
     let reject = |kind, raw, reason| Classified::Rejected(Rejected { kind, raw, reason });
 
     let Some(b64) = &attachment.data.base64 else {
@@ -156,6 +164,19 @@ async fn classify_attachment(atm: &ATM, attachment: &Attachment) -> Classified {
         }
     };
 
+    classify_packed(atm, profile, attachment.id.as_deref(), decoded).await
+}
+
+/// [`classify_attachment`] on the frame itself, `id` being the mediator's id
+/// for it.
+async fn classify_packed(
+    atm: &ATM,
+    profile: &ATMProfile,
+    id: Option<&str>,
+    decoded: String,
+) -> Classified {
+    let reject = |kind, raw, reason| Classified::Rejected(Rejected { kind, raw, reason });
+
     // Sniffed before the DIDComm unpacker sees it; the same classifier
     // `TspOps::is_tsp` delegates to, available in every build.
     if crate::tsp_wire::looks_like_tsp(&decoded) {
@@ -177,8 +198,11 @@ async fn classify_attachment(atm: &ATM, attachment: &Attachment) -> Classified {
         // mediator ids a stored message, so it equals the attachment id. Should
         // a mediator name it differently, its id is the one an ack must carry.
         Ok((m, mut u)) => {
-            if let Some(attachment_id) = &attachment.id
-                && *attachment_id != u.sha256_hash
+            if let Some(id) = id {
+                atm.inner.kept.forget(&profile.inner.did, id);
+            }
+            if let Some(attachment_id) = id
+                && attachment_id != u.sha256_hash
             {
                 debug!(
                     "delivery attachment id ({attachment_id}) differs from the message hash \
@@ -197,7 +221,21 @@ async fn classify_attachment(atm: &ATM, attachment: &Attachment) -> Classified {
         Err(e @ (ATMError::UnexpectedEnvelope(_) | ATMError::AddressingMismatch(_))) => {
             reject(RejectKind::PolicyRejected, decoded, e.to_string())
         }
-        Err(e) => reject(RejectKind::Transient, decoded, e.to_string()),
+        // As on the live stream: kept for a while when it may still become
+        // readable, given up otherwise.
+        Err(e) => {
+            let hash = sha256::digest(decoded.as_str());
+            let id = id.unwrap_or(&hash);
+            let kept = &atm.inner.kept;
+            let did = &profile.inner.did;
+            match kept.unreadable(&atm.inner.config, did, id, None, &e) {
+                Verdict::Keep { .. } => reject(RejectKind::Kept, decoded, e.to_string()),
+                Verdict::Drop => {
+                    kept.dropped(did, id);
+                    reject(RejectKind::Undeliverable, decoded, e.to_string())
+                }
+            }
+        }
     }
 }
 
@@ -210,6 +248,232 @@ async fn delete_if_present(atm: &ATM, profile: &Arc<ATMProfile>, id: &Option<Str
     {
         warn!("Couldn't delete unprocessable message id({id}): {e:?}");
     }
+}
+
+/// How many messages a delivery request asks for when the caller does not say,
+/// and the most a mediator returns for one.
+const DEFAULT_DELIVERY: usize = 10;
+const MAX_DELIVERY: usize = 100;
+
+/// Bounds on one drain's requests while all it finds are messages to keep.
+const MAX_DELIVERY_ROUNDS: usize = 10;
+const MAX_REST_PAGES: usize = 20;
+
+/// What the mediator offers of one profile's queue.
+trait Queue: Sync {
+    /// Up to `limit` messages from its head, `None` when their delivery is not
+    /// waited for.
+    fn head(
+        &self,
+        limit: usize,
+    ) -> impl Future<Output = Result<Option<Vec<Attachment>>, ATMError>> + Send;
+
+    /// Up to [`MAX_DELIVERY`] messages behind the stream id `after`, or from
+    /// the head.
+    fn after(
+        &self,
+        after: Option<String>,
+    ) -> impl Future<Output = Result<MessageList, ATMError>> + Send;
+}
+
+/// The queue at the profile's mediator.
+struct MediatorQueue<'a> {
+    atm: &'a ATM,
+    profile: &'a Arc<ATMProfile>,
+    wait_for_response: bool,
+}
+
+impl Queue for MediatorQueue<'_> {
+    async fn head(&self, limit: usize) -> Result<Option<Vec<Attachment>>, ATMError> {
+        let delivery = MessagePickup::default()
+            ._request_delivery(self.atm, self.profile, Some(limit), self.wait_for_response)
+            .await?;
+        Ok(delivery.map(|message| message.attachments.unwrap_or_default()))
+    }
+
+    async fn after(&self, after: Option<String>) -> Result<MessageList, ATMError> {
+        let options = FetchOptions {
+            limit: MAX_DELIVERY,
+            start_id: after,
+            delete_policy: FetchDeletePolicy::DoNotDelete,
+        };
+        Ok(self
+            .atm
+            .fetch_messages(self.profile, &options)
+            .await?
+            .success)
+    }
+}
+
+/// Which of the drains is reading. They differ only in what they do with a
+/// message no handler can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// [`MessagePickup::send_delivery_request`]: DIDComm only, and it deletes
+    /// what it cannot take itself.
+    Messages,
+    /// `send_delivery_request_frames`: the caller acks what it cannot take.
+    #[cfg(feature = "tsp")]
+    Frames,
+    /// `send_delivery_request_classified`: the same, but told apart from what
+    /// may be readable later.
+    #[cfg(feature = "tsp")]
+    Classified,
+}
+
+/// What became of one queued message, with the mediator's id for it, which only
+/// the drains of the `tsp` feature return.
+#[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+enum Settled {
+    /// For the caller to handle.
+    Frame(InboundFrame, Option<String>),
+    /// Of no use to anybody, and reported on the unprocessable channel.
+    Rejected(Option<String>),
+    /// Left at the mediator.
+    Left(Option<String>),
+}
+
+impl Settled {
+    /// Whether it counts against the number of messages asked for.
+    fn is_taken(&self) -> bool {
+        !matches!(self, Self::Left(_))
+    }
+}
+
+impl Reader {
+    /// Decide what becomes of one queued message.
+    ///
+    /// An attachment is handled by *recoverability*:
+    /// - **Non-recoverable** — malformed base64/utf8, an unsupported attachment
+    ///   type, an undecryptable message, a cryptographically invalid signature,
+    ///   or a TSP frame on the DIDComm-only drain — can never become
+    ///   processable here, so it is rejected: **always deleted from the
+    ///   mediator** (best-effort, by its message id) by this drain or by its
+    ///   caller, to stop it being redelivered every pickup (which would stall
+    ///   the queue and, under backpressure, the mediator connection).
+    /// - **Policy-rejected** — a disallowed wrapping (`UnexpectedEnvelope`) or an
+    ///   addressing mismatch (`AddressingMismatch`) — is **rejected by default**,
+    ///   because the mediator's per-recipient queue is bounded (a fixed message
+    ///   limit) and a retained reject is redelivered every pickup, so it would
+    ///   accumulate and fill the queue, blocking new inbound messages. Opt in to
+    ///   *retain* these (e.g. for a bounded window during an `unpack_policy`
+    ///   upgrade) via
+    ///   [`ATMConfigBuilder::with_purge_policy_rejected_messages(false)`](crate::config::ATMConfigBuilder::with_purge_policy_rejected_messages).
+    /// - **Not readable yet** — an unresolvable signer DID, a key of ours that
+    ///   is not loaded — is left queued, within the bounds of
+    ///   [`crate::messages::kept`].
+    ///
+    /// Every rejected attachment is reported on the optional
+    /// unprocessable-message channel *before* any deletion, so a consumer can
+    /// observe or quarantine it.
+    async fn settle(
+        self,
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        id: Option<String>,
+        classified: Classified,
+    ) -> Settled {
+        let rejected = match classified {
+            Classified::DidComm(m, u) => {
+                return Settled::Frame(InboundFrame::DidComm(m, u), id);
+            }
+            // Name a TSP frame instead of letting it reach the DIDComm
+            // unpacker. On the DIDComm-only pickup path a TSP frame cannot be
+            // delivered either way — but "this is TSP and this stream doesn't
+            // carry TSP" is a diagnosis, where the unpack failure is `Cannot
+            // parse message as JSON ... invalid number at line 1 column 2`
+            // (CESR qb64 opens with `-`), which names nothing an operator can
+            // act on. Purged like any other undeliverable attachment so the
+            // mediator stops redelivering it every pickup cycle.
+            Classified::Tsp(frame) if self == Reader::Messages => {
+                warn!(
+                    "Undeliverable attachment: a TSP frame arrived on a DIDComm-only \
+                     pickup stream; purging. id({id:?}). The frame is not corrupt — either \
+                     this build lacks the `tsp` feature, or this consumer is using the \
+                     DIDComm-only pickup path (use `live_stream_next_frame` to \
+                     multiplex TSP + DIDComm)."
+                );
+                Rejected {
+                    kind: RejectKind::Undeliverable,
+                    raw: frame,
+                    reason: "TSP frame received on a DIDComm-only pickup stream".to_string(),
+                }
+            }
+            Classified::Tsp(frame) => {
+                return Settled::Frame(InboundFrame::Tsp(Box::new(frame)), id);
+            }
+            Classified::Rejected(rejected) => rejected,
+        };
+
+        // `send_delivery_request_frames` has no way to say "leave it", so what
+        // policy rejects is always the caller's to ack.
+        #[cfg(feature = "tsp")]
+        let caller_acks = self == Reader::Frames;
+        #[cfg(not(feature = "tsp"))]
+        let caller_acks = false;
+        let left = match rejected.kind {
+            RejectKind::Kept => return Settled::Left(id),
+            RejectKind::Undeliverable => false,
+            RejectKind::PolicyRejected => {
+                !caller_acks && !atm.inner.config.purge_policy_rejected_messages()
+            }
+        };
+        warn!(
+            "{} ({}); {}. id({id:?})",
+            if rejected.kind == RejectKind::PolicyRejected {
+                "Policy-rejected message"
+            } else {
+                "Undeliverable attachment"
+            },
+            rejected.reason,
+            if left { "retained" } else { "rejected" },
+        );
+        emit_unprocessable(atm, id.clone(), rejected.raw, rejected.reason);
+        if left {
+            return Settled::Left(id);
+        }
+        if self == Reader::Messages {
+            delete_if_present(atm, profile, &id).await;
+        }
+        Settled::Rejected(id)
+    }
+}
+
+/// The DIDComm messages among `settled`.
+fn messages_of(settled: Vec<Settled>) -> Vec<(Message, UnpackMetadata)> {
+    settled
+        .into_iter()
+        .filter_map(|one| match one {
+            Settled::Frame(InboundFrame::DidComm(m, u), _) => Some((*m, *u)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `settled` as [`MessagePickup::send_delivery_request_frames`] returns it.
+#[cfg(feature = "tsp")]
+fn frames_of(settled: Vec<Settled>) -> Vec<(Option<InboundFrame>, String)> {
+    settled
+        .into_iter()
+        .filter_map(|one| match one {
+            Settled::Frame(frame, Some(id)) => Some((Some(frame), id)),
+            Settled::Rejected(Some(id)) => Some((None, id)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `settled` as [`MessagePickup::send_delivery_request_classified`] returns it.
+#[cfg(feature = "tsp")]
+fn classified_of(settled: Vec<Settled>) -> Vec<(DeliveryOutcome, String)> {
+    settled
+        .into_iter()
+        .filter_map(|one| match one {
+            Settled::Frame(frame, id) => Some((DeliveryOutcome::Frame(frame), id?)),
+            Settled::Rejected(id) => Some((DeliveryOutcome::Reject, id?)),
+            Settled::Left(id) => Some((DeliveryOutcome::Retry, id?)),
+        })
+        .collect()
 }
 
 /// How long a request/response exchange waits for its reply over the
@@ -878,6 +1142,13 @@ impl MessagePickup {
     /// for it (the delivery attachment id). This used to return the message
     /// with `id` overwritten by the attachment id, which made a reply threaded
     /// on it point at the mediator's id instead of the sender's.
+    ///
+    /// A message that cannot be read yet stays at the mediator (see
+    /// [`ATM::give_up_on_frame`] for how long) and is read past: the request
+    /// asks for that many more, so such messages neither appear here nor hide
+    /// the ones behind them. Past the 100 a mediator returns at a time, the
+    /// queue is read on over the mediator's REST API; when that is not
+    /// available, a warning says that messages may be waiting.
     pub async fn send_delivery_request(
         &self,
         atm: &ATM,
@@ -885,13 +1156,20 @@ impl MessagePickup {
         limit: Option<usize>,
         wait_for_response: bool,
     ) -> Result<Vec<(Message, UnpackMetadata)>, ATMError> {
-        match self
-            ._request_delivery(atm, profile, limit, wait_for_response)
-            .await?
-        {
-            Some(message) => self._handle_delivery(atm, profile, &message).await,
-            None => Ok(Vec::new()),
-        }
+        let settled = self
+            .drain(
+                atm,
+                profile,
+                limit,
+                &MediatorQueue {
+                    atm,
+                    profile,
+                    wait_for_response,
+                },
+                Reader::Messages,
+            )
+            .await?;
+        Ok(messages_of(settled))
     }
 
     /// TSP-aware sibling of [`send_delivery_request`]: returns each queued
@@ -899,7 +1177,10 @@ impl MessagePickup {
     /// attachment id needed to acknowledge/delete it — so an offline-sync
     /// consumer can route TSP frames to a TSP handler instead of DIDComm-
     /// unpacking (and looping on) them. Undeliverable attachments yield
-    /// `(None, id)` so the caller still acks them. Requires the `tsp` feature.
+    /// `(None, id)` so the caller still acks them. One that may become readable
+    /// is not returned at all: it stays queued, as described on
+    /// [`send_delivery_request`](Self::send_delivery_request). Requires the
+    /// `tsp` feature.
     #[cfg(feature = "tsp")]
     pub async fn send_delivery_request_frames(
         &self,
@@ -908,13 +1189,20 @@ impl MessagePickup {
         limit: Option<usize>,
         wait_for_response: bool,
     ) -> Result<Vec<(Option<InboundFrame>, String)>, ATMError> {
-        match self
-            ._request_delivery(atm, profile, limit, wait_for_response)
-            .await?
-        {
-            Some(message) => self._handle_delivery_frames(atm, &message).await,
-            None => Ok(Vec::new()),
-        }
+        let settled = self
+            .drain(
+                atm,
+                profile,
+                limit,
+                &MediatorQueue {
+                    atm,
+                    profile,
+                    wait_for_response,
+                },
+                Reader::Frames,
+            )
+            .await?;
+        Ok(frames_of(settled))
     }
 
     /// Like [`send_delivery_request_frames`](Self::send_delivery_request_frames),
@@ -937,13 +1225,156 @@ impl MessagePickup {
         limit: Option<usize>,
         wait_for_response: bool,
     ) -> Result<Vec<(DeliveryOutcome, String)>, ATMError> {
-        match self
-            ._request_delivery(atm, profile, limit, wait_for_response)
-            .await?
-        {
-            Some(message) => Ok(self._handle_delivery_classified(atm, &message).await),
-            None => Ok(Vec::new()),
+        let settled = self
+            .drain(
+                atm,
+                profile,
+                limit,
+                &MediatorQueue {
+                    atm,
+                    profile,
+                    wait_for_response,
+                },
+                Reader::Classified,
+            )
+            .await?;
+        Ok(classified_of(settled))
+    }
+
+    /// Fetch up to `limit` queued messages that `reader` can take, reading past
+    /// the ones kept because they cannot be read yet
+    /// ([`crate::messages::kept`]).
+    ///
+    /// A delivery request always starts at the head of the queue, so it asks
+    /// for as many more as are kept. A mediator returns at most
+    /// [`MAX_DELIVERY`]; when that many come back and none is of use, the rest
+    /// is read with [`read_past_kept`](Self::read_past_kept).
+    async fn drain(
+        &self,
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        limit: Option<usize>,
+        queue: &impl Queue,
+        reader: Reader,
+    ) -> Result<Vec<Settled>, ATMError> {
+        let limit = limit.unwrap_or(DEFAULT_DELIVERY);
+        let kept = &atm.inner.kept;
+        let did = &profile.inner.did;
+        let mut settled = Vec::new();
+        // Each round but the last finds more messages to keep, so the next
+        // asks for more, until the most a mediator returns.
+        for _ in 0..MAX_DELIVERY_ROUNDS {
+            let waiting = kept.counts(did).waiting as usize;
+            let ask = limit.max((limit + waiting).min(MAX_DELIVERY));
+            let Some(attachments) = queue.head(ask).await? else {
+                return Ok(settled);
+            };
+            let taken = self
+                .settle(atm, profile, &attachments, limit, reader, &mut settled)
+                .await;
+            if taken > 0 || attachments.len() < ask {
+                kept.set_behind(did, false);
+                return Ok(settled);
+            }
+            if ask >= MAX_DELIVERY || kept.counts(did).waiting as usize <= waiting {
+                break;
+            }
         }
+        if let Err(e) = self
+            .read_past_kept(atm, profile, limit, queue, reader, &mut settled)
+            .await
+        {
+            if kept.set_behind(did, true) {
+                warn!(
+                    profile = %profile.inner.alias,
+                    error = %e,
+                    "every message the mediator returned is one that cannot be read yet, and the \
+                     queue behind them could not be read over REST: newer messages may be waiting"
+                );
+            }
+        } else {
+            kept.set_behind(did, false);
+        }
+        Ok(settled)
+    }
+
+    /// Read `profile`'s queue over REST, which can start after a given message,
+    /// from behind the kept messages.
+    async fn read_past_kept(
+        &self,
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        limit: usize,
+        queue: &impl Queue,
+        reader: Reader,
+        settled: &mut Vec<Settled>,
+    ) -> Result<(), ATMError> {
+        let kept = &atm.inner.kept;
+        let did = &profile.inner.did;
+        for _ in 0..MAX_REST_PAGES {
+            let page = queue.after(kept.cursor(did)).await?;
+            let full = page.len() >= MAX_DELIVERY;
+            let mut taken = 0;
+            for element in page {
+                // The mediator's id is a hash of the message, so the copy a
+                // delivery request returned has the same one.
+                if let Some(frame) = element.msg
+                    && !kept.is_kept(did, &element.msg_id)
+                {
+                    let classified =
+                        classify_packed(atm, profile, Some(&element.msg_id), frame).await;
+                    let one = reader
+                        .settle(atm, profile, Some(element.msg_id), classified)
+                        .await;
+                    taken += usize::from(one.is_taken());
+                    settled.push(one);
+                }
+                if taken == 0
+                    && let Some(stream_id) = element.receive_id
+                {
+                    kept.advance_cursor(did, stream_id);
+                }
+                if taken >= limit {
+                    break;
+                }
+            }
+            if taken > 0 || !full {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Settle `attachments` for `reader`, stopping once it has `limit` to take.
+    /// Returns how many it has.
+    async fn settle(
+        &self,
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        attachments: &[Attachment],
+        limit: usize,
+        reader: Reader,
+        settled: &mut Vec<Settled>,
+    ) -> usize {
+        let mut taken = 0;
+        for attachment in attachments {
+            if taken >= limit {
+                break;
+            }
+            // Without an id it can't be acked individually; leaving it queued
+            // is preferable to acking the wrong message.
+            if attachment.id.is_none() && reader != Reader::Messages {
+                warn!("Delivery attachment has no id; cannot ack — skipping");
+                continue;
+            }
+            let classified = classify_attachment(atm, profile, attachment).await;
+            let one = reader
+                .settle(atm, profile, attachment.id.clone(), classified)
+                .await;
+            taken += usize::from(one.is_taken());
+            settled.push(one);
+        }
+        taken
     }
 
     /// Send a Message-Pickup 3.0 delivery-request and return the mediator's
@@ -968,7 +1399,7 @@ impl MessagePickup {
 
             let body = MessagePickupDeliveryRequest {
                 recipient_did: profile_did.into(),
-                limit: limit.unwrap_or(10),
+                limit: limit.unwrap_or(DEFAULT_DELIVERY),
             };
 
             let now = SystemTime::now()
@@ -1021,235 +1452,62 @@ impl MessagePickup {
         .await
     }
 
-    /// The drain behind [`send_delivery_request_classified`]: classify each
-    /// attachment with [`classify_attachment`] and decide it the way
-    /// [`_handle_delivery`] does — non-recoverable and (by default)
-    /// policy-rejected attachments are reported and marked `Reject`;
-    /// transient failures, and policy rejects retained by configuration, are
-    /// marked `Retry` and not reported — but delete nothing itself.
-    #[cfg(feature = "tsp")]
-    pub(crate) async fn _handle_delivery_classified(
-        &self,
-        atm: &ATM,
-        message: &Message,
-    ) -> Vec<(DeliveryOutcome, String)> {
-        let mut out = Vec::new();
-        let Some(attachments) = &message.attachments else {
-            return out;
-        };
-        for attachment in attachments {
-            let Some(id) = attachment.id.clone() else {
-                warn!("Delivery attachment has no id; cannot ack — skipping");
-                continue;
-            };
-            let outcome = match classify_attachment(atm, attachment).await {
-                Classified::DidComm(m, u) => DeliveryOutcome::Frame(InboundFrame::DidComm(m, u)),
-                Classified::Tsp(frame) => {
-                    DeliveryOutcome::Frame(InboundFrame::Tsp(Box::new(frame)))
-                }
-                Classified::Rejected(rejected) => match rejected.kind {
-                    RejectKind::Undeliverable => {
-                        warn!(
-                            "Undeliverable attachment ({}); reject. id({id})",
-                            rejected.reason
-                        );
-                        emit_unprocessable(atm, Some(id.clone()), rejected.raw, rejected.reason);
-                        DeliveryOutcome::Reject
-                    }
-                    RejectKind::PolicyRejected => {
-                        let purge = atm.inner.config.purge_policy_rejected_messages();
-                        warn!(
-                            "Policy-rejected message ({}); {}. id({id})",
-                            rejected.reason,
-                            if purge { "reject" } else { "retained" },
-                        );
-                        emit_unprocessable(atm, Some(id.clone()), rejected.raw, rejected.reason);
-                        if purge {
-                            DeliveryOutcome::Reject
-                        } else {
-                            DeliveryOutcome::Retry
-                        }
-                    }
-                    RejectKind::Transient => {
-                        warn!(
-                            "Error unpacking message ({}); left queued for retry. id({id})",
-                            rejected.reason
-                        );
-                        DeliveryOutcome::Retry
-                    }
-                },
-            };
-            out.push((outcome, id));
-        }
-        out
-    }
-
-    /// TSP-aware sibling of [`_handle_delivery`]: return each delivered
-    /// attachment as an [`InboundFrame`] paired with the attachment id needed
-    /// to ack/delete it.
-    ///
-    /// Both drains classify attachments with the same
-    /// [`classify_attachment`]; they differ only in what they do with the
-    /// result (#1148). This one deletes nothing itself: an attachment no
-    /// consumer can take — bad base64/utf8, an unsupported type, or a non-TSP
-    /// frame that fails DIDComm unpack for any reason — is reported on the
-    /// unprocessable channel and yielded as `(None, id)` so the caller acks it
-    /// and the mediator stops redelivering it. Unlike [`_handle_delivery`], a
-    /// TSP frame is surfaced (`InboundFrame::Tsp`) rather than purged. An
-    /// attachment without an id cannot be acked individually and is skipped.
-    #[cfg(feature = "tsp")]
-    pub(crate) async fn _handle_delivery_frames(
-        &self,
-        atm: &ATM,
-        message: &Message,
-    ) -> Result<Vec<(Option<InboundFrame>, String)>, ATMError> {
-        let mut out: Vec<(Option<InboundFrame>, String)> = Vec::new();
-
-        let Some(attachments) = &message.attachments else {
-            return Ok(out);
-        };
-
-        for attachment in attachments {
-            // No id => we can't ack/delete it individually; skip (leaving it
-            // queued is preferable to acking the wrong message).
-            let Some(id) = attachment.id.clone() else {
-                warn!("Delivery attachment has no id; cannot ack — skipping");
-                continue;
-            };
-            match classify_attachment(atm, attachment).await {
-                Classified::DidComm(m, u) => out.push((Some(InboundFrame::DidComm(m, u)), id)),
-                Classified::Tsp(frame) => out.push((Some(InboundFrame::Tsp(Box::new(frame))), id)),
-                Classified::Rejected(rejected) => {
-                    warn!(
-                        "Unprocessable delivery attachment ({}); yielded for the caller to ack. \
-                         id({id})",
-                        rejected.reason
-                    );
-                    emit_unprocessable(atm, Some(id.clone()), rejected.raw, rejected.reason);
-                    out.push((None, id));
-                }
-            }
-        }
-
-        Ok(out)
-    }
-
-    /// Iterates through each attachment and unpacks each message into an array to return.
-    ///
-    /// Each attachment is classified by [`classify_attachment`] (shared with
-    /// [`_handle_delivery_frames`], so the two drains cannot drift — #1148) and
-    /// unpacked under the **configured
-    /// [`UnpackPolicy`](crate::config::UnpackPolicy)** — the same secure
-    /// authenticated-encryption default that [`crate::ATM::unpack`] applies — so
-    /// messages pulled via pickup get the same guarantees as a direct unpack.
-    ///
-    /// An attachment is handled by *recoverability*:
-    /// - **Non-recoverable** — malformed base64/utf8, an unsupported attachment
-    ///   type, a TSP frame (this drain is DIDComm-only), or a cryptographically
-    ///   invalid signature (`VerificationFailed`) — can never become
-    ///   processable here, so it is **always deleted from the mediator**
-    ///   (best-effort, by its message id) to stop it being redelivered every
-    ///   pickup (which would stall the queue and, under backpressure, the
-    ///   mediator connection).
-    /// - **Policy-rejected** — a disallowed wrapping (`UnexpectedEnvelope`) or an
-    ///   addressing mismatch (`AddressingMismatch`) — is **deleted by default**,
-    ///   because the mediator's per-recipient queue is bounded (a fixed message
-    ///   limit) and a retained reject is redelivered every pickup, so it would
-    ///   accumulate and fill the queue, blocking new inbound messages. Opt in to
-    ///   *retain* these (e.g. for a bounded window during an `unpack_policy`
-    ///   upgrade) via
-    ///   [`ATMConfigBuilder::with_purge_policy_rejected_messages(false)`](crate::config::ATMConfigBuilder::with_purge_policy_rejected_messages).
-    /// - **Transient** — e.g. a temporarily unresolvable signer DID — is always
-    ///   left queued for retry.
-    ///
-    /// Every non-recoverable or policy-rejected attachment is reported on the
-    /// optional unprocessable-message channel *before* any deletion, so a
-    /// consumer can observe or quarantine it.
+    /// What [`send_delivery_request`](Self::send_delivery_request) makes of one
+    /// `delivery` message.
+    #[cfg(test)]
     pub(crate) async fn _handle_delivery(
         &self,
         atm: &ATM,
         profile: &Arc<ATMProfile>,
         message: &Message,
     ) -> Result<Vec<(Message, UnpackMetadata)>, ATMError> {
-        let mut response: Vec<(Message, UnpackMetadata)> = Vec::new();
+        let settled = self
+            .settle_all(atm, profile, message, Reader::Messages)
+            .await;
+        Ok(messages_of(settled))
+    }
 
-        let Some(attachments) = &message.attachments else {
-            return Ok(response);
-        };
+    /// The same for
+    /// [`send_delivery_request_frames`](Self::send_delivery_request_frames).
+    #[cfg(all(test, feature = "tsp"))]
+    pub(crate) async fn _handle_delivery_frames(
+        &self,
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        message: &Message,
+    ) -> Result<Vec<(Option<InboundFrame>, String)>, ATMError> {
+        let settled = self.settle_all(atm, profile, message, Reader::Frames).await;
+        Ok(frames_of(settled))
+    }
 
-        for attachment in attachments {
-            let id = &attachment.id;
-            let rejected = match classify_attachment(atm, attachment).await {
-                Classified::DidComm(m, u) => {
-                    response.push((*m, *u));
-                    continue;
-                }
-                // Name a TSP frame instead of letting it reach the DIDComm
-                // unpacker. This is the DIDComm-only pickup path, so a TSP
-                // frame here cannot be delivered either way — but "this is TSP
-                // and this stream doesn't carry TSP" is a diagnosis, where the
-                // unpack failure is `Cannot parse message as JSON ... invalid
-                // number at line 1 column 2` (CESR qb64 opens with `-`), which
-                // names nothing an operator can act on. Purged like any other
-                // undeliverable attachment so the mediator stops redelivering
-                // it every pickup cycle.
-                Classified::Tsp(frame) => {
-                    warn!(
-                        "Undeliverable attachment: a TSP frame arrived on a DIDComm-only \
-                         pickup stream; purging. id({id:?}). The frame is not corrupt — either \
-                         this build lacks the `tsp` feature, or this consumer is using the \
-                         DIDComm-only pickup path (use `live_stream_next_frame` to \
-                         multiplex TSP + DIDComm)."
-                    );
-                    Rejected {
-                        kind: RejectKind::Undeliverable,
-                        raw: frame,
-                        reason: "TSP frame received on a DIDComm-only pickup stream".to_string(),
-                    }
-                }
-                Classified::Rejected(rejected) => rejected,
-            };
+    /// The same for
+    /// [`send_delivery_request_classified`](Self::send_delivery_request_classified).
+    #[cfg(all(test, feature = "tsp"))]
+    pub(crate) async fn _handle_delivery_classified(
+        &self,
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        message: &Message,
+    ) -> Vec<(DeliveryOutcome, String)> {
+        let settled = self
+            .settle_all(atm, profile, message, Reader::Classified)
+            .await;
+        classified_of(settled)
+    }
 
-            match rejected.kind {
-                // Non-recoverable: report, then *always* delete — it can never
-                // become processable, so retaining it would only poison-loop
-                // the queue.
-                RejectKind::Undeliverable => {
-                    warn!(
-                        "Undeliverable attachment ({}); purging. id({id:?})",
-                        rejected.reason
-                    );
-                    emit_unprocessable(atm, id.clone(), rejected.raw, rejected.reason);
-                    delete_if_present(atm, profile, id).await;
-                }
-                // Policy rejection: report, then delete by default. The
-                // mediator queue is bounded, so a retained reject redelivered
-                // every pickup would fill it. An operator can opt to retain it
-                // (e.g. for a bounded upgrade window) via
-                // `with_purge_policy_rejected_messages(false)`.
-                RejectKind::PolicyRejected => {
-                    let purge = atm.inner.config.purge_policy_rejected_messages();
-                    warn!(
-                        "Policy-rejected message ({}); {}. id({id:?})",
-                        rejected.reason,
-                        if purge { "purging" } else { "retained" },
-                    );
-                    emit_unprocessable(atm, id.clone(), rejected.raw, rejected.reason);
-                    if purge {
-                        delete_if_present(atm, profile, id).await;
-                    }
-                }
-                // May clear on a later pickup: left queued, not reported.
-                RejectKind::Transient => {
-                    warn!(
-                        "Error unpacking message ({}); left queued for retry. id({id:?})",
-                        rejected.reason
-                    );
-                }
-            }
-        }
-
-        Ok(response)
+    #[cfg(test)]
+    async fn settle_all(
+        &self,
+        atm: &ATM,
+        profile: &Arc<ATMProfile>,
+        message: &Message,
+        reader: Reader,
+    ) -> Vec<Settled> {
+        let mut settled = Vec::new();
+        let attachments = message.attachments.as_deref().unwrap_or_default();
+        self.settle(atm, profile, attachments, usize::MAX, reader, &mut settled)
+            .await;
+        settled
     }
 
     /// Sends a Message Pickup 3.0 `Messages Received` message
@@ -1720,6 +1978,258 @@ mod tests {
         b.finalize()
     }
 
+    /// A recipient whose DID lists two X25519 keys, `#key-2` and `#key-3`, of
+    /// which only the first is loaded, registered with an ATM.
+    struct Rotating {
+        atm: ATM,
+        profile: Arc<ATMProfile>,
+        did: String,
+        loaded: Secret,
+        not_loaded: Secret,
+    }
+
+    async fn rotating() -> Rotating {
+        let mut secrets: Vec<Secret> = (0..2)
+            .map(|_| Secret::generate_x25519(Some("t"), None).unwrap())
+            .collect();
+        let mut keys = vec![PeerCreateKey::new(
+            PeerKeyPurpose::Verification,
+            PeerKeyType::Ed25519,
+        )];
+        keys.extend(secrets.iter().map(|x| {
+            PeerCreateKey::from_multibase(
+                PeerKeyPurpose::Encryption,
+                x.get_public_keymultibase().unwrap(),
+            )
+        }));
+        let did = DID::generate_peer(&keys, None).unwrap().0.to_string();
+        for (n, secret) in secrets.iter_mut().enumerate() {
+            secret.id = format!("{did}#key-{}", n + 2);
+        }
+        let not_loaded = secrets.pop().unwrap();
+        let loaded = secrets.pop().unwrap();
+        let atm = atm_with_secret(loaded.clone()).await;
+        let profile = ATMProfile {
+            inner: Arc::new(ATMProfileInner {
+                did: did.clone(),
+                alias: "rotating".to_string(),
+                mediator: Arc::new(None),
+            }),
+        };
+        let profile = atm.profile_add(&profile, false).await.unwrap();
+        Rotating {
+            atm,
+            profile,
+            did,
+            loaded,
+            not_loaded,
+        }
+    }
+
+    impl Rotating {
+        /// A message `id` sealed to `key`, named as `kid`.
+        fn sealed(&self, id: &str, key: &Secret, kid: &str) -> String {
+            let (sender_did, sender_x) = peer_with_x25519();
+            let msg = DcMessage::build(id.to_string(), "example/v1".to_string(), json!({}))
+                .from(sender_did.clone())
+                .to(self.did.clone())
+                .finalize();
+            let private =
+                PrivateKeyAgreement::from_raw_bytes(Curve::X25519, sender_x.get_private_bytes())
+                    .unwrap();
+            let public =
+                PublicKeyAgreement::from_raw_bytes(Curve::X25519, key.get_public_bytes()).unwrap();
+            authcrypt(
+                serde_json::to_string(&msg).unwrap().as_bytes(),
+                &format!("{sender_did}#key-2"),
+                &private,
+                &[(kid, &public)],
+            )
+            .unwrap()
+        }
+
+        fn readable(&self, id: &str) -> String {
+            self.sealed(id, &self.loaded, &self.loaded.id)
+        }
+
+        fn unreadable(&self, id: &str) -> String {
+            self.sealed(id, &self.not_loaded, &self.not_loaded.id)
+        }
+
+        async fn drain(&self, queue: &FakeQueue, limit: usize) -> Vec<String> {
+            let settled = MessagePickup {}
+                .drain(
+                    &self.atm,
+                    &self.profile,
+                    Some(limit),
+                    queue,
+                    Reader::Messages,
+                )
+                .await
+                .unwrap();
+            messages_of(settled)
+                .into_iter()
+                .map(|(m, _)| m.id)
+                .collect()
+        }
+
+        fn waiting(&self) -> u32 {
+            self.atm.inner.kept.counts(&self.did).waiting
+        }
+    }
+
+    /// A mediator's queue: delivery requests answer from its head, REST from
+    /// behind a stream id (here, the place in the queue).
+    struct FakeQueue {
+        frames: Vec<String>,
+        rest: bool,
+        rest_pages: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeQueue {
+        fn new(frames: Vec<String>, rest: bool) -> Self {
+            Self {
+                frames,
+                rest,
+                rest_pages: Default::default(),
+            }
+        }
+    }
+
+    impl Queue for FakeQueue {
+        async fn head(&self, limit: usize) -> Result<Option<Vec<Attachment>>, ATMError> {
+            assert!(limit <= MAX_DELIVERY);
+            let attachment = |frame: &String| {
+                Attachment::base64(BASE64_URL_SAFE_NO_PAD.encode(frame))
+                    .id(sha256::digest(frame))
+                    .finalize()
+            };
+            Ok(Some(
+                self.frames.iter().take(limit).map(attachment).collect(),
+            ))
+        }
+
+        async fn after(&self, after: Option<String>) -> Result<MessageList, ATMError> {
+            if !self.rest {
+                return Err(ATMError::TransportError("No mediator URL found".into()));
+            }
+            self.rest_pages
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let start = after.map_or(0, |id| id.parse::<usize>().unwrap() + 1);
+            Ok(self
+                .frames
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(MAX_DELIVERY)
+                .map(|(n, frame)| {
+                    serde_json::from_value(json!({
+                        "msg_id": sha256::digest(frame),
+                        "receive_id": n.to_string(),
+                        "size": frame.len(),
+                        "timestamp": 0,
+                        "msg": frame,
+                    }))
+                    .unwrap()
+                })
+                .collect())
+        }
+    }
+
+    /// Fifty messages this profile cannot read yet, all one sender may have
+    /// queued, do not hide the one behind them, though a drain asks for ten.
+    #[tokio::test]
+    async fn a_drain_reads_past_messages_it_cannot_read_yet() {
+        let r = rotating().await;
+        let mut frames: Vec<String> = (0..50).map(|n| r.unreadable(&format!("u{n}"))).collect();
+        frames.push(r.readable("good"));
+        let queue = FakeQueue::new(frames, false);
+        assert_eq!(r.drain(&queue, 10).await, ["good"]);
+        assert_eq!(r.waiting(), 50, "all kept, none deleted");
+    }
+
+    /// More of them than a mediator returns at a time: the queue is read on
+    /// over REST, from where the last drain got to.
+    #[tokio::test]
+    async fn a_drain_reads_on_over_rest_behind_a_page_of_kept_messages() {
+        let r = rotating().await;
+        let mut frames: Vec<String> = (0..250).map(|n| r.unreadable(&format!("u{n}"))).collect();
+        frames.extend(["a", "b", "c"].map(|id| r.readable(id)));
+        let queue = FakeQueue::new(frames, true);
+        assert_eq!(r.drain(&queue, 2).await, ["a", "b"]);
+        assert_eq!(r.waiting(), 250);
+        let pages = |q: &FakeQueue| q.rest_pages.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(pages(&queue), 3);
+        assert_eq!(r.drain(&queue, 2).await, ["a", "b"], "nothing was acked");
+        assert_eq!(
+            pages(&queue),
+            4,
+            "one page: it started behind the kept ones"
+        );
+    }
+
+    /// Without REST the drain ends, deletes nothing, and says it is stuck.
+    #[tokio::test]
+    async fn a_drain_stuck_behind_kept_messages_without_rest_deletes_nothing() {
+        let r = rotating().await;
+        let mut frames: Vec<String> = (0..100).map(|n| r.unreadable(&format!("u{n}"))).collect();
+        frames.push(r.readable("good"));
+        let queue = FakeQueue::new(frames, false);
+        assert!(r.drain(&queue, 10).await.is_empty());
+        assert_eq!(r.waiting(), 100);
+        assert!(
+            !r.atm.inner.kept.set_behind(&r.did, true),
+            "already recorded, so warned about once"
+        );
+    }
+
+    /// The messages kept are read once their key is loaded, and forgotten.
+    #[tokio::test]
+    async fn kept_messages_are_read_once_the_key_is_loaded() {
+        let r = rotating().await;
+        let queue = FakeQueue::new(vec![r.unreadable("late")], false);
+        assert!(r.drain(&queue, 10).await.is_empty());
+        let mut readable = r.atm.kept_messages_readable(&r.profile);
+        r.atm
+            .get_tdk()
+            .secrets_resolver()
+            .insert(r.not_loaded.clone())
+            .await;
+        r.atm.profile_keys_changed(&r.profile).await;
+        assert!(readable.has_changed().unwrap());
+        readable.mark_unchanged();
+        assert_eq!(r.drain(&queue, 10).await, ["late"]);
+        assert_eq!(r.waiting(), 0);
+    }
+
+    /// Only a key our own document lists is waited for. One nobody has, one of
+    /// somebody else's DID, and one that is withdrawn are never coming.
+    #[tokio::test]
+    async fn a_message_to_a_key_that_is_not_coming_is_given_up_at_once() {
+        let r = rotating().await;
+        let made_up = r.sealed("m", &r.not_loaded, &format!("{}#key-9", r.did));
+        let foreign = r.sealed("f", &r.not_loaded, "did:web:other.example#key-3");
+        let queue = FakeQueue::new(vec![made_up, foreign], false);
+        assert!(r.drain(&queue, 10).await.is_empty());
+        assert_eq!(r.waiting(), 0);
+
+        let queue = FakeQueue::new(vec![r.unreadable("w")], false);
+        assert!(r.drain(&queue, 10).await.is_empty());
+        assert_eq!(r.waiting(), 1, "it is listed, so it may come");
+        r.atm
+            .profile_set_withdrawn_kids(&r.profile, vec![r.not_loaded.id.clone()])
+            .await
+            .unwrap();
+        assert!(r.drain(&queue, 10).await.is_empty());
+        assert_eq!(r.waiting(), 0, "withdrawn: it will not");
+        assert!(
+            r.atm
+                .profile_set_withdrawn_kids(&r.profile, vec!["did:web:other.example#k".into()])
+                .await
+                .is_err()
+        );
+    }
+
     /// A batch interleaving valid messages with four kinds of unprocessable
     /// input — malformed base64, valid-base64-but-not-utf8, an unsupported
     /// attachment type, and a policy-rejected plaintext — must not panic, error,
@@ -2173,7 +2683,7 @@ mod tests {
         .finalize();
 
         let out = MessagePickup {}
-            ._handle_delivery_frames(&atm, &delivery_with(vec![good, rejected]))
+            ._handle_delivery_frames(&atm, &fake_profile(), &delivery_with(vec![good, rejected]))
             .await
             .expect("frames drain must not error");
 
@@ -2275,7 +2785,7 @@ mod tests {
         };
 
         let frames = MessagePickup {}
-            ._handle_delivery_frames(&atm, &delivery)
+            ._handle_delivery_frames(&atm, &profile, &delivery)
             .await
             .unwrap();
         let frame_reports = drain_reports(&mut rx);
@@ -2325,7 +2835,7 @@ mod tests {
     /// that may clear (leave it queued): a message for a key this agent does
     /// not hold yet is `Retry` and is not reported, while malformed and
     /// policy-rejected attachments are `Reject` and reported. The frames drain
-    /// keeps yielding all of them as `(None, id)`.
+    /// yields the rejects as `(None, id)`, and leaves the other out.
     #[cfg(feature = "tsp")]
     #[tokio::test]
     async fn the_classified_drain_leaves_transient_failures_queued() {
@@ -2344,6 +2854,11 @@ mod tests {
         tdk.secrets_resolver().insert(recipient_x.clone()).await;
         let atm = ATM::new(config, tdk).await.unwrap();
         let mut rx = atm.get_unprocessable_message_channel().unwrap();
+        // An identity of ours whose key is not loaded.
+        let other = ATMProfile::new(&atm, None, other_did.clone(), None)
+            .await
+            .unwrap();
+        atm.profile_add(&other, false).await.unwrap();
 
         let plaintext = DcMessage::build("evil".to_string(), "example/v1".to_string(), json!({}))
             .from(sender_did.clone())
@@ -2359,8 +2874,8 @@ mod tests {
             ))
             .id("good".to_string())
             .finalize(),
-            // Encrypted to a key not loaded here: unpack fails, but not
-            // permanently (the secret may yet be loaded).
+            // Encrypted to a key of ours not loaded here: unpack fails, but
+            // not permanently (the secret may yet be loaded).
             Attachment::base64(authcrypt_b64(
                 &sender_did,
                 &sender_x,
@@ -2381,7 +2896,7 @@ mod tests {
         ]);
 
         let out = MessagePickup {}
-            ._handle_delivery_classified(&atm, &delivery)
+            ._handle_delivery_classified(&atm, &fake_profile(), &delivery)
             .await;
         let summary: Vec<(&str, &str)> = out
             .iter()
@@ -2414,9 +2929,9 @@ mod tests {
             "a retry is not reported"
         );
 
-        // The frames drain is unchanged: every failure is `(None, id)`.
+        // The frames drain has no way to say "retry", so it leaves that one out.
         let frames = MessagePickup {}
-            ._handle_delivery_frames(&atm, &delivery)
+            ._handle_delivery_frames(&atm, &fake_profile(), &delivery)
             .await
             .unwrap();
         let none: Vec<&str> = frames
@@ -2424,7 +2939,7 @@ mod tests {
             .filter(|(f, _)| f.is_none())
             .map(|(_, id)| id.as_str())
             .collect();
-        assert_eq!(none, ["transient", "bad-base64", "rejected"]);
+        assert_eq!(none, ["bad-base64", "rejected"]);
     }
 
     /// `InboundFrame::ack_id` is the mediator's id: the unpack hash for

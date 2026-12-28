@@ -222,20 +222,20 @@ pub(crate) struct UnpackSightings {
 
 impl UnpackSightings {
     /// Record one more failed offer of `id` and return how many there have
-    /// been, this one included.
+    /// been, this one included. 0 when the memory is full and `id` is not in
+    /// it: those already there keep their place, so that a flood cannot
+    /// restart the time any of them has left.
     pub(crate) fn record(&mut self, id: &str, now: Instant) -> u32 {
         self.expire(now);
         if let Some((count, _)) = self.counts.get_mut(id) {
             *count += 1;
             return *count;
         }
+        if self.counts.len() >= SIGHTINGS_CAPACITY {
+            return 0;
+        }
         self.counts.insert(id.to_string(), (1, now));
         self.order.push_back(id.to_string());
-        while self.order.len() > SIGHTINGS_CAPACITY {
-            if let Some(evicted) = self.order.pop_front() {
-                self.counts.remove(&evicted);
-            }
-        }
         1
     }
 
