@@ -30,6 +30,8 @@ unreadable message being gone after one attempt, or that acknowledges what
   mediator's limits, per peer and for the inbox, bound the queue. The live stream holds copies of at
   most 64 waiting messages per DID (4 MiB) to try again; while there are more it asks the mediator for
   the inbox again when a key is loaded and every ten minutes, unless `with_inbox_resync(false)`.
+  Each time the whole inbox is offered again, so an application that acknowledges late can receive a
+  message it already has once more.
 - **Changed (receive behaviour): what cannot be read is given up after an hour**, also on the pickup
   drains and for TSP frames, where a message that kept failing for a passing reason stayed queued
   for as long as the mediator kept it. The hour is one for the message, whichever way it is
