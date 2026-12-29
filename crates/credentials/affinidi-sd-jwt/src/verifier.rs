@@ -221,6 +221,64 @@ pub fn verify(
     hasher: &dyn SdHasher,
     options: &VerificationOptions,
 ) -> Result<VerificationResult> {
+    let (payload, claims) = verify_issued(sd_jwt, issuer_verifier, hasher)?;
+
+    // Verify the KB-JWT when key binding is required
+    let kb_verified = match &options.key_binding {
+        Some(check) => {
+            verify_key_binding(sd_jwt, &payload, hasher, check)?;
+            Some(true)
+        }
+        None => sd_jwt.kb_jwt.as_ref().map(|_| false),
+    };
+
+    Ok(VerificationResult {
+        claims,
+        kb_verified,
+    })
+}
+
+/// What [`verify_key_bound`] returns.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct KeyBoundResult {
+    /// The fully resolved claims (with disclosed values restored).
+    pub claims: Value,
+    /// The verified Key Binding JWT's claims: `iat`, `aud`, `nonce` and
+    /// `sd_hash`, which were checked, and any others the holder signed, which
+    /// were not.
+    pub kb_claims: Value,
+}
+
+/// [`verify`] with key binding required, returning the Key Binding JWT's
+/// claims too.
+///
+/// Use it when a protocol defines additional Key Binding JWT claims, such as
+/// OpenID4VP 1.0's `transaction_data_hashes` (Appendix B.3.3.1). This function
+/// verifies that the holder signed them, not what they say: the caller checks
+/// that a claim it needs is present and has the value it expects.
+///
+/// # Errors
+///
+/// The errors of [`verify`] with key binding required.
+pub fn verify_key_bound(
+    sd_jwt: &SdJwt,
+    issuer_verifier: &dyn JwtVerifier,
+    hasher: &dyn SdHasher,
+    check: &KeyBindingCheck,
+) -> Result<KeyBoundResult> {
+    let (payload, claims) = verify_issued(sd_jwt, issuer_verifier, hasher)?;
+    let kb_claims = verify_key_binding(sd_jwt, &payload, hasher, check)?;
+    Ok(KeyBoundResult { claims, kb_claims })
+}
+
+/// Everything about the issuer-signed part: its signature, hash algorithm and
+/// disclosures. Returns the signed payload and the resolved claims.
+fn verify_issued(
+    sd_jwt: &SdJwt,
+    issuer_verifier: &dyn JwtVerifier,
+    hasher: &dyn SdHasher,
+) -> Result<(Value, Value)> {
     // 1. Verify the issuer JWS
     let payload = issuer_verifier.verify_jwt(&sd_jwt.jws)?;
 
@@ -246,30 +304,19 @@ pub fn verify(
     //    once, every disclosure referenced, recursively through disclosures
     let claims = resolve_claims(&payload, &sd_jwt.disclosures)?;
 
-    // 5. Verify the KB-JWT when key binding is required
-    let kb_verified = match &options.key_binding {
-        Some(check) => {
-            verify_key_binding(sd_jwt, &payload, hasher, check)?;
-            Some(true)
-        }
-        None => sd_jwt.kb_jwt.as_ref().map(|_| false),
-    };
-
-    Ok(VerificationResult {
-        claims,
-        kb_verified,
-    })
+    Ok((payload, claims))
 }
 
 /// RFC 9901 §7.3: the KB-JWT verifies under the issuer-signed `cnf.jwk`, is
 /// typed `kb+jwt`, was made in the freshness window, and names this
 /// presentation (`sd_hash`), this verifier (`aud`) and this request (`nonce`).
+/// Returns the KB-JWT's claims.
 fn verify_key_binding(
     sd_jwt: &SdJwt,
     payload: &Value,
     hasher: &dyn SdHasher,
     check: &KeyBindingCheck,
-) -> Result<()> {
+) -> Result<Value> {
     if check.audience.is_empty() {
         return Err(SdJwtError::KeyBinding(
             "key binding needs a non-empty expected audience".into(),
@@ -346,7 +393,7 @@ fn verify_key_binding(
         )));
     }
 
-    Ok(())
+    Ok(kb_payload)
 }
 
 /// JWK members that carry private or symmetric key material (RFC 7518 §6).

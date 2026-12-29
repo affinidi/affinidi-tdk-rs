@@ -19,6 +19,7 @@ affinidi-sd-jwt = "0.2"
 
 - **Issuance**: Create SD-JWTs with selectively disclosable claims (flat, nested, array elements)
 - **Presentation**: Filter disclosures to reveal only chosen claims, with optional Key Binding JWT
+  and additional claims in it (`present_with_kb_claims`, read back with `verify_key_bound`)
 - **Verification**: Verify issuer signature, reconstruct disclosed claims, and, when key binding
   is required, verify the KB-JWT under the credential's `cnf.jwk` with its `aud`, `nonce` and
   `iat` checked
