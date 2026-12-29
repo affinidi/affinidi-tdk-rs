@@ -6,6 +6,9 @@
  * - `"_sd_decoy"`: number of decoy digests to add
  *
  * Array element disclosures use `"_sd"` with element indices as strings.
+ *
+ * A frame that is not shaped like this is refused. Ignoring it would sign the
+ * claims it was meant to hide as always visible.
  */
 
 use serde_json::{Map, Value};
@@ -40,7 +43,12 @@ pub const DC_SD_JWT_TYP: &str = "dc+sd-jwt";
 /// Returns [`SdJwtError::InvalidFrame`] if:
 /// - `claims` is not a JSON object
 /// - The disclosure frame references reserved claim names (`_sd`, `_sd_alg`, `...`)
-/// - The input claims contain `"..."` as a key (reserved per RFC 9901 §5.2.1)
+/// - The input claims contain `"..."` or `"_sd"` as a key at any level, or
+///   `"_sd_alg"` at the top level (reserved per RFC 9901 §5.2.1)
+/// - The disclosure frame, or a frame nested in it, is neither an object nor
+///   `null`; an `_sd` is not an array of strings (for an array claim, of
+///   element indices as strings); or an `_sd_decoy` is not a non-negative
+///   integer
 /// - `claims` contains `cnf` and `holder_jwk` is also given
 pub fn issue(
     claims: &Value,
@@ -84,6 +92,9 @@ pub fn issue_with_typ(
 
     // Validate no reserved keys in claims (C3)
     validate_no_reserved_keys(claims)?;
+    if claims_obj.contains_key("_sd_alg") {
+        return Err(reserved_key("_sd_alg"));
+    }
 
     // The key binding comes from `holder_jwk`; a `cnf` in the claims as well
     // would be silently replaced, so refuse the ambiguity.
@@ -94,7 +105,7 @@ pub fn issue_with_typ(
         ));
     }
 
-    let frame_obj = disclosure_frame.as_object();
+    let frame_obj = frame_object(disclosure_frame)?;
 
     let mut disclosures = Vec::new();
     let mut payload_obj = process_object(claims_obj, frame_obj, hasher, &mut disclosures)?;
@@ -136,14 +147,42 @@ pub fn issue_with_typ(
     })
 }
 
-/// Recursively validate that no claim key is `"..."` (reserved per RFC 9901).
+fn reserved_key(key: &str) -> SdJwtError {
+    SdJwtError::InvalidFrame(format!(
+        "\"{key}\" is a reserved key and must not appear in claims"
+    ))
+}
+
+/// A frame as an object; `null` is no frame. Anything else is refused.
+fn frame_object(frame: &Value) -> Result<Option<&Map<String, Value>>> {
+    match frame {
+        Value::Null => Ok(None),
+        Value::Object(obj) => Ok(Some(obj)),
+        other => Err(SdJwtError::InvalidFrame(format!(
+            "a disclosure frame must be an object, got {other}"
+        ))),
+    }
+}
+
+/// The strings of a frame's `_sd`; none when it has no `_sd`.
+fn frame_sd(frame: Option<&Map<String, Value>>) -> Result<Vec<&str>> {
+    let Some(sd) = frame.and_then(|f| f.get("_sd")) else {
+        return Ok(Vec::new());
+    };
+    sd.as_array()
+        .and_then(|entries| entries.iter().map(Value::as_str).collect())
+        .ok_or_else(|| {
+            SdJwtError::InvalidFrame(format!("_sd must be an array of strings, got {sd}"))
+        })
+}
+
+/// Recursively validate that no claim key is `"..."` or `"_sd"` (reserved per
+/// RFC 9901).
 fn validate_no_reserved_keys(value: &Value) -> Result<()> {
     match value {
         Value::Object(obj) => {
-            if obj.contains_key("...") {
-                return Err(SdJwtError::InvalidFrame(
-                    "\"...\" is a reserved key and must not appear in claims".into(),
-                ));
+            if let Some(key) = ["...", "_sd"].into_iter().find(|k| obj.contains_key(*k)) {
+                return Err(reserved_key(key));
             }
             for val in obj.values() {
                 validate_no_reserved_keys(val)?;
@@ -166,35 +205,31 @@ fn process_object(
     hasher: &dyn SdHasher,
     disclosures: &mut Vec<Disclosure>,
 ) -> Result<Map<String, Value>> {
-    let sd_claims: Vec<String> = frame
-        .and_then(|f| f.get("_sd"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let sd_claims = frame_sd(frame)?;
 
     // Validate no reserved claim names in _sd array (S2)
     for name in &sd_claims {
-        if RESERVED_CLAIM_NAMES.contains(&name.as_str()) {
+        if RESERVED_CLAIM_NAMES.contains(name) {
             return Err(SdJwtError::InvalidFrame(format!(
                 "\"{name}\" is a reserved claim name and cannot be selectively disclosed"
             )));
         }
     }
 
-    let decoy_count: usize = frame
-        .and_then(|f| f.get("_sd_decoy"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
+    let decoy_count = match frame.and_then(|f| f.get("_sd_decoy")) {
+        None => 0,
+        Some(count) => count.as_u64().ok_or_else(|| {
+            SdJwtError::InvalidFrame(format!(
+                "_sd_decoy must be a non-negative integer, got {count}"
+            ))
+        })?,
+    };
 
     let mut result = Map::new();
     let mut sd_digests: Vec<String> = Vec::new();
 
     for (key, value) in claims {
-        if sd_claims.contains(key) {
+        if sd_claims.contains(&key.as_str()) {
             let processed_value = if let Some(sub_frame) = frame.and_then(|f| f.get(key)) {
                 process_value(value, sub_frame, hasher, disclosures)?
             } else {
@@ -209,7 +244,7 @@ fn process_object(
             if sub_frame.is_some() && value.is_object() {
                 let nested = process_object(
                     value.as_object().unwrap(),
-                    sub_frame.and_then(|f| f.as_object()),
+                    sub_frame.map(frame_object).transpose()?.flatten(),
                     hasher,
                     disclosures,
                 )?;
@@ -252,7 +287,7 @@ fn process_value(
 ) -> Result<Value> {
     match value {
         Value::Object(obj) => {
-            let nested = process_object(obj, frame.as_object(), hasher, disclosures)?;
+            let nested = process_object(obj, frame_object(frame)?, hasher, disclosures)?;
             Ok(Value::Object(nested))
         }
         Value::Array(arr) => process_array(arr, frame, hasher, disclosures),
@@ -267,32 +302,34 @@ fn process_array(
     hasher: &dyn SdHasher,
     disclosures: &mut Vec<Disclosure>,
 ) -> Result<Value> {
-    let frame_obj = frame.as_object();
+    let frame_obj = frame_object(frame)?;
 
-    let sd_indices: Vec<usize> = frame_obj
-        .and_then(|f| f.get("_sd"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().and_then(|s| s.parse::<usize>().ok()))
-                .collect()
+    let sd_indices = frame_sd(frame_obj)?
+        .into_iter()
+        .map(|index| {
+            index.parse::<usize>().map_err(|_| {
+                SdJwtError::InvalidFrame(format!(
+                    "_sd of an array claim must hold element indices, got \"{index}\""
+                ))
+            })
         })
-        .unwrap_or_default();
+        .collect::<Result<Vec<usize>>>()?;
 
     let mut result = Vec::new();
 
     for (i, element) in array.iter().enumerate() {
+        // A frame nested under the element applies whether or not the element
+        // itself is selectively disclosable, as it does for an object member.
+        let processed = match frame_obj.and_then(|f| f.get(&i.to_string())) {
+            Some(sub_frame) => process_value(element, sub_frame, hasher, disclosures)?,
+            None => element.clone(),
+        };
         if sd_indices.contains(&i) {
-            let disclosure = Disclosure::new_array_element(element.clone(), hasher)?;
+            let disclosure = Disclosure::new_array_element(processed, hasher)?;
             result.push(serde_json::json!({"...": disclosure.digest.clone()}));
             disclosures.push(disclosure);
         } else {
-            let idx_str = i.to_string();
-            if let Some(sub_frame) = frame_obj.and_then(|f| f.get(&idx_str)) {
-                result.push(process_value(element, sub_frame, hasher, disclosures)?);
-            } else {
-                result.push(element.clone());
-            }
+            result.push(processed);
         }
     }
 

@@ -1,5 +1,13 @@
 # Affinidi SD-JWT Changelog
 
+## [0.2.5] - 2026-12-30
+
+A disclosure frame takes effect or is refused; it is never ignored.
+
+- `issue` and `issue_with_typ` refuse a malformed disclosure frame (`InvalidFrame`) instead of ignoring it, which signed the claims it was meant to hide as always visible: a frame or nested frame that is neither an object nor `null`, an `_sd` that is not an array of strings, an array-claim `_sd` entry that is not an element index, or an `_sd_decoy` that is not a non-negative integer.
+- A frame nested under a selectively disclosable array element now applies. It was ignored, so the element could only be revealed whole. Object members already worked this way.
+- Claims that contain `_sd` at any level, or `_sd_alg` at the top level, are refused, as `...` already was. A caller's own `_sd` was overwritten, or signed as if it held digests.
+
 ## [0.2.4] - 2026-12-17
 
 `issue_with_typ` for SD-JWT VC (`dc+sd-jwt`) issuance; documents what `verify` leaves to the caller.
