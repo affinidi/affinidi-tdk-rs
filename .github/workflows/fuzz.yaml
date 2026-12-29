@@ -103,7 +103,7 @@ jobs:
       # the ones this job legitimately needs, so a compromised dependency cannot
       # exfiltrate. New-version supply-chain risk is separately closed by the
       # committed fuzz Cargo.lock (SEC-3899); this is defense in depth.
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -137,7 +137,7 @@ jobs:
       # Pin cargo-fuzz (SEC-3898): unpinned, this pulls the newest release on
       # every run, which is both non-reproducible and a supply-chain intake.
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-fuzz@0.13.2
 
