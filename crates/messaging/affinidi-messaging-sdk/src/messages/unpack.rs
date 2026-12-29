@@ -309,9 +309,10 @@ impl SharedState {
                 frame: &sha256_hash,
                 receiver,
             };
-            let (msg, mut metadata, layers) = self
-                .unpack_layers(&msg_string, reading, policy, &mut budget)
-                .await?;
+            // Boxed: every future that awaits an unpack would hold all of its
+            // state inline otherwise (`tests/future_size.rs`).
+            let (msg, mut metadata, layers) =
+                Box::pin(self.unpack_layers(&msg_string, reading, policy, &mut budget)).await?;
 
             if self.config.unpack_forwards && msg.typ == "https://didcomm.org/routing/2.0/forward" {
                 forward_depth += 1;

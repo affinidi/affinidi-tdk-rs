@@ -1556,6 +1556,9 @@ impl TrustTasksOps<'_> {
     /// in place — which is also what TSP requires before it will accept the
     /// reply.
     ///
+    /// Both ways are boxed, so that no caller holds their state inline
+    /// (`tests/future_size.rs`).
+    ///
     /// The document and its proof are identical either way. Only the envelope
     /// around it and the way the reply is collected differ.
     ///
@@ -1589,11 +1592,11 @@ impl TrustTasksOps<'_> {
                 .await?
                 == SendProtocol::Tsp
             {
-                return self.exchange_tsp(profile, body, &thread_id).await;
+                return Box::pin(self.exchange_tsp(profile, body, &thread_id)).await;
             }
         }
         let _ = &thread_id;
-        self.exchange_didcomm(profile, body, true).await
+        Box::pin(self.exchange_didcomm(profile, body, true)).await
     }
 
     /// The DIDComm arm: the document rides the Trust Tasks envelope, and the
@@ -2981,7 +2984,7 @@ impl TrustTasksOps<'_> {
         let body = serde_json::to_value(&task)
             .map_err(|e| ATMError::MsgSendError(format!("couldn't serialise Trust Task: {e}")))?;
         let body = self.sign(profile_did, body).await?;
-        self.exchange_didcomm(profile, body, delete_reply).await
+        Box::pin(self.exchange_didcomm(profile, body, delete_reply)).await
     }
 
     /// `messaging/mux/grant`: store grant statements (from

@@ -3145,7 +3145,9 @@ impl TspOps<'_> {
             )));
         }
 
-        let unpacked = self.receive_verified(profile_did, qb2).await?.unpacked;
+        let unpacked = Box::pin(self.receive_verified(profile_did, qb2))
+            .await?
+            .unpacked;
 
         // Rev 3 §7.2.2: an application message from a VID we hold no
         // relationship with is dropped. "It is not permissible that one
@@ -3218,7 +3220,9 @@ impl TspOps<'_> {
             )));
         }
 
-        let unpacked = self.receive_verified(profile_did, qb2).await?.unpacked;
+        let unpacked = Box::pin(self.receive_verified(profile_did, qb2))
+            .await?
+            .unpacked;
         let kept = &self.atm.inner.kept;
         if kept.any(profile_did) {
             // The mediator's id for it: the hash of the form it stores.
@@ -3301,7 +3305,9 @@ impl TspOps<'_> {
             )));
         }
 
-        let unpacked = self.receive_verified(profile_did, qb2).await?.unpacked;
+        let unpacked = Box::pin(self.receive_verified(profile_did, qb2))
+            .await?
+            .unpacked;
 
         let control = unpacked.control.ok_or_else(|| {
             ATMError::MsgReceiveError("TSP message is not a control message".into())
@@ -3557,6 +3563,8 @@ impl TspOps<'_> {
     /// a signed-only message, under
     /// [`ReceivePolicy::require_confidential`](affinidi_tsp::ReceivePolicy::require_confidential))
     /// is refused here, before any control message in it is applied.
+    ///
+    /// Its future is large: callers box it.
     pub(crate) async fn receive_verified(
         &self,
         profile_did: &str,
