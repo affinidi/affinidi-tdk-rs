@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.61.1] - 2026-12-29
+
+The futures of the receive and request calls are small again
+
+- **Fixed: debug builds no longer need more stack than with 0.60.** The futures of `unpack`, the TSP
+  receive calls and the Trust Task requests grew in 0.61.0, and an application that awaits them deep
+  in its own futures could overflow the 2 MiB stack of a tokio worker thread. The large parts are
+  boxed. What is received, kept and acknowledged is unchanged.
+
 ## [0.61.0] - 2026-12-27
 
 A key rotation loses no messages: a sender's new key is looked up again, and a message for a key of ours that is not loaded yet waits for it
