@@ -1,5 +1,18 @@
 # Affinidi DID Authentication
 
+## [0.7.1] - 2026-12-30
+
+A login can be ended safely when its caller no longer wants it.
+
+- **New `DIDAuthentication::authenticate_while_wanted`.** It asks a function of the
+  caller's right before each step the service would act on, and ends with the new
+  `DIDAuthError::Stopped` when the login is no longer wanted. A request that was sent
+  is always waited for, and after a refresh was sent the login goes on to its end, so
+  the caller is not left with a one-time refresh token that was used. Dropping the
+  future of a login gives neither guarantee.
+- With `force_refresh`, a refresh that fails is followed by a login.
+- `authenticate`, `authenticate_with_max_elapsed` and `refresh_tokens` are unchanged.
+
 ## [0.7.0] - 2026-12-16
 
 **Breaking:** the client can sign its login, so `DIDAuthentication` gains a public field.

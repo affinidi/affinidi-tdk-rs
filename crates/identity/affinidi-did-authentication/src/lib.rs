@@ -386,12 +386,114 @@ impl DIDAuthentication {
     where
         S: SecretsResolver,
     {
+        self.authenticate_until_stopped(
+            profile_did,
+            endpoint_did,
+            did_resolver,
+            secrets_resolver,
+            client,
+            retry_limit,
+            max_elapsed,
+            &mut StopCheck::new(&|| true),
+        )
+        .await
+    }
+
+    /// [`authenticate`](Self::authenticate) for a caller that may lose
+    /// interest: `wanted` is asked right before each step the service would
+    /// act on, and once it answers `false` the login ends with
+    /// [`DIDAuthError::Stopped`] and that step is not taken.
+    ///
+    /// Use this rather than dropping the future of a login. Dropped while a
+    /// refresh is in flight, the caller keeps a refresh token that may have
+    /// been used already, and showing a one-time token again ends the session.
+    /// Dropped while the answer to a challenge is in flight, it leaves a
+    /// session at the service that nobody holds. So a request that was sent is
+    /// always waited for, and after a refresh was sent `wanted` is not asked
+    /// again: the login goes on until there are tokens to replace the old
+    /// ones, or it fails.
+    ///
+    /// With `force_refresh`, tokens held in `self` are refreshed even while
+    /// they are valid (see [`refresh_tokens`](Self::refresh_tokens)), and a
+    /// login follows if that fails.
+    ///
+    /// `wanted` is not asked when the tokens held are valid and nothing has to
+    /// be sent. It must not block.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authenticate_while_wanted<S>(
+        &mut self,
+        profile_did: &str,
+        endpoint_did: &str,
+        did_resolver: &DIDCacheClient,
+        secrets_resolver: &S,
+        client: &Client,
+        retry_limit: i32,
+        force_refresh: bool,
+        wanted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<()>
+    where
+        S: SecretsResolver,
+    {
+        let mut stop = StopCheck::new(wanted);
+        if force_refresh {
+            match self
+                ._refresh_authentication(
+                    profile_did,
+                    endpoint_did,
+                    did_resolver,
+                    secrets_resolver,
+                    client,
+                    true,
+                    &mut stop,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err @ DIDAuthError::Stopped) => return Err(err),
+                Err(err) => {
+                    debug!("Refresh failed ({err}); authenticating");
+                    // Else the tokens held, which may be valid still, would be
+                    // returned as if they were new.
+                    self.authenticated = false;
+                }
+            }
+        }
+        self.authenticate_until_stopped(
+            profile_did,
+            endpoint_did,
+            did_resolver,
+            secrets_resolver,
+            client,
+            retry_limit,
+            DEFAULT_MAX_RETRY_ELAPSED,
+            &mut stop,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authenticate_until_stopped<S>(
+        &mut self,
+        profile_did: &str,
+        endpoint_did: &str,
+        did_resolver: &DIDCacheClient,
+        secrets_resolver: &S,
+        client: &Client,
+        retry_limit: i32,
+        max_elapsed: Duration,
+        stop: &mut StopCheck<'_>,
+    ) -> Result<()>
+    where
+        S: SecretsResolver,
+    {
         // Check if custom authentication handler is provided
         // If so, use it to authenticate
         if let Some(handlers) = &self.custom_handlers
             && let Some(auth_handler) = &handlers.auth_handler
         {
             self.refuse_unsignable_custom_handler("authentication")?;
+            // What the handler sends is its own business, so it runs to its end.
+            stop.check()?;
             debug!("Using custom authentication handler");
             let tokens = auth_handler
                 .authenticate(profile_did, endpoint_did, did_resolver, client)
@@ -416,6 +518,7 @@ impl DIDAuthentication {
                     did_resolver,
                     secrets_resolver,
                     client,
+                    stop,
                 )
                 .await
             {
@@ -473,6 +576,7 @@ impl DIDAuthentication {
                         return Err(exhausted(err));
                     }
 
+                    stop.check()?;
                     error!(
                         "DID ({}): Attempt #{}. Error authenticating: {:?} :: Sleeping for ({:?})",
                         profile_did, retry_count, err, delay
@@ -493,6 +597,7 @@ impl DIDAuthentication {
         did_resolver: &DIDCacheClient,
         secrets_resolver: &S,
         client: &Client,
+        stop: &mut StopCheck<'_>,
     ) -> Result<()>
     where
         S: SecretsResolver,
@@ -509,12 +614,14 @@ impl DIDAuthentication {
                         secrets_resolver,
                         client,
                         false,
+                        stop,
                     )
                     .await
                 {
                     Ok(_) => {
                         return Ok(());
                     }
+                    Err(err @ DIDAuthError::Stopped) => return Err(err),
                     Err(err) => {
                         error!("Error refreshing token: {:?}", err);
                         info!("Attempting to re-authenticate");
@@ -526,6 +633,7 @@ impl DIDAuthentication {
                 ._get_endpoint_address(endpoint_did, did_resolver)
                 .await?;
 
+            stop.check()?;
             debug!("Retrieving authentication challenge...");
 
             // Step 1. Get the challenge
@@ -578,6 +686,8 @@ impl DIDAuthentication {
                 .to_string()
             };
 
+            // The answer opens a session: the last point to stop at.
+            stop.check()?;
             let step2_response =
                 _http_post::<TokensType>(client, &[&endpoint, ""].concat(), &step2_body).await?;
 
@@ -703,6 +813,7 @@ impl DIDAuthentication {
             secrets_resolver,
             client,
             true,
+            &mut StopCheck::new(&|| true),
         )
         .await
     }
@@ -712,6 +823,7 @@ impl DIDAuthentication {
     /// `force_refresh` promotes a "still valid, nothing to do" answer into a
     /// real refresh; it cannot rescue an expired *refresh* token, which still
     /// falls through to a full handshake.
+    #[allow(clippy::too_many_arguments)]
     async fn _refresh_authentication<S>(
         &mut self,
         profile_did: &str,
@@ -720,6 +832,7 @@ impl DIDAuthentication {
         secrets_resolver: &S,
         client: &Client,
         force_refresh: bool,
+        stop: &mut StopCheck<'_>,
     ) -> Result<()>
     where
         S: SecretsResolver,
@@ -748,6 +861,7 @@ impl DIDAuthentication {
                     && let Some(refresh_handler) = &handlers.refresh_handler
                 {
                     self.refuse_unsignable_custom_handler("refresh")?;
+                    stop.before_refresh()?;
                     debug!("Using custom refresh handler");
                     let new_tokens = refresh_handler
                         .refresh(profile_did, endpoint_did, tokens, did_resolver, client)
@@ -773,6 +887,7 @@ impl DIDAuthentication {
                     ._get_endpoint_address(endpoint_did, did_resolver)
                     .await?;
 
+                stop.before_refresh()?;
                 let new_tokens = _http_post::<HTTPResponse<AuthRefreshResponse>>(
                     client,
                     &[&endpoint, "/refresh"].concat(),
@@ -838,6 +953,39 @@ impl DIDAuthentication {
         .created_time(now)
         .expires_time(now + 60)
         .finalize())
+    }
+}
+
+/// Asks a login's caller, between two steps, whether it still wants the login.
+struct StopCheck<'a> {
+    wanted: &'a (dyn Fn() -> bool + Send + Sync),
+    /// A refresh was sent, so the refresh token held may be used up. Stopping
+    /// before there are new tokens would leave the caller with that one.
+    refresh_sent: bool,
+}
+
+impl<'a> StopCheck<'a> {
+    fn new(wanted: &'a (dyn Fn() -> bool + Send + Sync)) -> Self {
+        Self {
+            wanted,
+            refresh_sent: false,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.refresh_sent || (self.wanted)() {
+            Ok(())
+        } else {
+            debug!("the login is no longer wanted; stopping");
+            Err(DIDAuthError::Stopped)
+        }
+    }
+
+    /// [`Self::check`], right before a refresh is sent.
+    fn before_refresh(&mut self) -> Result<()> {
+        self.check()?;
+        self.refresh_sent = true;
+        Ok(())
     }
 }
 
@@ -1873,6 +2021,171 @@ mod tests {
                 !DIDAuthError::from(DIDCacheError::UnsupportedMethod("x".into())).is_retryable()
             );
             assert!(!DIDAuthError::from(DIDCacheError::DIDError("x".into())).is_retryable());
+        }
+
+        const CHALLENGE: &str = r#"{"sessionId":"s","data":{"challenge":"c"}}"#;
+        const TOKENS: &str = r#"{"sessionId":"s","data":{"access_token":"new","access_expires_at":4000000000,"refresh_token":"r2","refresh_expires_at":4000000000}}"#;
+
+        /// A login service that refuses every refresh. Returns its URL and the
+        /// paths it was asked for.
+        async fn login_service() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = asked.clone();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = vec![0u8; 65536];
+                    let n = socket.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                    let path = match request.split(' ').nth(1) {
+                        Some("/authenticate") => "/",
+                        Some(path) => path.trim_start_matches("/authenticate"),
+                        None => "",
+                    }
+                    .to_string();
+                    log.lock().unwrap().push(path.clone());
+                    let (status, body) = match path.as_str() {
+                        "/challenge" => ("200 OK", CHALLENGE),
+                        "/refresh" => ("400 Bad Request", ""),
+                        _ => ("200 OK", TOKENS),
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            (url, asked)
+        }
+
+        /// Logs alice in to a `login_service`, asking `wanted` with the paths
+        /// asked for so far.
+        async fn log_in_while(
+            auth: &mut DIDAuthentication,
+            force_refresh: bool,
+            wanted: impl Fn(&[String]) -> bool + Send + Sync,
+        ) -> (Result<(), DIDAuthError>, Vec<String>) {
+            use affinidi_secrets_resolver::secrets::Secret;
+            let (url, asked) = login_service().await;
+            let (alice, service) = ("did:web:alice.example", "did:web:service.example");
+            let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            let key = |did: &str| Secret::generate_x25519(Some(&format!("{did}#x")), None).unwrap();
+            let (alice_key, service_key) = (key(alice), key(service));
+            for (did, key) in [(alice, &alice_key), (service, &service_key)] {
+                let doc = serde_json::from_value(serde_json::json!({
+                    "id": did,
+                    "verificationMethod": [{
+                        "id": format!("{did}#x"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": key.get_public_multikey().unwrap(),
+                    }],
+                    "keyAgreement": [format!("{did}#x")],
+                    "service": [{
+                        "id": format!("{did}#auth"),
+                        "type": "Authentication",
+                        "serviceEndpoint": format!("{url}/authenticate"),
+                    }],
+                }))
+                .unwrap();
+                resolver.add_did_document(did, doc).await;
+            }
+            let secrets = SimpleSecretsResolver::new(&[alice_key]).await;
+            let result = auth
+                .authenticate_while_wanted(
+                    alice,
+                    service,
+                    &resolver,
+                    &secrets,
+                    &reqwest::Client::new(),
+                    3,
+                    force_refresh,
+                    &|| wanted(&asked.lock().unwrap()),
+                )
+                .await;
+            let asked = asked.lock().unwrap().clone();
+            (result, asked)
+        }
+
+        /// Logged in, with an access token that ends at `access_expires_at`.
+        fn logged_in(access_expires_at: u64) -> DIDAuthentication {
+            let mut auth = DIDAuthentication::new();
+            auth.type_ = crate::AuthenticationType::AffinidiMessaging;
+            auth.authenticated = true;
+            auth.tokens = Some(crate::AuthorizationTokens {
+                access_token: "old".into(),
+                access_expires_at,
+                refresh_token: "r1".into(),
+                refresh_expires_at: 4_000_000_000,
+            });
+            auth
+        }
+
+        fn access_token(auth: &DIDAuthentication) -> Option<&str> {
+            auth.tokens.as_ref().map(|t| t.access_token.as_str())
+        }
+
+        #[tokio::test]
+        async fn a_wanted_login_runs_to_its_end() {
+            let mut auth = DIDAuthentication::new();
+            let (result, asked) = log_in_while(&mut auth, false, |_| true).await;
+            result.expect("logged in");
+            assert_eq!(asked, ["/challenge", "/"]);
+            assert_eq!(access_token(&auth), Some("new"));
+        }
+
+        /// A login nobody wants sends nothing.
+        #[tokio::test]
+        async fn an_unwanted_login_sends_nothing() {
+            for mut auth in [DIDAuthentication::new(), logged_in(1)] {
+                let (result, asked) = log_in_while(&mut auth, false, |_| false).await;
+                let err = result.unwrap_err();
+                assert!(matches!(err, DIDAuthError::Stopped), "{err:?}");
+                assert!(!err.is_retryable());
+                assert!(asked.is_empty(), "{asked:?}");
+            }
+        }
+
+        /// Given up while the challenge was fetched: the answer, which would
+        /// open a session, is not sent.
+        #[tokio::test]
+        async fn a_login_given_up_after_the_challenge_does_not_answer_it() {
+            let mut auth = DIDAuthentication::new();
+            let (result, asked) = log_in_while(&mut auth, false, |asked| asked.is_empty()).await;
+            let err = result.unwrap_err();
+            assert!(matches!(err, DIDAuthError::Stopped), "{err:?}");
+            assert_eq!(asked, ["/challenge"]);
+        }
+
+        /// Given up while a refresh was in flight, and the refresh failed: the
+        /// refresh token may be used up, so the login goes on to new tokens.
+        #[tokio::test]
+        async fn a_login_is_not_stopped_after_a_refresh_was_sent() {
+            let mut auth = logged_in(1);
+            let (result, asked) = log_in_while(&mut auth, false, |asked| asked.is_empty()).await;
+            result.expect("logged in");
+            assert_eq!(asked, ["/refresh", "/challenge", "/"]);
+            assert_eq!(access_token(&auth), Some("new"));
+        }
+
+        /// A refresh asked for while the tokens are valid, and refused: a login
+        /// follows. The old tokens are not passed off as refreshed ones.
+        #[tokio::test]
+        async fn a_refused_forced_refresh_is_followed_by_a_login() {
+            let mut auth = logged_in(4_000_000_000);
+            let (result, asked) = log_in_while(&mut auth, true, |_| true).await;
+            result.expect("logged in");
+            assert_eq!(asked, ["/refresh", "/challenge", "/"]);
+            assert_eq!(access_token(&auth), Some("new"));
         }
 
         /// A 401 is still an ACL denial, returned without retrying.

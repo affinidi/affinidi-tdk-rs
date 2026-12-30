@@ -30,7 +30,10 @@ use reqwest::Client;
 use std::{
     collections::HashMap,
     hash::Hasher,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -344,6 +347,12 @@ impl AuthenticationCache {
     /// different pairs run concurrently. The handshake is bounded by the
     /// `timeout` of the call that started it, and cancelled when it runs out.
     ///
+    /// Dropping the future of every call that waits for a handshake ends it
+    /// before its next step. A request already sent is waited for, and after a
+    /// refresh the handshake runs to its end, so no refresh token that was
+    /// used stays in the cache and no session is left that nobody holds. A
+    /// login by custom handlers is not ended once a handler runs.
+    ///
     /// # Arguments
     /// * `profile_did` — DID of the Profile.
     /// * `service_endpoint_did` — DID of the Service Endpoint.
@@ -563,6 +572,7 @@ impl AuthenticationCacheInner {
                 authentications.spawn(async move {
                     // Dropping the authentication on timeout cancels it: it
                     // does not go on retrying in the background.
+                    let stopped = AtomicBool::new(false);
                     let result = match tokio::time::timeout(
                         timeout,
                         authenticator.authenticate(
@@ -572,6 +582,7 @@ impl AuthenticationCacheInner {
                             retry_limit,
                             force_refresh,
                             sign_by,
+                            &|| still_wanted(&inflight, &flight, &stopped),
                         ),
                     )
                     .await
@@ -589,6 +600,16 @@ impl AuthenticationCacheInner {
                             )))
                         }
                     };
+                    // Its place is given up already, and may be taken by a
+                    // later login for the same pair: leave that one's waiters.
+                    if stopped.load(Ordering::Relaxed) {
+                        debug!(
+                            profile = %profile_did,
+                            service = %service_endpoint_did,
+                            "nobody waits for this authentication any more; stopped"
+                        );
+                        return;
+                    }
                     let waiters = inflight
                         .lock()
                         .ok()
@@ -628,6 +649,31 @@ impl AuthenticationCacheInner {
     }
 }
 
+/// Does anyone still wait for the authentication `flight`? When everyone has
+/// gone, its place is given up in the same step, so a request that comes later
+/// starts an authentication of its own instead of joining one that is ending.
+/// `stopped` records that, and the answer stays `false` from then on.
+fn still_wanted(
+    inflight: &Mutex<HashMap<(u64, bool), Vec<AuthResponder>>>,
+    flight: &(u64, bool),
+    stopped: &AtomicBool,
+) -> bool {
+    if stopped.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut waiting = inflight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wanted = waiting
+        .get(flight)
+        .is_some_and(|waiters| waiters.iter().any(|waiter| !waiter.is_closed()));
+    if !wanted {
+        waiting.remove(flight);
+        stopped.store(true, Ordering::Relaxed);
+    }
+    wanted
+}
+
 impl Authenticator {
     /// The cache key of the pair, and the signer its login uses: an unsigned
     /// login and logins signed by different keys never share an entry.
@@ -646,6 +692,7 @@ impl Authenticator {
 
     /// Authenticate the pair: the cached tokens when still good, else a
     /// refresh or a full handshake, whose tokens are cached.
+    #[allow(clippy::too_many_arguments)]
     async fn authenticate(
         &self,
         key: u64,
@@ -654,6 +701,7 @@ impl Authenticator {
         retry_limit: u8,
         force_refresh: bool,
         sign_by: Option<String>,
+        wanted: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<AuthorizationTokens, DIDAuthError> {
         debug!(
             profile = %profile_did,
@@ -718,30 +766,20 @@ impl Authenticator {
         // that rebuilds its connection to carry the new token then rebuilt it
         // onto the old one, over and over, until the token actually expired.
         //
-        // A failure here is not fatal: fall through to the full handshake
-        // below, which is what an expired refresh token needs anyway.
-        let refreshed = force_refresh
-            && auth
-                .refresh_tokens(
-                    profile_did,
-                    service_endpoint_did,
-                    &self.did_resolver,
-                    &self.secrets_resolver,
-                    &self.client,
-                )
-                .await
-                .is_ok();
-        if !refreshed
-            && let Err(e) = auth
-                .authenticate(
-                    profile_did,
-                    service_endpoint_did,
-                    &self.did_resolver,
-                    &self.secrets_resolver,
-                    &self.client,
-                    retry_limit as i32,
-                )
-                .await
+        // A failure of the refresh is not fatal: a login follows, which is what
+        // an expired refresh token needs anyway.
+        if let Err(e) = auth
+            .authenticate_while_wanted(
+                profile_did,
+                service_endpoint_did,
+                &self.did_resolver,
+                &self.secrets_resolver,
+                &self.client,
+                i32::from(retry_limit),
+                force_refresh,
+                wanted,
+            )
+            .await
         {
             warn!(profile = %profile_did, service = %service_endpoint_did, error = %e, "authentication failed");
             return Err(e);
@@ -1261,6 +1299,262 @@ mod tests {
                 signed.to_string().contains("signing the message"),
                 "{signed}"
             );
+        }
+
+        /// A login service on a loopback port that holds back its answers to
+        /// one path until it is released.
+        struct LoginService {
+            asked: Mutex<Vec<String>>,
+            held: &'static str,
+            release: tokio::sync::Semaphore,
+            refuse_refresh: bool,
+        }
+
+        const ALICE: &str = "did:web:alice.example";
+        const SERVICE: &str = "did:web:service.example";
+
+        impl LoginService {
+            async fn answer(&self, mut socket: tokio::net::TcpStream) {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut request = vec![0u8; 65536];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let path = match request.split(' ').nth(1) {
+                    Some("/authenticate") => "/",
+                    Some(path) => path.trim_start_matches("/authenticate"),
+                    None => "",
+                }
+                .to_string();
+                self.asked.lock().unwrap().push(path.clone());
+                if path == self.held {
+                    self.release.acquire().await.unwrap().forget();
+                }
+                let session = |token: &str| {
+                    let AuthorizationTokens {
+                        access_expires_at,
+                        refresh_expires_at,
+                        ..
+                    } = tokens();
+                    serde_json::json!({"sessionId": "s", "data": {
+                        "access_token": token,
+                        "access_expires_at": access_expires_at,
+                        "refresh_token": format!("{token}-refresh"),
+                        "refresh_expires_at": refresh_expires_at,
+                    }})
+                    .to_string()
+                };
+                let (status, body) = match path.as_str() {
+                    "/challenge" => (
+                        "200 OK",
+                        r#"{"sessionId":"s","data":{"challenge":"c"}}"#.to_string(),
+                    ),
+                    "/refresh" if self.refuse_refresh => ("400 Bad Request", String::new()),
+                    "/refresh" => ("200 OK", session("refreshed")),
+                    _ => ("200 OK", session("login")),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+
+            fn asked(&self) -> Vec<String> {
+                self.asked.lock().unwrap().clone()
+            }
+        }
+
+        async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done().await {
+                assert!(Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// A cache in which alice can log in to a [`LoginService`].
+        async fn cache_with_service(
+            held: &'static str,
+            refuse_refresh: bool,
+        ) -> (AuthenticationCache, Arc<Authenticator>, Arc<LoginService>) {
+            use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
+
+            let service = Arc::new(LoginService {
+                asked: Mutex::default(),
+                held,
+                release: tokio::sync::Semaphore::new(0),
+                refuse_refresh,
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let serving = service.clone();
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let serving = serving.clone();
+                    tokio::spawn(async move { serving.answer(socket).await });
+                }
+            });
+
+            let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            let (secrets, _task) = ThreadedSecretsResolver::new(None).await;
+            for did in [ALICE, SERVICE] {
+                let key = Secret::generate_x25519(Some(&format!("{did}#x")), None).unwrap();
+                let doc = serde_json::from_value(serde_json::json!({
+                    "id": did,
+                    "verificationMethod": [{
+                        "id": format!("{did}#x"),
+                        "type": "Multikey",
+                        "controller": did,
+                        "publicKeyMultibase": key.get_public_multikey().unwrap(),
+                    }],
+                    "keyAgreement": [format!("{did}#x")],
+                    "service": [{
+                        "id": format!("{did}#auth"),
+                        "type": "Authentication",
+                        "serviceEndpoint": format!("{url}/authenticate"),
+                    }],
+                }))
+                .unwrap();
+                resolver.add_did_document(did, doc).await;
+                if did == ALICE {
+                    secrets.insert(key).await;
+                }
+            }
+            let cache = AuthenticationCache::with_endpoint_policy(
+                100,
+                &resolver,
+                secrets,
+                &Client::new(),
+                None,
+                true,
+            );
+            let authenticator = cache
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("not started yet")
+                .authenticator
+                .clone();
+            cache.start();
+            (cache, authenticator, service)
+        }
+
+        fn log_in(
+            cache: &AuthenticationCache,
+        ) -> JoinHandle<Result<AuthorizationTokens, DIDAuthError>> {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .authenticate_default(ALICE.into(), SERVICE.into())
+                    .await
+            })
+        }
+
+        async fn cached_token(cache: &AuthenticationCache) -> Option<String> {
+            cache
+                .authenticated(ALICE.into(), SERVICE.into())
+                .await
+                .map(|t| t.access_token)
+        }
+
+        /// Nobody waits any more once the challenge arrives: it is not
+        /// answered, so no session is opened, and a later login is not
+        /// disturbed by the one that ended.
+        #[tokio::test]
+        async fn a_login_nobody_waits_for_does_not_answer_the_challenge() {
+            let (cache, _, service) = cache_with_service("/challenge", false).await;
+            let stopped = log_in(&cache);
+            eventually("the challenge is asked for", async || {
+                service.asked() == ["/challenge"]
+            })
+            .await;
+            stopped.abort();
+            let _ = stopped.await;
+            service.release.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(service.asked(), ["/challenge"]);
+            assert_eq!(cached_token(&cache).await, None);
+
+            service.release.add_permits(1);
+            let tokens = log_in(&cache).await.unwrap().expect("logged in");
+            assert_eq!(tokens.access_token, "login");
+            assert_eq!(service.asked(), ["/challenge", "/challenge", "/"]);
+        }
+
+        /// One caller leaving does not end the login another waits for.
+        #[tokio::test]
+        async fn a_login_goes_on_while_one_caller_waits() {
+            let (cache, _, service) = cache_with_service("/challenge", false).await;
+            let leaves = log_in(&cache);
+            eventually("the challenge is asked for", async || {
+                service.asked() == ["/challenge"]
+            })
+            .await;
+            let stays = log_in(&cache);
+            // Answered by the same task, so the request before it has joined.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(cached_token(&cache).await, None);
+            leaves.abort();
+            let _ = leaves.await;
+            service.release.add_permits(1);
+            assert_eq!(stays.await.unwrap().unwrap().access_token, "login");
+            assert_eq!(service.asked(), ["/challenge", "/"]);
+        }
+
+        /// The answer to the challenge was sent before the caller left: the
+        /// session it opens is kept for the next one.
+        #[tokio::test]
+        async fn an_answer_in_flight_is_waited_for() {
+            let (cache, _, service) = cache_with_service("/", false).await;
+            let stopped = log_in(&cache);
+            eventually("the challenge is answered", async || {
+                service.asked() == ["/challenge", "/"]
+            })
+            .await;
+            stopped.abort();
+            let _ = stopped.await;
+            service.release.add_permits(1);
+            eventually("the session is cached", async || {
+                cached_token(&cache).await.as_deref() == Some("login")
+            })
+            .await;
+        }
+
+        /// The refresh was sent before the caller left: the refresh token is
+        /// used up, so its successor has to reach the cache, or a new login's
+        /// tokens when the refresh is refused.
+        #[tokio::test]
+        async fn a_refresh_in_flight_is_waited_for() {
+            for (refuse, token) in [(false, "refreshed"), (true, "login")] {
+                let (cache, authenticator, service) = cache_with_service("/refresh", refuse).await;
+                let (key, _) = authenticator.login_key(ALICE, SERVICE);
+                let record = AuthenticationRecord {
+                    tokens: AuthorizationTokens {
+                        access_token: "old".into(),
+                        access_expires_at: 1,
+                        ..tokens()
+                    },
+                    type_: AuthenticationType::AffinidiMessaging,
+                };
+                authenticator.cache.insert(key, record).await;
+
+                let stopped = log_in(&cache);
+                eventually("the refresh is sent", async || {
+                    service.asked() == ["/refresh"]
+                })
+                .await;
+                stopped.abort();
+                let _ = stopped.await;
+                service.release.add_permits(1);
+                eventually("the new tokens are cached", async || {
+                    cached_token(&cache).await.as_deref() == Some(token)
+                })
+                .await;
+            }
         }
 
         /// After `terminate`, a request is told the task is gone.
