@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk-common"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-authentication",

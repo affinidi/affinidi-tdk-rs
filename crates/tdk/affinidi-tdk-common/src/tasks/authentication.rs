@@ -25,6 +25,7 @@ use ahash::{AHasher, RandomState};
 use moka::{
     Expiry,
     future::{Cache, CacheBuilder},
+    ops::compute::Op,
 };
 use reqwest::Client;
 use std::{
@@ -53,6 +54,10 @@ pub const DEFAULT_AUTH_RETRIES: u8 = 3;
 /// Default timeout applied when no explicit timeout is supplied to
 /// [`AuthenticationCache::authenticate`].
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long an authentication may go on past the timeout of the call that
+/// started it, to receive the answer to a request already sent.
+const TIME_TO_FINISH: Duration = Duration::from_secs(30);
 
 /// Timeout for the lightweight [`AuthenticationCache::authenticated`] check.
 pub const AUTHENTICATED_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -344,14 +349,18 @@ impl AuthenticationCache {
     /// token has expired but the refresh token is still valid).
     ///
     /// Concurrent calls for the same pair share one handshake; calls for
-    /// different pairs run concurrently. The handshake is bounded by the
-    /// `timeout` of the call that started it, and cancelled when it runs out.
+    /// different pairs run concurrently.
     ///
-    /// Dropping the future of every call that waits for a handshake ends it
-    /// before its next step. A request already sent is waited for, and after a
-    /// refresh the handshake runs to its end, so no refresh token that was
-    /// used stays in the cache and no session is left that nobody holds. A
-    /// login by custom handlers is not ended once a handler runs.
+    /// When no call waits for a handshake any more, because each timed out or
+    /// its future was dropped, the handshake ends before its next step. A
+    /// request already sent is waited for, and after a refresh the handshake
+    /// runs to its end, so no refresh token that was used stays in the cache
+    /// and no session is left that nobody holds. A login by custom handlers is
+    /// not ended once a handler runs.
+    ///
+    /// All that has a limit: 30 seconds after the `timeout` of the call that
+    /// started it a handshake is cancelled. Tokens it was to refresh are
+    /// dropped from the cache then, as they may have been used.
     ///
     /// # Arguments
     /// * `profile_did` — DID of the Profile.
@@ -570,11 +579,15 @@ impl AuthenticationCacheInner {
                 let authenticator = self.authenticator.clone();
                 let inflight = inflight.clone();
                 authentications.spawn(async move {
-                    // Dropping the authentication on timeout cancels it: it
-                    // does not go on retrying in the background.
+                    // Each caller keeps its own timeout, and the login ends
+                    // before its next request once none waits. Dropped at once,
+                    // it could leave a used refresh token in the cache, or a
+                    // session nobody holds.
                     let stopped = AtomicBool::new(false);
+                    let limit = timeout.saturating_add(TIME_TO_FINISH);
+                    let before = authenticator.cache.get(&key).await;
                     let result = match tokio::time::timeout(
-                        timeout,
+                        limit,
                         authenticator.authenticate(
                             key,
                             &profile_did,
@@ -592,11 +605,14 @@ impl AuthenticationCacheInner {
                             warn!(
                                 profile = %profile_did,
                                 service = %service_endpoint_did,
-                                "authentication did not finish within {timeout:?}; cancelled"
+                                "authentication did not finish within {limit:?}; cancelled"
                             );
+                            if let Some(before) = before {
+                                authenticator.forget(key, &before.tokens).await;
+                            }
                             Err(DIDAuthError::Timeout(format!(
                                 "{profile_did} to {service_endpoint_did}: authentication did \
-                                 not finish within {timeout:?}"
+                                 not finish within {limit:?}"
                             )))
                         }
                     };
@@ -688,6 +704,19 @@ impl Authenticator {
             hash(profile_did, service_endpoint_did, sign_by.as_deref()),
             sign_by,
         )
+    }
+
+    /// Drop `tokens` from the cache, unless others took their place.
+    async fn forget(&self, key: u64, tokens: &AuthorizationTokens) {
+        self.cache
+            .entry(key)
+            .and_compute_with(|entry| {
+                let same = entry.is_some_and(|entry| {
+                    entry.into_value().tokens.refresh_token == tokens.refresh_token
+                });
+                std::future::ready(if same { Op::Remove } else { Op::Nop })
+            })
+            .await;
     }
 
     /// Authenticate the pair: the cached tokens when still good, else a
@@ -1125,9 +1154,9 @@ mod tests {
             assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
         }
 
-        /// A handshake that outlives its timeout is cancelled, not left to
-        /// run on, and the caller is told it timed out.
-        #[tokio::test]
+        /// The caller is told its login timed out; a handler that never ends is
+        /// cancelled later.
+        #[tokio::test(start_paused = true)]
         async fn a_timed_out_authentication_is_cancelled() {
             let handler = Arc::new(Handler::default());
             let cancelled = handler.cancelled.clone();
@@ -1145,14 +1174,10 @@ mod tests {
             assert!(matches!(err, DIDAuthError::Timeout(_)), "{err:?}");
             assert!(err.is_retryable());
 
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while cancelled.load(Ordering::SeqCst) == 0 {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the handshake was not cancelled"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            tokio::time::sleep(TIME_TO_FINISH - Duration::from_secs(1)).await;
+            assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(cancelled.load(Ordering::SeqCst), 1);
         }
 
         /// A signed and an unsigned login of one profile are cached apart: the
@@ -1454,6 +1479,20 @@ mod tests {
             })
         }
 
+        /// Cache tokens of alice's that need a refresh.
+        async fn hold_expired_tokens(authenticator: &Authenticator) {
+            let (key, _) = authenticator.login_key(ALICE, SERVICE);
+            let record = AuthenticationRecord {
+                tokens: AuthorizationTokens {
+                    access_token: "old".into(),
+                    access_expires_at: 1,
+                    ..tokens()
+                },
+                type_: AuthenticationType::AffinidiMessaging,
+            };
+            authenticator.cache.insert(key, record).await;
+        }
+
         async fn cached_token(cache: &AuthenticationCache) -> Option<String> {
             cache
                 .authenticated(ALICE.into(), SERVICE.into())
@@ -1531,16 +1570,7 @@ mod tests {
         async fn a_refresh_in_flight_is_waited_for() {
             for (refuse, token) in [(false, "refreshed"), (true, "login")] {
                 let (cache, authenticator, service) = cache_with_service("/refresh", refuse).await;
-                let (key, _) = authenticator.login_key(ALICE, SERVICE);
-                let record = AuthenticationRecord {
-                    tokens: AuthorizationTokens {
-                        access_token: "old".into(),
-                        access_expires_at: 1,
-                        ..tokens()
-                    },
-                    type_: AuthenticationType::AffinidiMessaging,
-                };
-                authenticator.cache.insert(key, record).await;
+                hold_expired_tokens(&authenticator).await;
 
                 let stopped = log_in(&cache);
                 eventually("the refresh is sent", async || {
@@ -1554,6 +1584,103 @@ mod tests {
                     cached_token(&cache).await.as_deref() == Some(token)
                 })
                 .await;
+            }
+        }
+
+        /// Alice's login with a timeout that runs out, once `asked` was asked.
+        async fn time_out(cache: &AuthenticationCache, service: &LoginService, asked: &[&str]) {
+            let timeout = Some(Duration::from_millis(300));
+            let err = cache
+                .authenticate(ALICE.into(), SERVICE.into(), 3, timeout)
+                .await
+                .expect_err("not answered in time");
+            assert!(matches!(err, DIDAuthError::Timeout(_)), "{err:?}");
+            assert_eq!(service.asked(), asked);
+        }
+
+        /// A request sent before the timeout is still waited for after it, and
+        /// what it won is kept for the next caller.
+        #[tokio::test]
+        async fn an_answer_after_the_timeout_is_kept() {
+            for (held, refuse, asked, token) in [
+                ("/", false, &["/challenge", "/"][..], "login"),
+                ("/refresh", false, &["/refresh"], "refreshed"),
+                ("/refresh", true, &["/refresh"], "login"),
+            ] {
+                let (cache, authenticator, service) = cache_with_service(held, refuse).await;
+                if held == "/refresh" {
+                    hold_expired_tokens(&authenticator).await;
+                }
+                time_out(&cache, &service, asked).await;
+                service.release.add_permits(1);
+                eventually("the new tokens are cached", async || {
+                    cached_token(&cache).await.as_deref() == Some(token)
+                })
+                .await;
+            }
+        }
+
+        /// A call that joined a login has its own timeout, not that of the call
+        /// that started it.
+        #[tokio::test]
+        async fn a_caller_that_joined_is_not_timed_out_by_the_first() {
+            let (cache, _, service) = cache_with_service("/challenge", false).await;
+            let first = {
+                let (cache, service) = (cache.clone(), service.clone());
+                tokio::spawn(async move { time_out(&cache, &service, &["/challenge"]).await })
+            };
+            eventually("the challenge is asked for", async || {
+                service.asked() == ["/challenge"]
+            })
+            .await;
+            let joined = log_in(&cache);
+            first.await.unwrap();
+            service.release.add_permits(1);
+            assert_eq!(joined.await.unwrap().unwrap().access_token, "login");
+            assert_eq!(service.asked(), ["/challenge", "/"]);
+        }
+
+        /// After the timeout no login is begun: a challenge that comes later is
+        /// not answered.
+        #[tokio::test]
+        async fn a_challenge_after_the_timeout_is_not_answered() {
+            let (cache, _, service) = cache_with_service("/challenge", false).await;
+            time_out(&cache, &service, &["/challenge"]).await;
+            service.release.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(service.asked(), ["/challenge"]);
+            assert_eq!(cached_token(&cache).await, None);
+        }
+
+        /// A refresh that is never answered may have used the refresh token,
+        /// so it is not shown again. Newer tokens are not touched.
+        #[tokio::test]
+        async fn a_refresh_never_answered_drops_the_tokens() {
+            for newer in [false, true] {
+                let (cache, authenticator, service) = cache_with_service("/refresh", false).await;
+                hold_expired_tokens(&authenticator).await;
+                time_out(&cache, &service, &["/refresh"]).await;
+                assert_eq!(cached_token(&cache).await.as_deref(), Some("old"));
+                if newer {
+                    let (key, _) = authenticator.login_key(ALICE, SERVICE);
+                    let record = AuthenticationRecord {
+                        tokens: AuthorizationTokens {
+                            access_token: "newer".into(),
+                            refresh_token: "newer-refresh".into(),
+                            ..tokens()
+                        },
+                        type_: AuthenticationType::AffinidiMessaging,
+                    };
+                    authenticator.cache.insert(key, record).await;
+                }
+                tokio::time::pause();
+                tokio::time::sleep(TIME_TO_FINISH + Duration::from_secs(1)).await;
+                tokio::time::resume();
+                let left = newer.then_some("newer");
+                assert_eq!(cached_token(&cache).await.as_deref(), left);
+
+                let tokens = log_in(&cache).await.unwrap().expect("logged in");
+                assert_eq!(tokens.access_token, left.unwrap_or("login"));
             }
         }
 
