@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.49.1] - 2026-12-30
+
+A listener removed or shut down while it connects closes its websocket
+
+- **Fixed (reconnect behaviour): no websocket is left behind when a connect is cancelled.** A listener
+  that was removed, or whose service was shut down, while its websocket was being opened left it
+  running. It went on reconnecting, and when a listener for the same DID was added again the two
+  took turns in closing each other's connection at the mediator, which keeps one per DID; messages
+  sent at such a moment failed. The websocket is now closed with the listener, also when it is not
+  open yet (with `affinidi-messaging-sdk` 0.61.2).
+- A listener receives live again within seconds when the mediator first refuses to turn live delivery
+  on, and no longer only at each offline sync (`affinidi-messaging-sdk` 0.61.2).
+
 ## [0.49.0] - 2026-12-27
 
 A message for a key that is not loaded yet waits for the key

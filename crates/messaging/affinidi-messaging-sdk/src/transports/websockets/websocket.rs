@@ -4,6 +4,7 @@
 
 use super::{
     ReceiveHealth, WebSocketResponses,
+    live_request::LiveRequest,
     receive_leg::{
         CONSUMER_STALL_AFTER, ProbeStep, UnpackFailure, classify_unpack_failure, consumer_stalled,
         frame_hint, probe_step,
@@ -72,6 +73,11 @@ const MUX_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many of the transport's own recent pickup request ids are remembered,
 /// so the mediator's threaded answers to them are consumed here.
 const OWN_REQUEST_IDS: usize = 8;
+
+/// How many commands are taken off the channel while a connect attempt runs, to
+/// find a `Stop` among them. They are carried out after the attempt, in order.
+/// Beyond this the channel fills and its senders wait, as they always did.
+const DEFERRED_COMMANDS: usize = 256;
 
 /// How often the watchdog pings an idle socket, and how long a ping may go
 /// unanswered before the socket is declared dead.
@@ -262,6 +268,10 @@ pub(crate) struct WebSocketTransport {
     /// [`Self::redeliver_on_resync`].
     resync: Resync,
 
+    /// The request for live delivery on this socket, until the mediator
+    /// confirms it. See [`Self::ask_for_live_delivery_again`].
+    live_request: LiveRequest,
+
     /// When the caches last went from empty to holding frames.
     held_since: Option<tokio::time::Instant>,
 
@@ -313,6 +323,9 @@ pub(crate) enum WebSocketCommands {
 
     /// If SDK timesout, then cancel the GetMessage request
     CancelGetMessage(String),
+
+    /// The application is turning live delivery off itself: stop asking for it.
+    LiveDeliveryOff,
 
     /// Drop the current socket and connect again at once (no backoff). See
     /// [`crate::profiles::ATMProfile::reconnect_websocket`].
@@ -475,6 +488,7 @@ impl WebSocketTransport {
             probe: None,
             own_request_ids: VecDeque::new(),
             resync: Resync::default(),
+            live_request: LiveRequest::default(),
             held_since: None,
             last_take_at: None,
             health: ReceiveHealth::default(),
@@ -512,8 +526,12 @@ impl WebSocketTransport {
             // access-token expiry.
             let mut refresh_deadline: Option<tokio::time::Instant> = None;
 
+            // Commands that came in during a connect attempt.
+            let mut deferred: VecDeque<WebSocketCommands> = VecDeque::new();
+
             loop {
                 let resync_at = self.resync.due_at(tokio::time::Instant::now());
+                let ask_again_at = self.live_request.due_at();
                 if self.web_socket.is_none() && self.connect_delay_timer.is_none() {
                     debug!("WebSocket not connected, starting connection attempt in {} seconds", self.connect_delay);
                     if self.connect_delay == 0 {
@@ -533,7 +551,11 @@ impl WebSocketTransport {
                 select! {
                     Some(_) = WebSocketTransport::conditional_reconnect_delay(&mut self.connect_delay_timer), if self.web_socket.is_none() => {
                         debug!("Attempt to reconnect");
-                        match self._handle_connection(&atm).await {
+                        let Some(attempt) = self.connect_unless_stopped(&atm, task_rx, &mut deferred).await else {
+                            debug!("Stopped while connecting");
+                            break;
+                        };
+                        match attempt {
                             Ok(web_socket) => {
                                 self.web_socket = Some(web_socket);
                                 self.last_connect_error = None;
@@ -605,6 +627,12 @@ impl WebSocketTransport {
                     Some(_) = Self::conditional_refresh(resync_at), if self.web_socket.is_some() && !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
                         self.redeliver_on_resync(&atm).await;
                     },
+                    // The mediator refused the request for live delivery, or
+                    // has not answered it. Not while reads are paused: the
+                    // answer may be among what is not being read.
+                    Some(_) = Self::conditional_refresh(ask_again_at), if self.web_socket.is_some() && !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
+                        self.ask_for_live_delivery_again(&atm).await;
+                    },
                     Ok(()) = keys_loaded.changed(), if !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
                         self.retry_kept(&atm).await;
                         self.owe_kept_redelivery();
@@ -672,7 +700,7 @@ impl WebSocketTransport {
                             self.check_receive_leg(&atm).await;
                         }
                     },
-                    cmd = task_rx.recv() => {
+                    cmd = Self::next_command(&mut deferred, task_rx) => {
                         match cmd {
                             Some(WebSocketCommands::NotifyConnection(sender)) => {
                                 if self.web_socket.is_some() {
@@ -745,6 +773,7 @@ impl WebSocketTransport {
                                     debug!("Message ({}) not found in cache, added to wanted list", id);
                                 }
                             }
+                            Some(WebSocketCommands::LiveDeliveryOff) => self.live_request.clear(),
                             Some(WebSocketCommands::Reconnect) => {
                                 debug!("Reconnect requested");
                                 if let Some(web_socket) = self.web_socket.as_mut() {
@@ -796,6 +825,45 @@ impl WebSocketTransport {
         }
         .instrument(_span)
         .await;
+    }
+
+    /// Run one connect attempt, giving it up at once on `Stop`.
+    ///
+    /// An attempt can take as long as authentication and the upgrade do. When
+    /// `Stop` waited for it, a transport that had been stopped still opened its
+    /// socket, and the mediator closed the one its replacement had just opened
+    /// for the same DID. Other commands wait in `deferred` until the attempt
+    /// is over, as they waited in the channel.
+    ///
+    /// `None` when the transport was stopped, or nobody can command it any more.
+    async fn connect_unless_stopped(
+        &mut self,
+        atm: &ATM,
+        task_rx: &mut Receiver<WebSocketCommands>,
+        deferred: &mut VecDeque<WebSocketCommands>,
+    ) -> Option<Result<WebSocket, ATMError>> {
+        let attempt = self._handle_connection(atm);
+        tokio::pin!(attempt);
+        loop {
+            select! {
+                result = &mut attempt => return Some(result),
+                cmd = task_rx.recv(), if deferred.len() < DEFERRED_COMMANDS => match cmd {
+                    Some(WebSocketCommands::Stop) | None => return None,
+                    Some(cmd) => deferred.push_back(cmd),
+                },
+            }
+        }
+    }
+
+    /// The next command: first those that came in during a connect attempt.
+    async fn next_command(
+        deferred: &mut VecDeque<WebSocketCommands>,
+        task_rx: &mut Receiver<WebSocketCommands>,
+    ) -> Option<WebSocketCommands> {
+        match deferred.pop_front() {
+            Some(cmd) => Some(cmd),
+            None => task_rx.recv().await,
+        }
     }
 
     // Helper function that conditionally checks if the websocket is connected
@@ -1142,11 +1210,23 @@ impl WebSocketTransport {
                 self.shared
                     .kept
                     .forget(&self.profile.inner.did, &metadata.sha256_hash);
-                // The answer to our own receive-leg probe or resync
-                // redelivery. Already counted as evidence of delivery when
-                // its frame arrived; it is ours, not the application's, and
-                // the mediator does not store it, so there is nothing to hand
-                // on or delete.
+                // The answer to our request for live delivery. The one sent on
+                // connect is handed on below, as it always was.
+                if message.typ == STATUS_TYPE
+                    && let Some(asked) = self.live_request.answered(&message)
+                    && asked > 1
+                {
+                    info!(
+                        profile = %self.profile.inner.alias,
+                        "the mediator turned live delivery on after {asked} requests"
+                    );
+                }
+
+                // The answer to our own receive-leg probe, resync redelivery
+                // or repeated live-delivery request. Already counted as
+                // evidence of delivery when its frame arrived; it is ours, not
+                // the application's, and the mediator does not store it, so
+                // there is nothing to hand on or delete.
                 if message.typ == STATUS_TYPE
                     && message
                         .thid
@@ -1663,7 +1743,7 @@ impl WebSocketTransport {
             }
         };
         self.remember_own_request(off_id);
-        self.remember_own_request(on_id);
+        self.remember_own_request(on_id.clone());
         if let Err(e) = self.write_frame(Message::text(off)).await {
             debug!("Resync redelivery not sent ({e}); the reconnect redelivers");
             return;
@@ -1672,6 +1752,7 @@ impl WebSocketTransport {
             debug!("Resync redelivery cut short ({e}); the reconnect turns live delivery on");
             return;
         }
+        self.await_live_delivery(on_id);
         info!(
             profile = %self.profile.inner.alias,
             "messages wait at the mediator that it could not push live, or that could not be read \
@@ -1679,6 +1760,57 @@ impl WebSocketTransport {
         );
         self.health.resync_redeliveries += 1;
         self.publish_health();
+    }
+
+    /// Expect the mediator's answer to the live-delivery request `msg_id`, just
+    /// written to this socket. Not when frames are handed on packed: the answer
+    /// is not read here then, so its absence says nothing.
+    fn await_live_delivery(&mut self, msg_id: String) {
+        if self.skip_unpack_messages {
+            self.live_request.clear();
+        } else {
+            self.live_request.sent(msg_id, tokio::time::Instant::now());
+        }
+    }
+
+    /// Ask for live delivery again: the mediator has not confirmed the last
+    /// request.
+    ///
+    /// Without live delivery the mediator pushes nothing, while the socket looks
+    /// healthy in every other way. A mediator refuses the request, for one,
+    /// while it holds an older copy of our DID document than the key the
+    /// request was sealed with; the request is packed afresh each time, with
+    /// the keys as they are now.
+    ///
+    /// Bounded in every step and paced by [`LiveRequest`], so a mediator that
+    /// never answers costs one small frame a minute and the connection carries
+    /// on. A repeated request to a mediator that did turn live delivery on
+    /// changes nothing there. The answers are consumed here.
+    async fn ask_for_live_delivery_again(&mut self, atm: &ATM) {
+        let packed = Self::pack_live_delivery_change(atm, &self.profile, true).await;
+        let now = tokio::time::Instant::now();
+        let (frame, msg_id) = match packed {
+            Ok(packed) => packed,
+            Err(e) => {
+                debug!("Could not pack the live-delivery request ({e}); trying again later");
+                self.live_request.not_sent(now);
+                return;
+            }
+        };
+        if self.live_request.asked() == 1 {
+            warn!(
+                profile = %self.profile.inner.alias,
+                "the mediator has not confirmed live delivery, so messages may not arrive as they \
+                 come; asking again until it does"
+            );
+        } else {
+            debug!("Live delivery still not confirmed; asking again");
+        }
+        self.remember_own_request(msg_id.clone());
+        self.live_request.sent_again(msg_id, now);
+        if let Err(e) = self.write_frame(Message::text(frame)).await {
+            debug!("Live-delivery request not sent ({e}); the reconnect sends it");
+        }
     }
 
     /// Pack a live-delivery change for this profile's mediator, within
@@ -1890,6 +2022,7 @@ impl WebSocketTransport {
         // Do toggle_live_delivery on this socket if not skipped
         if self.skip_toggle_live_delivery {
             debug!("Skipping toggle_live_delivery as requested");
+            self.live_request.clear();
             // NB: the backoff is deliberately NOT reset here — connecting is not
             // the same as staying connected. `on_disconnected` resets it once
             // this socket has survived `STABLE_CONNECTION`.
@@ -1923,14 +2056,14 @@ impl WebSocketTransport {
                 )))
             });
             let send_result = match packed {
-                Ok((frame, _msg_id)) => {
+                Ok((frame, msg_id)) => {
                     match tokio::time::timeout(
                         SOCKET_WRITE_TIMEOUT,
                         web_socket.send(Message::text(frame)),
                     )
                     .await
                     {
-                        Ok(Ok(())) => Ok(()),
+                        Ok(Ok(())) => Ok(msg_id),
                         Ok(Err(e)) => Err(ATMError::TransportError(format!(
                             "websocket write failed: {e}"
                         ))),
@@ -1943,8 +2076,9 @@ impl WebSocketTransport {
                 Err(e) => Err(e),
             };
             match send_result {
-                Ok(()) => {
-                    debug!("Live streaming enabled");
+                Ok(msg_id) => {
+                    debug!("Live streaming requested");
+                    self.await_live_delivery(msg_id);
                     // See the sibling branch: the backoff reset belongs to
                     // `on_disconnected`, not to a bare successful connect.
                     self.connect_delay_timer = None;
@@ -3441,5 +3575,437 @@ mod tests {
             "an application that manages live delivery itself is left to it"
         );
         server.abort();
+    }
+
+    // ─── the transport task against a stand-in mediator ──────────────────
+
+    /// Access tokens without a mediator to ask for them.
+    struct NoLogin;
+
+    impl affinidi_did_authentication::CustomAuthHandler for NoLogin {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+            _: &'a reqwest::Client,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = affinidi_did_authentication::errors::Result<
+                            affinidi_did_authentication::AuthorizationTokens,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                let expires = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 86_400;
+                Ok(affinidi_did_authentication::AuthorizationTokens {
+                    access_token: "test".into(),
+                    access_expires_at: expires,
+                    refresh_token: "test".into(),
+                    refresh_expires_at: expires,
+                })
+            })
+        }
+    }
+
+    /// A [`ResyncWorld`] whose mediator has a websocket endpoint: the returned
+    /// listener.
+    async fn dialled_world() -> (ResyncWorld, tokio::net::TcpListener) {
+        use crate::config::ATMConfig;
+        use affinidi_did_common::{
+            DID, PeerCreateKey, PeerKeyPurpose, PeerKeyType, PeerService, PeerServiceEndpoint,
+            PeerServiceEndpointShort, one_or_many::OneOrMany,
+        };
+        use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
+        use affinidi_tdk_common::{TDKSharedState, config::TDKConfig};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (me, my_secret) = peer_party();
+        let mut mediator_secret = Secret::generate_x25519(Some("temp"), None).unwrap();
+        let keys = vec![
+            PeerCreateKey::new(PeerKeyPurpose::Verification, PeerKeyType::Ed25519),
+            PeerCreateKey::from_multibase(
+                PeerKeyPurpose::Encryption,
+                mediator_secret.get_public_keymultibase().unwrap(),
+            ),
+        ];
+        let service = PeerService {
+            type_: "dm".into(),
+            endpoint: PeerServiceEndpoint::Short(OneOrMany::One(PeerServiceEndpointShort {
+                uri: format!("ws://{}/", server.local_addr().unwrap()),
+                a: vec!["didcomm/v2".into()],
+                r: vec![],
+            })),
+            id: None,
+        };
+        let mediator = DID::generate_peer(&keys, Some(&[service]))
+            .unwrap()
+            .0
+            .to_string();
+        mediator_secret.id = format!("{mediator}#key-2");
+
+        let tdk = Arc::new(
+            TDKSharedState::new(
+                TDKConfig::builder()
+                    .with_load_environment(false)
+                    .with_custom_auth_handlers(
+                        affinidi_did_authentication::CustomAuthHandlers::new()
+                            .with_auth_handler(Arc::new(NoLogin)),
+                    )
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        for secret in [my_secret, mediator_secret] {
+            tdk.secrets_resolver().insert(secret).await;
+        }
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), tdk)
+            .await
+            .unwrap();
+        let profile = Arc::new(
+            ATMProfile::new(&atm, None, me.clone(), Some(mediator.clone()))
+                .await
+                .unwrap(),
+        );
+        let world = ResyncWorld {
+            atm,
+            me,
+            stranger: mediator.clone(),
+            mediator,
+            profile,
+        };
+        (world, server)
+    }
+
+    /// The mediator's end of a websocket.
+    struct MediatorEnd<'a> {
+        world: &'a ResyncWorld,
+        socket: WebSocketStream<TcpStream>,
+    }
+
+    impl<'a> MediatorEnd<'a> {
+        async fn accept(world: &'a ResyncWorld, server: &tokio::net::TcpListener) -> Self {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(30), server.accept())
+                .await
+                .expect("the transport connects")
+                .unwrap();
+            let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            Self { world, socket }
+        }
+
+        /// The next text frame within `wait`, answering pings meanwhile.
+        async fn next_frame(&mut self, wait: Duration) -> Option<String> {
+            tokio::time::timeout(wait, async {
+                loop {
+                    match self.socket.next().await {
+                        Some(Ok(Message::Text(text))) => return text.to_string(),
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        other => panic!("the connection ended: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .ok()
+        }
+
+        /// The id of the next live-delivery request within `wait`.
+        async fn live_request(&mut self, wait: Duration) -> Option<String> {
+            let frame = self.next_frame(wait).await?;
+            let (msg, _) = self.world.atm.unpack(&frame).await.unwrap();
+            assert_eq!(
+                msg.typ,
+                "https://didcomm.org/messagepickup/3.0/live-delivery-change"
+            );
+            assert_eq!(msg.body["live_delivery"].as_bool(), Some(true));
+            Some(msg.id)
+        }
+
+        async fn send(&mut self, frame: String) {
+            self.socket.send(Message::text(frame)).await.unwrap();
+        }
+
+        async fn confirm(&mut self, request: &str) {
+            let status = self
+                .world
+                .status(
+                    &self.world.mediator,
+                    Some(request),
+                    serde_json::json!({"message_count": 0, "live_delivery": true}),
+                )
+                .await;
+            self.send(status).await;
+        }
+
+        /// A refusal, which need not name the request it refuses.
+        async fn refuse(&mut self) {
+            use affinidi_messaging_didcomm::message::Message as DcMessage;
+            let report = DcMessage::build(
+                uuid::Uuid::new_v4().to_string(),
+                "https://didcomm.org/report-problem/2.0/problem-report".to_string(),
+                serde_json::json!({"code": "w.m.message.unpack", "comment": "refused"}),
+            )
+            .from(self.world.mediator.clone())
+            .to(self.world.me.clone())
+            .finalize();
+            let (mediator, me) = (&self.world.mediator, &self.world.me);
+            let (packed, _) = self
+                .world
+                .atm
+                .pack_encrypted(&report, me, Some(mediator), None)
+                .await
+                .unwrap();
+            self.send(packed).await;
+        }
+    }
+
+    /// The next message the application gets, asked for as `Next` number `id`.
+    async fn next_for_app(commands: &Sender<WebSocketCommands>, id: u32) -> Option<String> {
+        let (tx, rx) = oneshot::channel();
+        commands
+            .send(WebSocketCommands::Next(id, tx))
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_millis(500), rx).await {
+            Ok(Ok(WebSocketResponses::MessageReceived(msg, _))) => Some(msg.typ),
+            Ok(other) => panic!("unexpected response: {other:?}"),
+            Err(_) => None,
+        }
+    }
+
+    /// A mediator that refuses to turn live delivery on is asked again, until
+    /// it confirms, and not after that.
+    #[tokio::test]
+    async fn a_refused_live_delivery_request_is_asked_again_until_confirmed() {
+        let (world, server) = dialled_world().await;
+        let (_, commands, _) =
+            WebSocketTransport::start(world.profile.clone(), world.atm.inner.clone(), None).await;
+        let mut mediator = MediatorEnd::accept(&world, &server).await;
+
+        mediator
+            .live_request(Duration::from_secs(20))
+            .await
+            .expect("asked on connect");
+        mediator.refuse().await;
+        let again = mediator
+            .live_request(Duration::from_secs(20))
+            .await
+            .expect("asked again after the refusal");
+        mediator.confirm(&again).await;
+
+        assert_eq!(
+            next_for_app(&commands, 1).await.as_deref(),
+            Some("https://didcomm.org/report-problem/2.0/problem-report"),
+            "the application still sees the refusal"
+        );
+        assert_eq!(
+            next_for_app(&commands, 2).await,
+            None,
+            "the answer to the transport's own request is not handed on"
+        );
+        // The next request would have been due four seconds after the last.
+        assert_eq!(
+            mediator.live_request(Duration::from_secs(7)).await,
+            None,
+            "not asked again once confirmed"
+        );
+        commands.send(WebSocketCommands::Stop).await.unwrap();
+    }
+
+    /// The answer to the request sent on connect goes to the application, as it
+    /// always did, and nothing is asked again.
+    #[tokio::test]
+    async fn a_confirmed_live_delivery_request_is_asked_once() {
+        let (world, server) = dialled_world().await;
+        let (_, commands, _) =
+            WebSocketTransport::start(world.profile.clone(), world.atm.inner.clone(), None).await;
+        let mut mediator = MediatorEnd::accept(&world, &server).await;
+        let request = mediator
+            .live_request(Duration::from_secs(20))
+            .await
+            .expect("asked on connect");
+        mediator.confirm(&request).await;
+        assert_eq!(mediator.live_request(Duration::from_secs(5)).await, None);
+        assert_eq!(
+            next_for_app(&commands, 1).await.as_deref(),
+            Some(STATUS_TYPE)
+        );
+        commands.send(WebSocketCommands::Stop).await.unwrap();
+    }
+
+    /// A mediator that never answers holds nothing up: the socket stays
+    /// connected, and sends and receives work between the requests.
+    #[tokio::test]
+    async fn a_mediator_that_never_answers_holds_nothing_up() {
+        let (world, server) = dialled_world().await;
+        let (_, commands, state) =
+            WebSocketTransport::start(world.profile.clone(), world.atm.inner.clone(), None).await;
+        let mut mediator = MediatorEnd::accept(&world, &server).await;
+        mediator
+            .live_request(Duration::from_secs(20))
+            .await
+            .expect("asked on connect");
+
+        for round in 1..=2 {
+            let (reply, sent) = oneshot::channel();
+            commands
+                .send(WebSocketCommands::SendMessage("ping".into(), reply))
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), sent)
+                    .await
+                    .expect("the send is not held up")
+                    .unwrap(),
+                Ok(())
+            );
+            assert_eq!(
+                mediator.next_frame(Duration::from_secs(1)).await.as_deref(),
+                Some("ping")
+            );
+            let signal = world.status(&world.mediator, None, serde_json::json!({}));
+            mediator.send(signal.await).await;
+            assert_eq!(
+                next_for_app(&commands, round).await.as_deref(),
+                Some(STATUS_TYPE),
+                "the receive is not held up"
+            );
+            mediator
+                .live_request(Duration::from_secs(20))
+                .await
+                .expect("asked again");
+        }
+        assert_eq!(*state.borrow(), ConnState::Connected, "never reconnected");
+        commands.send(WebSocketCommands::Stop).await.unwrap();
+    }
+
+    /// An application that turns live delivery off is not overruled by a
+    /// request still unconfirmed.
+    #[tokio::test]
+    async fn turning_live_delivery_off_ends_the_requests() {
+        let (world, server) = dialled_world().await;
+        let enable = world.atm.profile_enable_websocket(&world.profile);
+        let accept = MediatorEnd::accept(&world, &server);
+        let (enabled, mut mediator) = tokio::join!(enable, accept);
+        enabled.unwrap();
+        mediator
+            .live_request(Duration::from_secs(20))
+            .await
+            .expect("asked on connect");
+        world
+            .atm
+            .message_pickup()
+            .toggle_live_delivery(&world.profile, false)
+            .await
+            .unwrap();
+        let frame = mediator
+            .next_frame(Duration::from_secs(5))
+            .await
+            .expect("the change reaches the mediator");
+        let (msg, _) = world.atm.unpack(&frame).await.unwrap();
+        assert_eq!(msg.body["live_delivery"].as_bool(), Some(false));
+        assert_eq!(mediator.live_request(Duration::from_secs(5)).await, None);
+        world.profile.stop_websocket().await.unwrap();
+    }
+
+    /// Frames handed on packed are not read here, the mediator's answer
+    /// included, so nothing is asked again for want of one.
+    #[tokio::test]
+    async fn an_answer_that_would_not_be_read_is_not_waited_for() {
+        let world = resync_world(true).await;
+        let mut ws = world.transport();
+        ws.await_live_delivery("a".into());
+        assert!(ws.live_request.due_at().is_some());
+        ws.skip_unpack_messages = true;
+        ws.await_live_delivery("b".into());
+        assert_eq!(ws.live_request.due_at(), None);
+    }
+
+    /// `Stop` ends a connect attempt that is under way: the socket is not
+    /// opened after all, where it would take the place of a newer one for the
+    /// same DID.
+    #[tokio::test]
+    async fn stop_ends_a_connect_attempt_under_way() {
+        use tokio::io::AsyncReadExt;
+        let (world, server) = dialled_world().await;
+        let (task, commands, _) =
+            WebSocketTransport::start(world.profile.clone(), world.atm.inner.clone(), None).await;
+        // The mediator takes the connection and does not answer the upgrade.
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), server.accept())
+            .await
+            .expect("the transport connects")
+            .unwrap();
+        let mut request = [0u8; 1];
+        stream.read_exact(&mut request).await.unwrap();
+
+        // Asked for before `Stop`, and so ahead of it in the channel.
+        let (waiting, waiter) = oneshot::channel();
+        commands
+            .send(WebSocketCommands::NotifyConnection(waiting))
+            .await
+            .unwrap();
+        commands.send(WebSocketCommands::Stop).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the transport ends while the upgrade is unanswered")
+            .unwrap();
+        assert!(waiter.await.is_err(), "nobody is told it connected");
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+            .await
+            .expect("its connection is closed")
+            .unwrap();
+    }
+
+    /// Commands that come in during a connect attempt are carried out after it,
+    /// in the order they came.
+    #[tokio::test]
+    async fn commands_wait_for_the_connect_attempt_in_order() {
+        let (world, server) = dialled_world().await;
+        let (_, commands, _) =
+            WebSocketTransport::start(world.profile.clone(), world.atm.inner.clone(), None).await;
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(30), server.accept())
+            .await
+            .expect("the transport connects")
+            .unwrap();
+        // More than the channel holds.
+        let mut replies = Vec::new();
+        for n in 0..40 {
+            let (reply, sent) = oneshot::channel();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                commands.send(WebSocketCommands::SendMessage(n.to_string(), reply)),
+            )
+            .await
+            .expect("taken while connecting")
+            .unwrap();
+            replies.push(sent);
+        }
+        let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut mediator = MediatorEnd {
+            world: &world,
+            socket,
+        };
+        mediator
+            .live_request(Duration::from_secs(20))
+            .await
+            .expect("asked on connect");
+        for (n, sent) in replies.into_iter().enumerate() {
+            assert_eq!(sent.await.unwrap(), Ok(()));
+            assert_eq!(
+                mediator.next_frame(Duration::from_secs(5)).await,
+                Some(n.to_string())
+            );
+        }
+        commands.send(WebSocketCommands::Stop).await.unwrap();
     }
 }

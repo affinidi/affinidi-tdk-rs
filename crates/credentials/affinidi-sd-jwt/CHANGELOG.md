@@ -13,8 +13,12 @@ additional Key Binding JWT claims, such as OpenID4VP transaction data
 A disclosure frame takes effect or is refused; it is never ignored.
 
 - `issue` and `issue_with_typ` refuse a malformed disclosure frame (`InvalidFrame`) instead of ignoring it, which signed the claims it was meant to hide as always visible: a frame or nested frame that is neither an object nor `null`, an `_sd` that is not an array of strings, an array-claim `_sd` entry that is not an element index, or an `_sd_decoy` that is not a non-negative integer.
+- They also refuse a frame that does not fit its claim: a frame that is not empty for a claim or array element that is neither an object nor an array, a nested frame in an array claim's frame that is not named by an element index, and an `_sd_decoy` above 0 for an array claim. Decoys are added to objects only.
+- A `null` `_sd` or `_sd_decoy` is the same as an absent one, as a `null` frame is no frame.
 - A frame nested under a selectively disclosable array element now applies. It was ignored, so the element could only be revealed whole. Object members already worked this way.
-- Claims that contain `_sd` at any level, or `_sd_alg` at the top level, are refused, as `...` already was. A caller's own `_sd` was overwritten, or signed as if it held digests.
+- Claims that contain `_sd` or `_sd_alg` at any level are refused, as `...` already was. A caller's own `_sd` was overwritten, or signed as if it held digests.
+- Errors about a frame give the place in it and the JSON type found, not the content.
+- Unchanged, now documented: a name in `_sd`, an array index past the end, or a nested frame for a claim or element that does not exist is ignored, so one frame can serve optional claims.
 
 ## [0.2.4] - 2026-12-17
 

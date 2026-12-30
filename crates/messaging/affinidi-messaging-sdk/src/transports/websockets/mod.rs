@@ -14,6 +14,7 @@ use affinidi_messaging_didcomm::message::Message as DidcommMessage;
 
 use crate::messages::compat::UnpackMetadata;
 
+pub(crate) mod live_request;
 pub(crate) mod proxy;
 pub(crate) mod receive_leg;
 pub(crate) mod resync;
