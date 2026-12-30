@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::error::{Result, SdJwtError};
 use crate::hasher::SdHasher;
 
-/// Claim names reserved by the SD-JWT specification (RFC 9901 §5.2.1).
+/// Claim names reserved by the SD-JWT specification (RFC 9901 §4.1, §4.1.1).
 /// These MUST NOT be used as selectively disclosable claim names.
 pub const RESERVED_CLAIM_NAMES: &[&str] = &["_sd", "_sd_alg", "..."];
 
