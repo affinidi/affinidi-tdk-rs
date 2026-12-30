@@ -74,6 +74,11 @@ const MUX_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// so the mediator's threaded answers to them are consumed here.
 const OWN_REQUEST_IDS: usize = 8;
 
+/// How many commands are taken off the channel while a connect attempt runs, to
+/// find a `Stop` among them. They are carried out after the attempt, in order.
+/// Beyond this the channel fills and its senders wait, as they always did.
+const DEFERRED_COMMANDS: usize = 256;
+
 /// How often the watchdog pings an idle socket, and how long a ping may go
 /// unanswered before the socket is declared dead.
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(20);
@@ -521,6 +526,9 @@ impl WebSocketTransport {
             // access-token expiry.
             let mut refresh_deadline: Option<tokio::time::Instant> = None;
 
+            // Commands that came in during a connect attempt.
+            let mut deferred: VecDeque<WebSocketCommands> = VecDeque::new();
+
             loop {
                 let resync_at = self.resync.due_at(tokio::time::Instant::now());
                 let ask_again_at = self.live_request.due_at();
@@ -543,7 +551,11 @@ impl WebSocketTransport {
                 select! {
                     Some(_) = WebSocketTransport::conditional_reconnect_delay(&mut self.connect_delay_timer), if self.web_socket.is_none() => {
                         debug!("Attempt to reconnect");
-                        match self._handle_connection(&atm).await {
+                        let Some(attempt) = self.connect_unless_stopped(&atm, task_rx, &mut deferred).await else {
+                            debug!("Stopped while connecting");
+                            break;
+                        };
+                        match attempt {
                             Ok(web_socket) => {
                                 self.web_socket = Some(web_socket);
                                 self.last_connect_error = None;
@@ -688,7 +700,7 @@ impl WebSocketTransport {
                             self.check_receive_leg(&atm).await;
                         }
                     },
-                    cmd = task_rx.recv() => {
+                    cmd = Self::next_command(&mut deferred, task_rx) => {
                         match cmd {
                             Some(WebSocketCommands::NotifyConnection(sender)) => {
                                 if self.web_socket.is_some() {
@@ -813,6 +825,45 @@ impl WebSocketTransport {
         }
         .instrument(_span)
         .await;
+    }
+
+    /// Run one connect attempt, giving it up at once on `Stop`.
+    ///
+    /// An attempt can take as long as authentication and the upgrade do. When
+    /// `Stop` waited for it, a transport that had been stopped still opened its
+    /// socket, and the mediator closed the one its replacement had just opened
+    /// for the same DID. Other commands wait in `deferred` until the attempt
+    /// is over, as they waited in the channel.
+    ///
+    /// `None` when the transport was stopped, or nobody can command it any more.
+    async fn connect_unless_stopped(
+        &mut self,
+        atm: &ATM,
+        task_rx: &mut Receiver<WebSocketCommands>,
+        deferred: &mut VecDeque<WebSocketCommands>,
+    ) -> Option<Result<WebSocket, ATMError>> {
+        let attempt = self._handle_connection(atm);
+        tokio::pin!(attempt);
+        loop {
+            select! {
+                result = &mut attempt => return Some(result),
+                cmd = task_rx.recv(), if deferred.len() < DEFERRED_COMMANDS => match cmd {
+                    Some(WebSocketCommands::Stop) | None => return None,
+                    Some(cmd) => deferred.push_back(cmd),
+                },
+            }
+        }
+    }
+
+    /// The next command: first those that came in during a connect attempt.
+    async fn next_command(
+        deferred: &mut VecDeque<WebSocketCommands>,
+        task_rx: &mut Receiver<WebSocketCommands>,
+    ) -> Option<WebSocketCommands> {
+        match deferred.pop_front() {
+            Some(cmd) => Some(cmd),
+            None => task_rx.recv().await,
+        }
     }
 
     // Helper function that conditionally checks if the websocket is connected
@@ -3876,5 +3927,85 @@ mod tests {
         ws.skip_unpack_messages = true;
         ws.await_live_delivery("b".into());
         assert_eq!(ws.live_request.due_at(), None);
+    }
+
+    /// `Stop` ends a connect attempt that is under way: the socket is not
+    /// opened after all, where it would take the place of a newer one for the
+    /// same DID.
+    #[tokio::test]
+    async fn stop_ends_a_connect_attempt_under_way() {
+        use tokio::io::AsyncReadExt;
+        let (world, server) = dialled_world().await;
+        let (task, commands, _) =
+            WebSocketTransport::start(world.profile.clone(), world.atm.inner.clone(), None).await;
+        // The mediator takes the connection and does not answer the upgrade.
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), server.accept())
+            .await
+            .expect("the transport connects")
+            .unwrap();
+        let mut request = [0u8; 1];
+        stream.read_exact(&mut request).await.unwrap();
+
+        // Asked for before `Stop`, and so ahead of it in the channel.
+        let (waiting, waiter) = oneshot::channel();
+        commands
+            .send(WebSocketCommands::NotifyConnection(waiting))
+            .await
+            .unwrap();
+        commands.send(WebSocketCommands::Stop).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the transport ends while the upgrade is unanswered")
+            .unwrap();
+        assert!(waiter.await.is_err(), "nobody is told it connected");
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+            .await
+            .expect("its connection is closed")
+            .unwrap();
+    }
+
+    /// Commands that come in during a connect attempt are carried out after it,
+    /// in the order they came.
+    #[tokio::test]
+    async fn commands_wait_for_the_connect_attempt_in_order() {
+        let (world, server) = dialled_world().await;
+        let (_, commands, _) =
+            WebSocketTransport::start(world.profile.clone(), world.atm.inner.clone(), None).await;
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(30), server.accept())
+            .await
+            .expect("the transport connects")
+            .unwrap();
+        // More than the channel holds.
+        let mut replies = Vec::new();
+        for n in 0..40 {
+            let (reply, sent) = oneshot::channel();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                commands.send(WebSocketCommands::SendMessage(n.to_string(), reply)),
+            )
+            .await
+            .expect("taken while connecting")
+            .unwrap();
+            replies.push(sent);
+        }
+        let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let mut mediator = MediatorEnd {
+            world: &world,
+            socket,
+        };
+        mediator
+            .live_request(Duration::from_secs(20))
+            .await
+            .expect("asked on connect");
+        for (n, sent) in replies.into_iter().enumerate() {
+            assert_eq!(sent.await.unwrap(), Ok(()));
+            assert_eq!(
+                mediator.next_frame(Duration::from_secs(5)).await,
+                Some(n.to_string())
+            );
+        }
+        commands.send(WebSocketCommands::Stop).await.unwrap();
     }
 }

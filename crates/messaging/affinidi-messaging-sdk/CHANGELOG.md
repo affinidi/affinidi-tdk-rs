@@ -2,7 +2,7 @@
 
 ## [0.61.2] - 2026-12-30
 
-Live delivery is asked for until the mediator confirms it
+Live delivery is asked for until the mediator confirms it, and a websocket stopped while connecting is not opened
 
 No public API change.
 
@@ -18,6 +18,10 @@ No public API change.
     report, reach it as before. The answers to repeated requests are consumed.
   - `toggle_live_delivery(profile, false)` ends the repeating. With `skip_toggle_live_delivery` nothing
     is asked for, and with `skip_unpack_messages` nothing is repeated, since the answer is not read.
+- **Fixed (reconnect behaviour): stopping a websocket while it connects ends the attempt.**
+  `stop_websocket`, `profile_remove` and a failed `profile_add` waited for the attempt under way, so
+  the stopped websocket was still opened for a moment. The mediator keeps one per DID, and closed the
+  one that had been opened in its place.
 
 ## [0.61.1] - 2026-12-29
 
