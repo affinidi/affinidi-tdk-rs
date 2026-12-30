@@ -1,5 +1,11 @@
 # Affinidi Crypto Changelog
 
+## [0.5.8] - 2026-12-30
+
+ML-KEM: wipe intermediate copies of secrets
+
+- Ordinary hardening: `to_expanded_bytes`, `decapsulate` and `encapsulate` of the ML-KEM keys now wipe the local copy they make their result from. The returned values were already wiped on drop. No API or behaviour change.
+
 ## [0.5.7] - 2026-12-21
 
 JOSE `HPKE-10-KE` key encryption (MLKEM1024-P384, SHAKE256, AES-256-GCM), behind the new `hpke-10-ke` feature

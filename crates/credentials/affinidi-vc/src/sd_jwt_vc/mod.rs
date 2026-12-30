@@ -63,39 +63,11 @@ impl std::fmt::Display for SdJwtVc {
 }
 
 /// The JWS `typ` [`issue`] writes (draft-ietf-oauth-sd-jwt-vc §3.2.1).
-pub const SD_JWT_VC_TYP: &str = "dc+sd-jwt";
+pub const SD_JWT_VC_TYP: &str = sd_jwt_issuer::DC_SD_JWT_TYP;
 
 /// The JWS `typ` values [`verify`] accepts: [`SD_JWT_VC_TYP`], and
 /// `vc+sd-jwt` from earlier drafts of the specification.
 pub const ACCEPTED_TYPS: &[&str] = &[SD_JWT_VC_TYP, "vc+sd-jwt"];
-
-/// Delegates to the caller's signer, with the header `typ` set to
-/// [`SD_JWT_VC_TYP`].
-struct SdJwtVcSigner<'a> {
-    inner: &'a dyn JwtSigner,
-}
-
-impl JwtSigner for SdJwtVcSigner<'_> {
-    fn algorithm(&self) -> &str {
-        self.inner.algorithm()
-    }
-
-    fn key_id(&self) -> Option<&str> {
-        self.inner.key_id()
-    }
-
-    fn sign_jwt(
-        &self,
-        header: &Value,
-        payload: &Value,
-    ) -> Result<String, affinidi_sd_jwt::SdJwtError> {
-        let mut header = header.clone();
-        if let Some(object) = header.as_object_mut() {
-            object.insert("typ".into(), Value::String(SD_JWT_VC_TYP.into()));
-        }
-        self.inner.sign_jwt(&header, payload)
-    }
-}
 
 /// Issue an SD-JWT VC, with JWS header `typ` [`SD_JWT_VC_TYP`].
 ///
@@ -172,12 +144,13 @@ pub fn issue(
     // Validate the disclosure frame doesn't try to disclose protected claims
     validate_frame_no_protected_claims(disclosure_frame)?;
 
-    let sd_jwt = sd_jwt_issuer::issue(
+    let sd_jwt = sd_jwt_issuer::issue_with_typ(
         &full_claims_value,
         disclosure_frame,
-        &SdJwtVcSigner { inner: signer },
+        signer,
         hasher,
         holder_jwk,
+        SD_JWT_VC_TYP,
     )?;
 
     Ok(SdJwtVc { sd_jwt })
@@ -399,6 +372,13 @@ pub struct VerifiedSdJwtVc {
     /// Whether a KB-JWT was checked under `cnf.jwk` (always true when
     /// [`VerifyOptions::key_binding`] was given).
     pub key_bound: bool,
+    /// The claims of the checked KB-JWT; `Some` exactly when
+    /// [`key_bound`](Self::key_bound) is true. `iat`, `aud`, `nonce` and
+    /// `sd_hash` were checked. Any others, such as OpenID4VP 1.0's
+    /// `transaction_data_hashes`, are only known to be signed by the holder:
+    /// a caller that needs one checks that it is present and has the value it
+    /// expects.
+    pub kb_claims: Option<Value>,
 }
 
 /// Verify a serialized SD-JWT VC (or a presentation of one).
@@ -418,7 +398,8 @@ pub struct VerifiedSdJwtVc {
 ///    given;
 /// 6. check `iat`, `exp` and `nbf` ([`verify_temporal_with_leeway`]).
 ///
-/// The `status` claim is returned, not checked.
+/// The `status` claim is returned, not checked, and so are KB-JWT claims other
+/// than `iat`, `aud`, `nonce` and `sd_hash` ([`VerifiedSdJwtVc::kb_claims`]).
 pub fn verify(
     serialized: &str,
     issuer_key: &dyn IssuerKeyVerifier,
@@ -448,20 +429,29 @@ pub fn verify(
     }
     let issuer_verifier = issuer_key.verifier_for_issuer(&issuer, &header)?;
 
-    let mut sd_options = VerificationOptions::default();
-    if let Some(mut check) = options.key_binding {
+    let (claims, kb_claims) = if let Some(mut check) = options.key_binding {
         check.freshness.now = i64::try_from(options.now).unwrap_or(i64::MAX);
-        sd_options = VerificationOptions::with_key_binding(check);
-    }
-    let result = sd_jwt_verifier::verify(&sd_jwt, issuer_verifier.as_ref(), hasher, &sd_options)?;
-    if !result.is_verified() {
-        return Err(SdJwtVcError::Verification(
-            "the SD-JWT VC carries a Key Binding JWT but no key binding check was requested".into(),
-        ));
-    }
+        let result =
+            sd_jwt_verifier::verify_key_bound(&sd_jwt, issuer_verifier.as_ref(), hasher, &check)?;
+        (result.claims, Some(result.kb_claims))
+    } else {
+        let result = sd_jwt_verifier::verify(
+            &sd_jwt,
+            issuer_verifier.as_ref(),
+            hasher,
+            &VerificationOptions::default(),
+        )?;
+        if !result.is_verified() {
+            return Err(SdJwtVcError::Verification(
+                "the SD-JWT VC carries a Key Binding JWT but no key binding check was requested"
+                    .into(),
+            ));
+        }
+        (result.claims, None)
+    };
 
     for name in PROTECTED_CLAIMS {
-        if result.claims.get(*name) != payload.get(*name) {
+        if claims.get(*name) != payload.get(*name) {
             return Err(SdJwtVcError::ProtectedClaim(format!(
                 "\"{name}\" must be in the issuer-signed payload, not a disclosure"
             )));
@@ -481,10 +471,11 @@ pub fn verify(
 
     Ok(VerifiedSdJwtVc {
         status: payload.get("status").cloned(),
-        claims: result.claims,
+        claims,
         vct,
         issuer,
-        key_bound: result.kb_verified == Some(true),
+        key_bound: kb_claims.is_some(),
+        kb_claims,
     })
 }
 
@@ -1075,6 +1066,7 @@ mod verify_tests {
         };
         let verified = check(&vc.serialize(), &options).unwrap();
         assert!(!verified.key_bound);
+        assert!(verified.kb_claims.is_none());
         assert_eq!(verified.claims["email"], "alice@example.com");
     }
 
@@ -1123,7 +1115,7 @@ mod verify_tests {
         let mut claims = identity();
         claims["exp"] = serde_json::json!("1");
         let vc = SdJwtVc {
-            sd_jwt: sd_jwt_issuer::issue(
+            sd_jwt: sd_jwt_issuer::issue_with_typ(
                 &{
                     let mut c = claims;
                     c["vct"] = VCT.into();
@@ -1132,11 +1124,10 @@ mod verify_tests {
                     c
                 },
                 &serde_json::json!({}),
-                &SdJwtVcSigner {
-                    inner: &HmacSha256Signer::new(ISSUER_KEY),
-                },
+                &HmacSha256Signer::new(ISSUER_KEY),
                 &Sha256Hasher,
                 None,
+                SD_JWT_VC_TYP,
             )
             .unwrap(),
         };
@@ -1153,14 +1144,13 @@ mod verify_tests {
     #[test]
     fn a_protected_claim_from_a_disclosure_is_refused() {
         let claims = serde_json::json!({ "vct": VCT, "iss": ISS, "iat": IAT, "exp": IAT + 5 });
-        let sd_jwt = sd_jwt_issuer::issue(
+        let sd_jwt = sd_jwt_issuer::issue_with_typ(
             &claims,
             &serde_json::json!({ "_sd": ["exp"] }),
-            &SdJwtVcSigner {
-                inner: &HmacSha256Signer::new(ISSUER_KEY),
-            },
+            &HmacSha256Signer::new(ISSUER_KEY),
             &Sha256Hasher,
             None,
+            SD_JWT_VC_TYP,
         )
         .unwrap();
         let options = VerifyOptions {
@@ -1178,14 +1168,13 @@ mod verify_tests {
             ("vct", serde_json::json!({ "iss": ISS, "iat": IAT })),
             ("iss", serde_json::json!({ "vct": VCT, "iat": IAT })),
         ] {
-            let sd_jwt = sd_jwt_issuer::issue(
+            let sd_jwt = sd_jwt_issuer::issue_with_typ(
                 &claims,
                 &serde_json::json!({}),
-                &SdJwtVcSigner {
-                    inner: &HmacSha256Signer::new(ISSUER_KEY),
-                },
+                &HmacSha256Signer::new(ISSUER_KEY),
                 &Sha256Hasher,
                 None,
+                SD_JWT_VC_TYP,
             )
             .unwrap();
             let options = VerifyOptions {
@@ -1214,5 +1203,39 @@ mod verify_tests {
             .serialize();
         let err = check(&serialized, &options()).unwrap_err();
         assert!(matches!(err, SdJwtVcError::SdJwt(_)), "{err}");
+    }
+    /// Claims the holder adds to the KB-JWT reach the caller, next to the ones
+    /// `verify` checked.
+    #[test]
+    fn the_kb_jwt_claims_are_returned() {
+        let vc = issued(identity(), None);
+        let signer = HmacSha256Signer::new(HOLDER_KEY);
+        let kb = KbJwtInput {
+            audience: AUD,
+            nonce: NONCE,
+            signer: &signer,
+            iat: IAT,
+        };
+        let extra = serde_json::json!({ "transaction_data_hashes": ["aGFzaA"] });
+        let serialized = holder::present_with_kb_claims(
+            &vc.sd_jwt,
+            &[],
+            &kb,
+            extra.as_object().unwrap(),
+            &Sha256Hasher,
+        )
+        .unwrap()
+        .serialize();
+
+        let verified = check(&serialized, &options()).unwrap();
+        assert!(verified.key_bound);
+        let kb_claims = verified.kb_claims.unwrap();
+        assert_eq!(
+            kb_claims["transaction_data_hashes"],
+            extra["transaction_data_hashes"]
+        );
+        assert_eq!(kb_claims["aud"], AUD);
+        assert_eq!(kb_claims["nonce"], NONCE);
+        assert!(verified.claims.get("transaction_data_hashes").is_none());
     }
 }
