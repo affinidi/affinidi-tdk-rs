@@ -104,6 +104,12 @@ pub enum DIDAuthError {
     /// terminated, or never started). Cannot be retried until it is.
     #[error("Authentication task unavailable: {0}")]
     TaskUnavailable(String),
+
+    /// The caller of
+    /// [`DIDAuthentication::authenticate_while_wanted`](crate::DIDAuthentication::authenticate_while_wanted)
+    /// no longer wanted the login, and it ended before its next step.
+    #[error("Authentication stopped: no longer wanted")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, DIDAuthError>;
@@ -117,8 +123,8 @@ impl DIDAuthError {
     /// an ACL denial, a DIDComm or secrets problem (no usable key, say), a DID
     /// that cannot be resolved, an answer that cannot be used
     /// ([`DIDAuthError::InvalidResponse`]), no tokens to refresh
-    /// ([`DIDAuthError::NoTokens`]), any other 4xx, and retries already
-    /// exhausted.
+    /// ([`DIDAuthError::NoTokens`]), any other 4xx, retries already
+    /// exhausted, and a login that was stopped.
     pub fn is_retryable(&self) -> bool {
         match self {
             DIDAuthError::Authentication(_)
@@ -135,7 +141,8 @@ impl DIDAuthError {
             | DIDAuthError::Secrets(_)
             | DIDAuthError::UnresolvableDID(_)
             | DIDAuthError::RetriesExhausted { .. }
-            | DIDAuthError::TaskUnavailable(_) => false,
+            | DIDAuthError::TaskUnavailable(_)
+            | DIDAuthError::Stopped => false,
         }
     }
 

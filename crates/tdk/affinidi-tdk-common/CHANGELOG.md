@@ -1,5 +1,24 @@
 # Changelog — `affinidi-tdk-common`
 
+## [0.11.1] - 2026-12-30
+
+A login that nobody waits for any more is ended, and a refused refresh is followed by a login.
+
+No public API change. Needs affinidi-did-authentication 0.7.1.
+
+- **Changed: an authentication ends when every caller has gone.** When the futures of all calls
+  waiting for it were dropped (a websocket stopped while it connects, for example), it ran on for up
+  to its timeout, 10 seconds by default, and could open a session nobody uses. It now ends before its
+  next step. What was sent is waited for, and once a refresh was sent the authentication runs to its
+  end, so a used refresh token does not stay in the cache.
+  - If you give `authenticate` up yourself sooner than a login takes, a challenge that arrives after
+    that is no longer answered in the background. Pass the time you allow as `timeout`, and keep
+    waiting for the call.
+  - A login by `CustomAuthHandlers` is not ended once a handler runs.
+- **Fixed: `AuthenticationCache::refresh` no longer answers with the old token when the service
+  refuses the refresh.** It returned the token it was asked to replace, as if it had been refreshed.
+  It now logs in and returns the new tokens, or the error if that fails too.
+
 ## [0.11.0] - 2026-12-16
 
 **Breaking: moves to affinidi-did-authentication 0.7**, whose `DIDAuthentication` gained a `sign_by` field (this crate builds it).
