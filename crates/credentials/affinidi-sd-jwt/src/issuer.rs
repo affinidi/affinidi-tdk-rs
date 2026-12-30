@@ -19,7 +19,7 @@ use crate::error::{Result, SdJwtError};
 use crate::hasher::SdHasher;
 use crate::signer::JwtSigner;
 
-/// The JWT `typ` of a plain SD-JWT (RFC 9901 §9.8).
+/// The JWT `typ` of a plain SD-JWT (RFC 9901 §9.11).
 pub const SD_JWT_TYP: &str = "sd+jwt";
 
 /// The JWT `typ` of an SD-JWT VC (draft-ietf-oauth-sd-jwt-vc §3.2.1), which
@@ -44,7 +44,7 @@ pub const DC_SD_JWT_TYP: &str = "dc+sd-jwt";
 /// - `claims` is not a JSON object
 /// - The disclosure frame references reserved claim names (`_sd`, `_sd_alg`, `...`)
 /// - The input claims contain `"..."` or `"_sd"` as a key at any level, or
-///   `"_sd_alg"` at the top level (reserved per RFC 9901 §5.2.1)
+///   `"_sd_alg"` at the top level (reserved per RFC 9901 §4.1)
 /// - The disclosure frame, or a frame nested in it, is neither an object nor
 ///   `null`; an `_sd` is not an array of strings (for an array claim, of
 ///   element indices as strings); or an `_sd_decoy` is not a non-negative
