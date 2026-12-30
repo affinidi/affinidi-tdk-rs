@@ -270,6 +270,7 @@ macro_rules! ml_kem_keys {
             /// ciphertext for the recipient and the 32-byte shared secret.
             pub fn encapsulate(&self) -> (Vec<u8>, Zeroizing<[u8; SHARED_SECRET_LEN]>) {
                 let (ct, ss) = self.0.encapsulate_with_rng(&mut os_rng());
+                let ss = Zeroizing::new(ss);
                 let mut secret = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
                 secret.copy_from_slice(ss.as_slice());
                 (ct.to_vec(), secret)
@@ -343,7 +344,7 @@ macro_rules! ml_kem_keys {
             /// the `mlkem-*-priv` multicodec. Wiped on drop.
             pub fn to_expanded_bytes(&self) -> Zeroizing<Vec<u8>> {
                 #[allow(deprecated)]
-                let expanded = <ml_kem::$module::DecapsulationKey as ml_kem::ExpandedKeyEncoding>::to_expanded_bytes(&self.0);
+                let expanded = Zeroizing::new(<ml_kem::$module::DecapsulationKey as ml_kem::ExpandedKeyEncoding>::to_expanded_bytes(&self.0));
                 Zeroizing::new(expanded.to_vec())
             }
 
@@ -377,9 +378,9 @@ macro_rules! ml_kem_keys {
                         ciphertext.len()
                     )));
                 }
-                let ss = self.0.decapsulate_slice(ciphertext).map_err(|_| {
+                let ss = Zeroizing::new(self.0.decapsulate_slice(ciphertext).map_err(|_| {
                     CryptoError::KeyAgreement(concat!($name, " ciphertext length").into())
-                })?;
+                })?);
                 let mut secret = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
                 secret.copy_from_slice(ss.as_slice());
                 Ok(secret)
