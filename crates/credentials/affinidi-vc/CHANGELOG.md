@@ -1,5 +1,11 @@
 # Affinidi VC Changelog
 
+## [0.4.1] - 2026-12-30
+
+SD-JWT VC: `issue` uses the SD-JWT issuer's own `typ` support
+
+- `sd_jwt_vc::issue` calls `affinidi_sd_jwt::issuer::issue_with_typ` instead of wrapping the caller's signer to rewrite the header. What it issues is unchanged. Needs `affinidi-sd-jwt` 0.2.4.
+
 ## [0.4.0] - 2026-12-13
 
 No `chrono` type in the public API. Part of the coordinated removal of `chrono` (unmaintained, RUSTSEC-2026-0543) from the Affinidi public APIs (#1176): instants are `std::time::SystemTime`, spans `std::time::Duration`, and RFC 3339 text goes through `affinidi-time`.

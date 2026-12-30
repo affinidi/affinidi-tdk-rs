@@ -63,39 +63,11 @@ impl std::fmt::Display for SdJwtVc {
 }
 
 /// The JWS `typ` [`issue`] writes (draft-ietf-oauth-sd-jwt-vc §3.2.1).
-pub const SD_JWT_VC_TYP: &str = "dc+sd-jwt";
+pub const SD_JWT_VC_TYP: &str = sd_jwt_issuer::DC_SD_JWT_TYP;
 
 /// The JWS `typ` values [`verify`] accepts: [`SD_JWT_VC_TYP`], and
 /// `vc+sd-jwt` from earlier drafts of the specification.
 pub const ACCEPTED_TYPS: &[&str] = &[SD_JWT_VC_TYP, "vc+sd-jwt"];
-
-/// Delegates to the caller's signer, with the header `typ` set to
-/// [`SD_JWT_VC_TYP`].
-struct SdJwtVcSigner<'a> {
-    inner: &'a dyn JwtSigner,
-}
-
-impl JwtSigner for SdJwtVcSigner<'_> {
-    fn algorithm(&self) -> &str {
-        self.inner.algorithm()
-    }
-
-    fn key_id(&self) -> Option<&str> {
-        self.inner.key_id()
-    }
-
-    fn sign_jwt(
-        &self,
-        header: &Value,
-        payload: &Value,
-    ) -> Result<String, affinidi_sd_jwt::SdJwtError> {
-        let mut header = header.clone();
-        if let Some(object) = header.as_object_mut() {
-            object.insert("typ".into(), Value::String(SD_JWT_VC_TYP.into()));
-        }
-        self.inner.sign_jwt(&header, payload)
-    }
-}
 
 /// Issue an SD-JWT VC, with JWS header `typ` [`SD_JWT_VC_TYP`].
 ///
@@ -172,12 +144,13 @@ pub fn issue(
     // Validate the disclosure frame doesn't try to disclose protected claims
     validate_frame_no_protected_claims(disclosure_frame)?;
 
-    let sd_jwt = sd_jwt_issuer::issue(
+    let sd_jwt = sd_jwt_issuer::issue_with_typ(
         &full_claims_value,
         disclosure_frame,
-        &SdJwtVcSigner { inner: signer },
+        signer,
         hasher,
         holder_jwk,
+        SD_JWT_VC_TYP,
     )?;
 
     Ok(SdJwtVc { sd_jwt })
@@ -1123,7 +1096,7 @@ mod verify_tests {
         let mut claims = identity();
         claims["exp"] = serde_json::json!("1");
         let vc = SdJwtVc {
-            sd_jwt: sd_jwt_issuer::issue(
+            sd_jwt: sd_jwt_issuer::issue_with_typ(
                 &{
                     let mut c = claims;
                     c["vct"] = VCT.into();
@@ -1132,11 +1105,10 @@ mod verify_tests {
                     c
                 },
                 &serde_json::json!({}),
-                &SdJwtVcSigner {
-                    inner: &HmacSha256Signer::new(ISSUER_KEY),
-                },
+                &HmacSha256Signer::new(ISSUER_KEY),
                 &Sha256Hasher,
                 None,
+                SD_JWT_VC_TYP,
             )
             .unwrap(),
         };
@@ -1153,14 +1125,13 @@ mod verify_tests {
     #[test]
     fn a_protected_claim_from_a_disclosure_is_refused() {
         let claims = serde_json::json!({ "vct": VCT, "iss": ISS, "iat": IAT, "exp": IAT + 5 });
-        let sd_jwt = sd_jwt_issuer::issue(
+        let sd_jwt = sd_jwt_issuer::issue_with_typ(
             &claims,
             &serde_json::json!({ "_sd": ["exp"] }),
-            &SdJwtVcSigner {
-                inner: &HmacSha256Signer::new(ISSUER_KEY),
-            },
+            &HmacSha256Signer::new(ISSUER_KEY),
             &Sha256Hasher,
             None,
+            SD_JWT_VC_TYP,
         )
         .unwrap();
         let options = VerifyOptions {
@@ -1178,14 +1149,13 @@ mod verify_tests {
             ("vct", serde_json::json!({ "iss": ISS, "iat": IAT })),
             ("iss", serde_json::json!({ "vct": VCT, "iat": IAT })),
         ] {
-            let sd_jwt = sd_jwt_issuer::issue(
+            let sd_jwt = sd_jwt_issuer::issue_with_typ(
                 &claims,
                 &serde_json::json!({}),
-                &SdJwtVcSigner {
-                    inner: &HmacSha256Signer::new(ISSUER_KEY),
-                },
+                &HmacSha256Signer::new(ISSUER_KEY),
                 &Sha256Hasher,
                 None,
+                SD_JWT_VC_TYP,
             )
             .unwrap();
             let options = VerifyOptions {
