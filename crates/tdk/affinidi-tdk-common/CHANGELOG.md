@@ -1,5 +1,24 @@
 # Changelog — `affinidi-tdk-common`
 
+## [0.11.2] - 2026-12-30
+
+A login that runs into its timeout still receives the answer to a request it already sent
+
+No public API change.
+
+- **Fixed: the timeout of `AuthenticationCache::authenticate` and `refresh` no longer cuts off a
+  request in flight.** A refresh cut off could leave a refresh token in the cache that the service
+  had already taken, so that the next refresh showed a used token, and a login cut off could leave a
+  session nobody holds. The call still returns `DIDAuthError::Timeout` on time. The authentication
+  behind it sends nothing new, unless a refresh was sent or another call waits for it, and the tokens
+  it still receives are cached for the next call.
+- 30 seconds after the timeout of the call that started it, an authentication is cancelled. Tokens it
+  was to refresh are then dropped from the cache, and the next call logs in.
+- A call that joins an authentication another call started now has its own whole timeout. It used to
+  get `Timeout` when the first call's ran out.
+- **Behaviour change:** a handler of `CustomAuthHandlers` may go on for those 30 seconds. It used to
+  be cancelled at the timeout.
+
 ## [0.11.1] - 2026-12-30
 
 A login that nobody waits for any more is ended, and a refused refresh is followed by a login.
