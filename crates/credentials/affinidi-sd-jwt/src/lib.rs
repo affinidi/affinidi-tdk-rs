@@ -42,7 +42,7 @@ pub use hasher::{SdHasher, Sha256Hasher, Sha384Hasher, Sha512Hasher};
 pub use holder::KbJwtInput;
 pub use signer::{JwtSigner, JwtVerifier};
 pub use verifier::{
-    DEFAULT_SD_ALG, HolderKeyVerifier, KB_JWT_TYP, KbFreshness, KeyBindingCheck,
+    DEFAULT_SD_ALG, HolderKeyVerifier, KB_JWT_TYP, KbFreshness, KeyBindingCheck, KeyBoundResult,
     VerificationOptions, VerificationResult,
 };
 

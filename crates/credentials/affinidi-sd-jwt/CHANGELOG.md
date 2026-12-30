@@ -1,5 +1,13 @@
 # Affinidi SD-JWT Changelog
 
+## [0.2.6] - 2026-12-30
+
+additional Key Binding JWT claims, such as OpenID4VP transaction data
+
+- New `holder::present_with_kb_claims` adds claims to the Key Binding JWT. It refuses `iat`, `aud`, `nonce` and `sd_hash`, which it sets itself (#1295).
+- New `verifier::verify_key_bound` requires key binding, and returns the Key Binding JWT's verified claims with the credential's (#1295).
+- `present` and `verify` are unchanged.
+
 ## [0.2.5] - 2026-12-30
 
 A disclosure frame takes effect or is refused; it is never ignored.

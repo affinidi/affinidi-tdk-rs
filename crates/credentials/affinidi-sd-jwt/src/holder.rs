@@ -41,6 +41,68 @@ pub fn present(
     kb_input: Option<&KbJwtInput>,
     hasher: &dyn SdHasher,
 ) -> Result<SdJwt> {
+    build_presentation(
+        sd_jwt,
+        disclosures_to_reveal,
+        kb_input.map(|kb| (kb, Map::new())),
+        hasher,
+    )
+}
+
+/// The claims [`present`] and [`present_with_kb_claims`] write in the Key
+/// Binding JWT themselves (RFC 9901 §4.3).
+const KB_JWT_CLAIMS: [&str; 4] = ["iat", "aud", "nonce", "sd_hash"];
+
+/// [`present`], with additional claims in the Key Binding JWT.
+///
+/// A protocol can define such claims to have the holder sign more than the
+/// audience and nonce. For example, OpenID4VP 1.0 returns the transaction data
+/// a user approved this way (`transaction_data_hashes`, Appendix B.3.3.1).
+///
+/// The verifier reads them with
+/// [`verify_key_bound`](crate::verifier::verify_key_bound).
+///
+/// # Arguments
+///
+/// * `sd_jwt` - The original SD-JWT from the issuer
+/// * `disclosures_to_reveal` - The subset of disclosures to include
+/// * `kb_input` - The Key Binding JWT input
+/// * `kb_claims` - Additional top-level claims for the Key Binding JWT
+/// * `hasher` - The hash function (must match the one used during issuance)
+///
+/// # Errors
+///
+/// Returns [`SdJwtError::KeyBinding`] if `kb_claims` contains `iat`, `aud`,
+/// `nonce` or `sd_hash`: those come from `kb_input` and the presentation.
+pub fn present_with_kb_claims(
+    sd_jwt: &SdJwt,
+    disclosures_to_reveal: &[&Disclosure],
+    kb_input: &KbJwtInput,
+    kb_claims: &Map<String, Value>,
+    hasher: &dyn SdHasher,
+) -> Result<SdJwt> {
+    if let Some(name) = KB_JWT_CLAIMS
+        .iter()
+        .find(|name| kb_claims.contains_key(**name))
+    {
+        return Err(SdJwtError::KeyBinding(format!(
+            "{name} can't be an additional KB-JWT claim: it is set from the input"
+        )));
+    }
+    build_presentation(
+        sd_jwt,
+        disclosures_to_reveal,
+        Some((kb_input, kb_claims.clone())),
+        hasher,
+    )
+}
+
+fn build_presentation(
+    sd_jwt: &SdJwt,
+    disclosures_to_reveal: &[&Disclosure],
+    kb_input: Option<(&KbJwtInput, Map<String, Value>)>,
+    hasher: &dyn SdHasher,
+) -> Result<SdJwt> {
     let revealed: Vec<Disclosure> = disclosures_to_reveal.iter().map(|d| (*d).clone()).collect();
 
     let presentation = SdJwt {
@@ -50,7 +112,7 @@ pub fn present(
     };
 
     // Create KB-JWT if requested
-    let kb_jwt = if let Some(kb) = kb_input {
+    let kb_jwt = if let Some((kb, kb_claims)) = kb_input {
         let sd_hash = hasher.hash_b64(presentation.serialize_without_kb().as_bytes());
 
         let header = serde_json::json!({
@@ -58,14 +120,13 @@ pub fn present(
             "typ": "kb+jwt",
         });
 
-        let payload = serde_json::json!({
-            "iat": kb.iat,
-            "aud": kb.audience,
-            "nonce": kb.nonce,
-            "sd_hash": sd_hash,
-        });
+        let mut payload = kb_claims;
+        payload.insert("iat".into(), kb.iat.into());
+        payload.insert("aud".into(), kb.audience.into());
+        payload.insert("nonce".into(), kb.nonce.into());
+        payload.insert("sd_hash".into(), sd_hash.into());
 
-        Some(kb.signer.sign_jwt(&header, &payload)?)
+        Some(kb.signer.sign_jwt(&header, &Value::Object(payload))?)
     } else {
         None
     };
