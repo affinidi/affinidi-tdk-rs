@@ -276,7 +276,12 @@ impl BitstringStatusList {
 
     /// Count the number of entries with status = 1 (revoked/suspended).
     pub fn count_set(&self) -> usize {
-        self.bits.iter().map(|b| b.count_ones() as usize).sum()
+        // Bits past `size` in the last byte are padding, never entries.
+        let padding = match (self.size % 8, self.bits.last()) {
+            (0, _) | (_, None) => 0,
+            (tail_bits, Some(last)) => (last & (0xffu8 >> tail_bits)).count_ones() as usize,
+        };
+        count_ones(&self.bits) - padding
     }
 }
 
@@ -610,6 +615,29 @@ mod tests {
         assert!(list.get(255).unwrap());
         assert!(!list.get(1).unwrap());
         assert_eq!(list.count_set(), 4);
+    }
+
+    /// A list of 12 entries is published as 2 bytes. The last 4 bits are padding.
+    #[test]
+    fn count_set_ignores_padding_bits() {
+        let published = BitstringStatusList {
+            bits: vec![0b0000_0001, 0b0001_1111],
+            size: 16,
+            purpose: StatusPurpose::Revocation,
+        };
+        let encoded = published.encode().unwrap();
+
+        let list = BitstringStatusList::decode(&encoded, 12, StatusPurpose::Revocation).unwrap();
+        assert_eq!((0..12).filter(|&i| list.get(i).unwrap()).count(), 2);
+        assert_eq!(list.count_set(), 2);
+
+        // Every bit counts when the size fills the last byte.
+        let list = BitstringStatusList::decode(&encoded, 16, StatusPurpose::Revocation).unwrap();
+        assert_eq!(list.count_set(), 6);
+        assert_eq!(
+            BitstringStatusList::new(0, StatusPurpose::Revocation).count_set(),
+            0
+        );
     }
 
     #[test]
