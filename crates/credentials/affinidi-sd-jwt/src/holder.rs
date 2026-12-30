@@ -57,7 +57,10 @@ const KB_JWT_CLAIMS: [&str; 4] = ["iat", "aud", "nonce", "sd_hash"];
 ///
 /// A protocol can define such claims to have the holder sign more than the
 /// audience and nonce. For example, OpenID4VP 1.0 returns the transaction data
-/// a user approved this way (`transaction_data_hashes`, Appendix B.3.3.1).
+/// a user approved this way (`transaction_data_hashes`, Appendix B.3.3.1). When
+/// the request names the hash algorithms to choose from
+/// (`transaction_data_hashes_alg`), the wallet also returns the one it used, as
+/// a claim of the same name.
 ///
 /// The verifier reads them with
 /// [`verify_key_bound`](crate::verifier::verify_key_bound).
