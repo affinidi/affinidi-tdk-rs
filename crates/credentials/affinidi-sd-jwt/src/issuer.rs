@@ -7,8 +7,13 @@
  *
  * Array element disclosures use `"_sd"` with element indices as strings.
  *
- * A frame that is not shaped like this is refused. Ignoring it would sign the
- * claims it was meant to hide as always visible.
+ * A frame that is not shaped like this, or that does not fit the claim it is
+ * for, is refused. Ignoring it would sign the claims it was meant to hide as
+ * always visible. `null` anywhere in a frame means "not given".
+ *
+ * One frame can serve claims that are not always present: a name in `_sd`, an
+ * array index past the end, or a nested frame for a claim or element that does
+ * not exist is ignored.
  */
 
 use serde_json::{Map, Value};
@@ -43,13 +48,25 @@ pub const DC_SD_JWT_TYP: &str = "dc+sd-jwt";
 /// Returns [`SdJwtError::InvalidFrame`] if:
 /// - `claims` is not a JSON object
 /// - The disclosure frame references reserved claim names (`_sd`, `_sd_alg`, `...`)
-/// - The input claims contain `"..."` or `"_sd"` as a key at any level, or
-///   `"_sd_alg"` at the top level (reserved per RFC 9901 §4.1)
+/// - The input claims contain `"..."`, `"_sd"` or `"_sd_alg"` as a key at any
+///   level (reserved per RFC 9901 §4.1 and §4.1.1)
 /// - The disclosure frame, or a frame nested in it, is neither an object nor
 ///   `null`; an `_sd` is not an array of strings (for an array claim, of
 ///   element indices as strings); or an `_sd_decoy` is not a non-negative
 ///   integer
+/// - A frame that is not empty is given for a claim or element that is neither
+///   an object nor an array
+/// - A frame nested in an array claim's frame is not named by an element index
+/// - An array claim's frame asks for decoys (RFC 9901 §4.2.5 allows them in
+///   arrays, but this crate adds them to objects only)
 /// - `claims` contains `cnf` and `holder_jwk` is also given
+///
+/// An error about the frame gives the place in it and the JSON type found
+/// there, never the content, which could be a claim's value.
+///
+/// A name in `_sd`, an array index past the end, or a nested frame for a claim
+/// or element that does not exist is not an error: it is ignored, so one frame
+/// can serve optional claims.
 pub fn issue(
     claims: &Value,
     disclosure_frame: &Value,
@@ -92,9 +109,6 @@ pub fn issue_with_typ(
 
     // Validate no reserved keys in claims (C3)
     validate_no_reserved_keys(claims)?;
-    if claims_obj.contains_key("_sd_alg") {
-        return Err(reserved_key("_sd_alg"));
-    }
 
     // The key binding comes from `holder_jwk`; a `cnf` in the claims as well
     // would be silently replaced, so refuse the ambiguity.
@@ -105,10 +119,10 @@ pub fn issue_with_typ(
         ));
     }
 
-    let frame_obj = frame_object(disclosure_frame)?;
+    let frame_obj = frame_object(disclosure_frame, "")?;
 
     let mut disclosures = Vec::new();
-    let mut payload_obj = process_object(claims_obj, frame_obj, hasher, &mut disclosures)?;
+    let mut payload_obj = process_object(claims_obj, frame_obj, "", hasher, &mut disclosures)?;
 
     // Add _sd_alg when disclosures exist (C2), and always for a hash other
     // than the one a verifier assumes when it is absent
@@ -147,42 +161,82 @@ pub fn issue_with_typ(
     })
 }
 
-fn reserved_key(key: &str) -> SdJwtError {
-    SdJwtError::InvalidFrame(format!(
-        "\"{key}\" is a reserved key and must not appear in claims"
-    ))
+/// Refuse the frame at `path` (`/address/0`; empty for the whole frame). The
+/// error names the JSON type found, not the content: a caller can have put a
+/// claim's value there.
+fn invalid_frame(path: &str, expected: &str, found: &Value) -> SdJwtError {
+    let place = if path.is_empty() {
+        "the top level"
+    } else {
+        path
+    };
+    let found = match found {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    };
+    SdJwtError::InvalidFrame(format!("at {place}: expected {expected}, got {found}"))
 }
 
 /// A frame as an object; `null` is no frame. Anything else is refused.
-fn frame_object(frame: &Value) -> Result<Option<&Map<String, Value>>> {
+fn frame_object<'a>(frame: &'a Value, path: &str) -> Result<Option<&'a Map<String, Value>>> {
     match frame {
         Value::Null => Ok(None),
         Value::Object(obj) => Ok(Some(obj)),
-        other => Err(SdJwtError::InvalidFrame(format!(
-            "a disclosure frame must be an object, got {other}"
-        ))),
+        other => Err(invalid_frame(path, "an object", other)),
     }
 }
 
-/// The strings of a frame's `_sd`; none when it has no `_sd`.
-fn frame_sd(frame: Option<&Map<String, Value>>) -> Result<Vec<&str>> {
-    let Some(sd) = frame.and_then(|f| f.get("_sd")) else {
-        return Ok(Vec::new());
-    };
-    sd.as_array()
-        .and_then(|entries| entries.iter().map(Value::as_str).collect())
-        .ok_or_else(|| {
-            SdJwtError::InvalidFrame(format!("_sd must be an array of strings, got {sd}"))
-        })
+/// A member of a frame; `null` is the same as absent.
+fn frame_member<'a>(frame: Option<&'a Map<String, Value>>, name: &str) -> Option<&'a Value> {
+    frame.and_then(|f| f.get(name)).filter(|v| !v.is_null())
 }
 
-/// Recursively validate that no claim key is `"..."` or `"_sd"` (reserved per
-/// RFC 9901).
+/// The strings of a frame's `_sd`; none when it has no `_sd`.
+fn frame_sd<'a>(frame: Option<&'a Map<String, Value>>, path: &str) -> Result<Vec<&'a str>> {
+    let Some(sd) = frame_member(frame, "_sd") else {
+        return Ok(Vec::new());
+    };
+    let entries = sd
+        .as_array()
+        .ok_or_else(|| invalid_frame(&format!("{path}/_sd"), "an array of strings", sd))?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            entry
+                .as_str()
+                .ok_or_else(|| invalid_frame(&format!("{path}/_sd/{i}"), "a string", entry))
+        })
+        .collect()
+}
+
+/// A frame's `_sd_decoy`; 0 when it has none.
+fn frame_decoys(frame: Option<&Map<String, Value>>, path: &str) -> Result<u64> {
+    let Some(count) = frame_member(frame, "_sd_decoy") else {
+        return Ok(0);
+    };
+    count.as_u64().ok_or_else(|| {
+        invalid_frame(
+            &format!("{path}/_sd_decoy"),
+            "a non-negative integer",
+            count,
+        )
+    })
+}
+
+/// Recursively validate that no claim key is `"..."`, `"_sd"` (RFC 9901 §4.1)
+/// or `"_sd_alg"` (§4.1.1: never nested, and at the top level set by us).
 fn validate_no_reserved_keys(value: &Value) -> Result<()> {
     match value {
         Value::Object(obj) => {
-            if let Some(key) = ["...", "_sd"].into_iter().find(|k| obj.contains_key(*k)) {
-                return Err(reserved_key(key));
+            if let Some(key) = RESERVED_CLAIM_NAMES.iter().find(|k| obj.contains_key(**k)) {
+                return Err(SdJwtError::InvalidFrame(format!(
+                    "\"{key}\" is a reserved key and must not appear in claims"
+                )));
             }
             for val in obj.values() {
                 validate_no_reserved_keys(val)?;
@@ -198,14 +252,15 @@ fn validate_no_reserved_keys(value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Recursively process a claims object against a disclosure frame.
+/// Recursively process a claims object against the disclosure frame at `path`.
 fn process_object(
     claims: &Map<String, Value>,
     frame: Option<&Map<String, Value>>,
+    path: &str,
     hasher: &dyn SdHasher,
     disclosures: &mut Vec<Disclosure>,
 ) -> Result<Map<String, Value>> {
-    let sd_claims = frame_sd(frame)?;
+    let sd_claims = frame_sd(frame, path)?;
 
     // Validate no reserved claim names in _sd array (S2)
     for name in &sd_claims {
@@ -216,50 +271,27 @@ fn process_object(
         }
     }
 
-    let decoy_count = match frame.and_then(|f| f.get("_sd_decoy")) {
-        None => 0,
-        Some(count) => count.as_u64().ok_or_else(|| {
-            SdJwtError::InvalidFrame(format!(
-                "_sd_decoy must be a non-negative integer, got {count}"
-            ))
-        })?,
-    };
+    let decoy_count = frame_decoys(frame, path)?;
 
     let mut result = Map::new();
     let mut sd_digests: Vec<String> = Vec::new();
 
     for (key, value) in claims {
+        // A frame nested under the claim applies, or is refused, whether or not
+        // the claim itself is selectively disclosable.
+        let processed = match frame.and_then(|f| f.get(key)) {
+            Some(sub_frame) => {
+                let path = format!("{path}/{key}");
+                process_value(value, sub_frame, &path, hasher, disclosures)?
+            }
+            None => value.clone(),
+        };
         if sd_claims.contains(&key.as_str()) {
-            let processed_value = if let Some(sub_frame) = frame.and_then(|f| f.get(key)) {
-                process_value(value, sub_frame, hasher, disclosures)?
-            } else {
-                value.clone()
-            };
-
-            let disclosure = Disclosure::new_claim(key, processed_value, hasher)?;
+            let disclosure = Disclosure::new_claim(key, processed, hasher)?;
             sd_digests.push(disclosure.digest.clone());
             disclosures.push(disclosure);
         } else {
-            let sub_frame = frame.and_then(|f| f.get(key));
-            if sub_frame.is_some() && value.is_object() {
-                let nested = process_object(
-                    value.as_object().unwrap(),
-                    sub_frame.map(frame_object).transpose()?.flatten(),
-                    hasher,
-                    disclosures,
-                )?;
-                result.insert(key.clone(), Value::Object(nested));
-            } else if sub_frame.is_some() && value.is_array() {
-                let processed = process_array(
-                    value.as_array().unwrap(),
-                    sub_frame.unwrap(),
-                    hasher,
-                    disclosures,
-                )?;
-                result.insert(key.clone(), processed);
-            } else {
-                result.insert(key.clone(), value.clone());
-            }
+            result.insert(key.clone(), processed);
         }
     }
 
@@ -278,19 +310,24 @@ fn process_object(
     Ok(result)
 }
 
-/// Process a value that may contain nested disclosures.
+/// Process a value that has a frame, at `path`.
 fn process_value(
     value: &Value,
     frame: &Value,
+    path: &str,
     hasher: &dyn SdHasher,
     disclosures: &mut Vec<Disclosure>,
 ) -> Result<Value> {
+    let frame_obj = frame_object(frame, path)?;
     match value {
         Value::Object(obj) => {
-            let nested = process_object(obj, frame_object(frame)?, hasher, disclosures)?;
-            Ok(Value::Object(nested))
+            process_object(obj, frame_obj, path, hasher, disclosures).map(Value::Object)
         }
-        Value::Array(arr) => process_array(arr, frame, hasher, disclosures),
+        Value::Array(arr) => process_array(arr, frame_obj, path, hasher, disclosures),
+        // Nothing inside this value can be hidden, so the frame can't apply.
+        _ if frame_obj.is_some_and(|f| !f.is_empty()) => Err(SdJwtError::InvalidFrame(format!(
+            "at {path}: the claim is neither an object nor an array, so a frame can't apply to it"
+        ))),
         _ => Ok(value.clone()),
     }
 }
@@ -298,30 +335,50 @@ fn process_value(
 /// Process an array, potentially making some elements selectively disclosable.
 fn process_array(
     array: &[Value],
-    frame: &Value,
+    frame: Option<&Map<String, Value>>,
+    path: &str,
     hasher: &dyn SdHasher,
     disclosures: &mut Vec<Disclosure>,
 ) -> Result<Value> {
-    let frame_obj = frame_object(frame)?;
+    if frame_decoys(frame, path)? > 0 {
+        return Err(SdJwtError::InvalidFrame(format!(
+            "at {path}/_sd_decoy: decoys are not supported in an array"
+        )));
+    }
 
-    let sd_indices = frame_sd(frame_obj)?
+    let sd_indices = frame_sd(frame, path)?
         .into_iter()
-        .map(|index| {
+        .enumerate()
+        .map(|(i, index)| {
             index.parse::<usize>().map_err(|_| {
                 SdJwtError::InvalidFrame(format!(
-                    "_sd of an array claim must hold element indices, got \"{index}\""
+                    "at {path}/_sd/{i}: expected an element index, such as \"0\""
                 ))
             })
         })
         .collect::<Result<Vec<usize>>>()?;
 
+    // Any other member can't be meant for an element, whatever the array holds.
+    // It isn't named in the error: unlike a path, it matches nothing in the
+    // claims, so it could be a value put there by mistake.
+    let is_index = |name: &str| name.parse::<usize>().is_ok_and(|i| i.to_string() == name);
+    if frame.into_iter().flatten().any(|(name, sub_frame)| {
+        name != "_sd" && name != "_sd_decoy" && !sub_frame.is_null() && !is_index(name)
+    }) {
+        return Err(SdJwtError::InvalidFrame(format!(
+            "at {path}: a frame nested in an array claim's frame must be named by an element index"
+        )));
+    }
+
     let mut result = Vec::new();
 
     for (i, element) in array.iter().enumerate() {
-        // A frame nested under the element applies whether or not the element
-        // itself is selectively disclosable, as it does for an object member.
-        let processed = match frame_obj.and_then(|f| f.get(&i.to_string())) {
-            Some(sub_frame) => process_value(element, sub_frame, hasher, disclosures)?,
+        // As for an object member: a nested frame applies or is refused.
+        let processed = match frame.and_then(|f| f.get(&i.to_string())) {
+            Some(sub_frame) => {
+                let path = format!("{path}/{i}");
+                process_value(element, sub_frame, &path, hasher, disclosures)?
+            }
             None => element.clone(),
         };
         if sd_indices.contains(&i) {
