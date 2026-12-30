@@ -167,6 +167,18 @@ impl ATMProfile {
         Ok(())
     }
 
+    /// Tell the websocket, if one is running, that the application turns live
+    /// delivery off, so it stops asking the mediator for it.
+    pub(crate) async fn live_delivery_off(&self) {
+        let Some(mediator) = &*self.inner.mediator else {
+            return;
+        };
+        let channel = mediator.ws_channel_tx.read().await.clone();
+        if let Some(channel) = channel {
+            let _ = channel.send(WebSocketCommands::LiveDeliveryOff).await;
+        }
+    }
+
     /// A re-falsifiable view of this profile's DIDComm websocket connection
     /// state.
     ///
