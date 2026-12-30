@@ -1,5 +1,11 @@
 # Changelog — `affinidi-tdk`
 
+## [0.64.0] - 2026-12-30
+
+affinidi-messaging-sdk 0.62 (trust-tasks-rs 0.49)
+
+- **Breaking (dependency):** affinidi-messaging-sdk 0.62, re-exported here as `messaging`.
+
 ## [0.63.0] - 2026-12-27
 
 - **Changed:** affinidi-messaging-sdk 0.61, re-exported here. A message that cannot be read because
