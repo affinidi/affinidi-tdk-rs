@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.62.0] - 2026-12-30
+
+trust-tasks-rs 0.49 and trust-tasks-proof 0.51.1
+
+- **Breaking (dependency):** trust-tasks-rs 0.49, whose `TrustTask` and `Payload` are in this crate's
+  public API and implemented by the types in `tasks`. Move your own requirement on it, and on
+  affinidi-tdk and affinidi-messaging-didcomm-service, in the same change. No signature of this crate
+  changes otherwise, and the pinned task versions are the same.
+- **For your own Trust Task code:** trust-tasks-rs 0.49 refuses with `trust-task-error/0.7` (0.6
+  before), adds the codes `idempotencyKeyReused` and `idempotencyOutcomeUnknown` to `StandardCode`, and
+  states framework `0.8.0` in discovery answers. This SDK reads a refusal of any version, as before.
+- **Changed:** trust-tasks-proof 0.51.1, used internally only. Proofs are signed and checked as before.
+
 ## [0.61.2] - 2026-12-30
 
 Live delivery is asked for until the mediator confirms it, and a websocket stopped while connecting is not opened

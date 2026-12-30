@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.50.0] - 2026-12-30
+
+affinidi-messaging-sdk 0.62 (trust-tasks-rs 0.49)
+
+- **Breaking (dependency):** affinidi-messaging-sdk 0.62, whose `ATM` and `ATMProfile` are in this crate's
+  public API. Nothing changes in what the listener sends, acknowledges or reconnects.
+
 ## [0.49.1] - 2026-12-30
 
 A listener removed or shut down while it connects closes its websocket
