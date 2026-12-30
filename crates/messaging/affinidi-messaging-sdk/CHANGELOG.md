@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.61.2] - 2026-12-30
+
+Live delivery is asked for until the mediator confirms it, and a websocket stopped while connecting is not opened
+
+No public API change.
+
+- **Fixed (receive behaviour): live delivery is asked for until the mediator confirms it.** The
+  websocket asks the mediator to turn live delivery on when it connects, and did not look at the
+  answer. A mediator that refused (one that still holds an older copy of the profile's DID document
+  after a key rotation, for example) or that lost the request then pushed nothing, on a socket that
+  looked healthy, until the next reconnect. The request is now repeated after 2 seconds, then after
+  twice as long each time, up to once a minute, until the mediator's `status` answers it. Each one is
+  packed with the keys as they are then. A mediator that never answers holds nothing up: the
+  connection stays, and messages go both ways between the requests.
+  - What an application sees is unchanged: the answer to the request sent on connect, and any problem
+    report, reach it as before. The answers to repeated requests are consumed.
+  - `toggle_live_delivery(profile, false)` ends the repeating. With `skip_toggle_live_delivery` nothing
+    is asked for, and with `skip_unpack_messages` nothing is repeated, since the answer is not read.
+- **Fixed (reconnect behaviour): stopping a websocket while it connects ends the attempt.**
+  `stop_websocket`, `profile_remove` and a failed `profile_add` waited for the attempt under way, so
+  the stopped websocket was still opened for a moment. The mediator keeps one per DID, and closed the
+  one that had been opened in its place.
+
 ## [0.61.1] - 2026-12-29
 
 The futures of the receive and request calls are small again

@@ -156,11 +156,12 @@ impl Listener {
         // orphaned websocket tasks that independently retry and cause
         // duplicate-channel floods when the mediator comes back online.
         // The post-success-then-disconnect case is handled by stop_websocket
-        // on `self.profile`. The partial-init case (profile_add failed before
-        // returning a handle) is handled below by stop_websocket on the
-        // locally-built `atm_profile`, since `from_tdk_profile` returns an
-        // Arc and `profile_add(&atm_profile, true)` shares the same Mediator
-        // (and therefore the same `ws_channel_tx` slot).
+        // on `self.profile`. The partial-init cases (`profile_add` failed, or
+        // was dropped, before returning a handle) are handled by stop_websocket
+        // on the locally-built `atm_profile`, which shares its Mediator (and
+        // therefore the `ws_channel_tx` slot) with the one `profile_add`
+        // registers: below on a failure, and by `run_with_restart`'s terminal
+        // cleanup when shutdown drops this future.
         if let Some(profile) = self.profile.clone() {
             self.stop_transport(&profile).await;
         }
@@ -215,7 +216,11 @@ impl Listener {
             .await
             .map_err(StartupError::Init)?;
 
-        let atm_profile = ATMProfile::from_tdk_profile(&atm, &self.config.profile).await?;
+        let atm_profile = Arc::new(ATMProfile::from_tdk_profile(&atm, &self.config.profile).await?);
+
+        // Kept from before the websocket is opened: a listener removed while
+        // it connects must find it, to close what `profile_add` has started.
+        self.profile = Some(atm_profile.clone());
 
         let profile_arc = match tokio::time::timeout(
             Duration::from_secs(ATM_OPERATION_TIMEOUT_SECS),
@@ -231,11 +236,13 @@ impl Listener {
                 // this is a no-op, but it prevents the duplicate-channel
                 // storm described in the bug report if that fix is missing.
                 let _ = atm_profile.stop_websocket().await;
+                self.profile = None;
                 return Err(e.into());
             }
             Err(e) => {
                 warn!(profile = %self.config.profile.alias, error = %e, "Timeout adding profile");
                 let _ = atm_profile.stop_websocket().await;
+                self.profile = None;
                 return Err(DIDCommServiceError::Timeout(e));
             }
         };
@@ -2591,6 +2598,125 @@ mod connect_hook_tests {
                 "no Connected for a cancelled attempt"
             );
         }
+    }
+
+    /// Access tokens without a mediator to ask for them.
+    struct NoLogin;
+
+    impl affinidi_did_authentication::CustomAuthHandler for NoLogin {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+            _: &'a reqwest::Client,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = affinidi_did_authentication::errors::Result<
+                            affinidi_did_authentication::AuthorizationTokens,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Ok(affinidi_did_authentication::AuthorizationTokens {
+                    access_token: "test".into(),
+                    access_expires_at: u64::from(u32::MAX),
+                    refresh_token: "test".into(),
+                    refresh_expires_at: u64::from(u32::MAX),
+                })
+            })
+        }
+    }
+
+    /// Shutdown (or `remove_listener`) while the websocket is being opened
+    /// drops the connect future too; what was started is closed, or it would
+    /// open the socket after all and keep it, beside the next listener for the
+    /// DID.
+    #[tokio::test]
+    async fn cancelling_while_connecting_closes_the_socket() {
+        use affinidi_did_common::{
+            DID, PeerCreateKey, PeerKeyPurpose, PeerKeyType, PeerService, PeerServiceEndpoint,
+        };
+        use tokio::io::AsyncReadExt;
+
+        // A mediator that takes the connection and does not answer the upgrade.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keys = [
+            PeerCreateKey::new(PeerKeyPurpose::Verification, PeerKeyType::Ed25519),
+            PeerCreateKey::new(PeerKeyPurpose::Encryption, PeerKeyType::P256),
+        ];
+        let endpoint = serde_json::from_value::<PeerServiceEndpoint>(serde_json::json!({
+            "uri": format!("ws://{}/", server.local_addr().unwrap()),
+            "a": ["didcomm/v2"],
+        }))
+        .unwrap();
+        let service = PeerService {
+            type_: "dm".into(),
+            endpoint,
+            id: None,
+        };
+        let (mediator, _) = DID::generate_peer(&keys, Some(&[service])).unwrap();
+        let (own, _) = DID::generate_peer(&keys, None).unwrap();
+        let mut config = ListenerConfig::new(
+            "l1",
+            TDKProfile::new("svc", &own.to_string(), Some(&mediator.to_string()), vec![]),
+        );
+        config.tdk_config = Some(
+            affinidi_tdk_common::config::TDKConfig::builder()
+                .with_load_environment(false)
+                .with_custom_auth_handlers(
+                    affinidi_did_authentication::CustomAuthHandlers::new()
+                        .with_auth_handler(Arc::new(NoLogin)),
+                )
+                .build()
+                .unwrap(),
+        );
+        let (connection_tx, _connection_rx) = watch::channel(None);
+        let (events_tx, _) = broadcast::channel(16);
+        let shutdown = CancellationToken::new();
+        let router = Router::new()
+            .route("test", handler_fn(ignore_handler))
+            .expect("valid route");
+        let mut l = Listener::new(
+            config,
+            Arc::new(router),
+            None,
+            None,
+            shutdown.clone(),
+            connection_tx,
+            events_tx,
+        );
+        let task = tokio::spawn(async move {
+            l.run_with_restart(
+                Arc::new(AtomicU32::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+        });
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(20), server.accept())
+            .await
+            .expect("the listener connects")
+            .unwrap();
+        stream.read_exact(&mut [0u8; 1]).await.unwrap();
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the listener stops")
+            .expect("no panic");
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the connection it was opening is closed")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), server.accept())
+                .await
+                .is_err(),
+            "and it does not connect again"
+        );
     }
 
     /// A hook still running at its deadline is aborted and fails the

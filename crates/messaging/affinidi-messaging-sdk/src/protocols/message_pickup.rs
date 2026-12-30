@@ -751,6 +751,12 @@ impl MessagePickup {
             let (packed, msg_id) =
                 Self::packed_live_delivery_change(atm, profile, live_delivery).await?;
 
+            // The websocket asks for live delivery until the mediator confirms
+            // it. From here on the caller has decided otherwise.
+            if !live_delivery {
+                profile.live_delivery_off().await;
+            }
+
             atm.send_message(profile, &packed, &msg_id, false, false)
                 .await?;
             Ok(msg_id)
