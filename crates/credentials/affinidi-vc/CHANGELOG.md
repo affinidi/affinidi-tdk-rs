@@ -2,9 +2,10 @@
 
 ## [0.4.1] - 2026-12-30
 
-SD-JWT VC: `issue` uses the SD-JWT issuer's own `typ` support
+SD-JWT VC: `verify` returns the Key Binding JWT's claims
 
-- `sd_jwt_vc::issue` calls `affinidi_sd_jwt::issuer::issue_with_typ` instead of wrapping the caller's signer to rewrite the header. What it issues is unchanged. Needs `affinidi-sd-jwt` 0.2.4.
+- **Added:** `VerifiedSdJwtVc::kb_claims`, the claims of the checked Key Binding JWT, for protocols that add their own, such as OpenID4VP `transaction_data_hashes`. The caller checks what such a claim says; `verify` only shows that the holder signed it. `None` without key binding. Needs `affinidi-sd-jwt` 0.2.6.
+- `sd_jwt_vc::issue` calls `affinidi_sd_jwt::issuer::issue_with_typ` instead of wrapping the caller's signer to rewrite the header. What it issues is unchanged.
 
 ## [0.4.0] - 2026-12-13
 

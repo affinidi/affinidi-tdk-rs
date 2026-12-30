@@ -27,7 +27,8 @@ affinidi-vc = "0.3"
 - `sd_jwt_vc` module — SD-JWT VC issuance, and verification with
   `sd_jwt_vc::verify`: issuer signature, disclosures, key binding under `cnf.jwk`
   when requested, `vct`/`iss`, and `iat`/`exp`/`nbf`. The `status` claim is
-  returned for the caller to check; no status list is fetched. (Merged in from
+  returned for the caller to check; no status list is fetched. The Key Binding
+  JWT's claims are returned too, e.g. OpenID4VP `transaction_data_hashes`. (Merged in from
   the former `affinidi-sd-jwt-vc` crate.)
 
 ## Related Crates
