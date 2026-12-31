@@ -1,5 +1,20 @@
 # Affinidi OpenID4VP Changelog
 
+## [0.2.1] - 2026-12-30
+
+A request object that a wallet would refuse, or whose response could not be read, is refused before it is signed.
+
+- `RequestObject::sign` checks that the header names the signing key the way the `client_id` prefix requires: a `kid` under the DID for `decentralized_identifier`, an `x5c` chain for `x509_hash` and `x509_san_dns`. A `redirect_uri` client's request cannot be signed. A `kid` of another DID was accepted.
+- `RequestObject::validate`, for `direct_post.jwt`, refuses a `client_metadata.jwks` entry without a `kty`, an `alg` or a `kid` of its own, and an `encrypted_response_enc_values_supported` value other than `A128GCM` and `A256GCM`, the ones this crate can receive. Only an empty list was refused.
+- `RequestObject::validate` refuses an `exp` that is not after `iat`.
+- `RequestObject::wallet_invocation_uri` refuses a `request_uri` that is not `https`, as `validate` already did for `response_uri`.
+
+If a request is now refused:
+
+- `kid`: use the full DID URL, such as `did:web:verifier.example#key-1`, not `key-1`.
+- `jwks`: use the output of `EcdhEsDecryptionKey::public_jwk`, which sets `kty`, `alg` and `kid`, with a different `kid` for each key.
+- `request_uri` on `http://localhost` in development: serve it over `https`, with a local certificate or an HTTPS tunnel.
+
 ## [0.2.0] - 2026-12-02
 
 **Breaking (R3.6): moves to the new generation of its affinidi dependencies.** affinidi-oid4vc-core's `JwtSigner` (`RequestObject::sign`) and JWE decryption key types (`receive_direct_post_jwt`) appear in this crate's public API, so it moves a minor even where its own code is unchanged. Part of the coordinated breaking release that removes deprecated and dead API (#1200, #1201, #1202, #1203): affinidi-crypto 0.5, affinidi-secrets-resolver 0.7, affinidi-did-common 0.6, affinidi-data-integrity 0.10, affinidi-messaging-didcomm 0.17, affinidi-oid4vc-core 0.2, affinidi-did-resolver-cache-sdk 0.10, affinidi-messaging-sdk 0.54 and affinidi-tdk 0.53 move together (with their cascades); a crate that mixes two generations does not compile.

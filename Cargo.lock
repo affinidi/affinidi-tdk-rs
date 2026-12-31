@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-openid4vp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "affinidi-oid4vc-core",
  "base64 0.23.1",

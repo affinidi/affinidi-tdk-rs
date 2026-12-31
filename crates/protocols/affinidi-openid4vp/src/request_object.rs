@@ -19,11 +19,13 @@
  * modelled ones.
  */
 
+use std::collections::HashSet;
+
 use affinidi_oid4vc_core::jwt::{JwtSigner, encode_compact_jws};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::client_id::ClientId;
+use crate::client_id::{ClientId, ClientIdPrefix};
 use crate::dcql::DcqlQuery;
 use crate::error::Oid4vpError;
 
@@ -37,13 +39,19 @@ pub const STATIC_DISCOVERY_AUDIENCE: &str = "https://self-issued.me/v2";
 /// `response_mode` for an encrypted response posted to `response_uri`.
 pub const RESPONSE_MODE_DIRECT_POST_JWT: &str = "direct_post.jwt";
 
+/// The JWE `enc` values this crate can receive (`receive_direct_post_jwt`,
+/// behind the `direct-post-jwt` feature).
+const RECEIVABLE_ENC_VALUES: [&str; 2] = ["A128GCM", "A256GCM"];
+
 /// The verifier metadata a request object carries (`client_metadata`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerifierClientMetadata {
     /// The verifier's response-encryption keys, as a JWK Set: `{"keys": [...]}`.
-    /// For `direct_post.jwt`, a fresh `ECDH-ES` key per request.
+    /// For `direct_post.jwt`, a fresh `ECDH-ES` key per request. Each key needs
+    /// a `kty`, an `alg` and a `kid` of its own.
     pub jwks: Value,
-    /// The JWE `enc` values the verifier accepts for the response.
+    /// The JWE `enc` values the verifier accepts for the response: `A128GCM`
+    /// and `A256GCM` are the ones this crate can receive.
     pub encrypted_response_enc_values_supported: Vec<String>,
     /// Credential formats and algorithms the verifier accepts, keyed by format.
     /// Optional; some profiles (swiyu) read the format from the DCQL query
@@ -122,9 +130,11 @@ impl RequestObject {
     }
 
     /// Check the request object before signing: a valid DCQL query, a
-    /// prefixed `client_id`, a nonce, an `https` `response_uri`, and — for
-    /// `direct_post.jwt` — at least one encryption key and `enc` value. This
-    /// is the verifier's own check; this crate has no wallet-side
+    /// prefixed `client_id`, a nonce, an `https` `response_uri`, an `exp` after
+    /// `iat` when both are set, and — for `direct_post.jwt` — at least one
+    /// encryption key and `enc` value, where every `jwks` entry has a `kty`, an
+    /// `alg` and a `kid` of its own and every `enc` value is one this crate can
+    /// receive. This is the verifier's own check; this crate has no wallet-side
     /// verification of a received request object.
     pub fn validate(&self) -> Result<(), Oid4vpError> {
         ClientId::parse(&self.client_id)?;
@@ -132,12 +142,11 @@ impl RequestObject {
         if self.nonce.is_empty() {
             return Err(Oid4vpError::InvalidRequest("nonce is empty".into()));
         }
-        let response_uri = url::Url::parse(&self.response_uri)
-            .map_err(|e| Oid4vpError::InvalidRequest(format!("response_uri is not a URL: {e}")))?;
-        if response_uri.scheme() != "https" {
-            return Err(Oid4vpError::InvalidRequest(
-                "response_uri must be https".into(),
-            ));
+        require_https("response_uri", &self.response_uri)?;
+        if let (Some(iat), Some(exp)) = (self.iat, self.exp)
+            && exp <= iat
+        {
+            return Err(Oid4vpError::InvalidRequest("exp is not after iat".into()));
         }
         if self.response_mode == RESPONSE_MODE_DIRECT_POST_JWT {
             let keys = self
@@ -145,30 +154,42 @@ impl RequestObject {
                 .jwks
                 .get("keys")
                 .and_then(Value::as_array);
-            if keys.is_none_or(|k| k.is_empty()) {
+            let Some(keys) = keys.filter(|k| !k.is_empty()) else {
                 return Err(Oid4vpError::InvalidRequest(
                     "direct_post.jwt needs a response-encryption key in client_metadata.jwks"
                         .into(),
                 ));
-            }
-            if self
-                .client_metadata
-                .encrypted_response_enc_values_supported
-                .is_empty()
-            {
+            };
+            validate_encryption_keys(keys)?;
+            let enc_values = &self.client_metadata.encrypted_response_enc_values_supported;
+            if enc_values.is_empty() {
                 return Err(Oid4vpError::InvalidRequest(
                     "direct_post.jwt needs encrypted_response_enc_values_supported".into(),
                 ));
+            }
+            // The wallet may pick any of them.
+            if let Some(enc) = enc_values
+                .iter()
+                .find(|enc| !RECEIVABLE_ENC_VALUES.contains(&enc.as_str()))
+            {
+                return Err(Oid4vpError::InvalidRequest(format!(
+                    "a response encrypted with `{enc}` cannot be received"
+                )));
             }
         }
         Ok(())
     }
 
     /// Sign the request object as a JAR (`typ: oauth-authz-req+jwt`) after
-    /// [`validate`](Self::validate). `header` names the signing key; its `alg`
-    /// is the signer's.
+    /// [`validate`](Self::validate). `header` names the signing key, in the way
+    /// the `client_id` prefix requires (OpenID4VP 1.0 §5.9.3): a `kid` under
+    /// the DID for `decentralized_identifier`, an `x5c` chain for `x509_hash`
+    /// and `x509_san_dns`. A `redirect_uri` client's request cannot be signed.
+    /// Whether the signer holds the named key is not checked. The `alg` is the
+    /// signer's.
     pub fn sign(&self, header: &JarHeader, signer: &dyn JwtSigner) -> Result<String, Oid4vpError> {
         self.validate()?;
+        header.check_names_key_of(&ClientId::parse(&self.client_id)?)?;
         let jose = header.to_json(signer.algorithm())?;
         let claims = serde_json::to_value(self)?;
         encode_compact_jws(&jose, &claims, signer)
@@ -177,7 +198,8 @@ impl RequestObject {
 
     /// The URI a wallet is invoked with: `<scheme>://?client_id=…&request_uri=…`,
     /// both percent-encoded. `scheme` is the wallet ecosystem's —
-    /// `openid4vp`, `haip-vp`, `swiyu-verify`, … — without `://`.
+    /// `openid4vp`, `haip-vp`, `swiyu-verify`, … — without `://`. `request_uri`
+    /// must be `https`.
     pub fn wallet_invocation_uri(
         scheme: &str,
         client_id: &ClientId,
@@ -192,12 +214,50 @@ impl RequestObject {
                 "`{scheme}` is not a URI scheme"
             )));
         }
+        require_https("request_uri", request_uri)?;
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", &client_id.to_string())
             .append_pair("request_uri", request_uri)
             .finish();
         Ok(format!("{scheme}://?{query}"))
     }
+}
+
+/// Refuse a URI that is not `https`; `name` is the parameter it is for.
+fn require_https(name: &str, uri: &str) -> Result<(), Oid4vpError> {
+    let url = url::Url::parse(uri)
+        .map_err(|e| Oid4vpError::InvalidRequest(format!("{name} is not a URL: {e}")))?;
+    if url.scheme() != "https" {
+        return Err(Oid4vpError::InvalidRequest(format!("{name} must be https")));
+    }
+    Ok(())
+}
+
+/// Every key a wallet may encrypt to has a `kty`, an `alg` (OpenID4VP 1.0 §8.3)
+/// and a `kid` unique in the request (§5.1). Errors name the entry by its
+/// position, never its content.
+fn validate_encryption_keys(keys: &[Value]) -> Result<(), Oid4vpError> {
+    let mut kids = HashSet::new();
+    for (i, key) in keys.iter().enumerate() {
+        let member = |name: &str| {
+            key.get(name)
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    Oid4vpError::InvalidRequest(format!(
+                        "client_metadata.jwks key {i} has no `{name}`"
+                    ))
+                })
+        };
+        member("kty")?;
+        member("alg")?;
+        if !kids.insert(member("kid")?) {
+            return Err(Oid4vpError::InvalidRequest(format!(
+                "client_metadata.jwks key {i} repeats the `kid` of another key"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The JOSE header of a request object, less `alg` (the signer's) and `typ`
@@ -230,6 +290,35 @@ impl JarHeader {
             x5c: Some(chain),
             ..Self::default()
         }
+    }
+
+    /// Whether the header names its key the way `client`'s prefix requires.
+    fn check_names_key_of(&self, client: &ClientId) -> Result<(), Oid4vpError> {
+        let refuse = |reason: String| Err(Oid4vpError::InvalidRequest(reason));
+        match client.prefix() {
+            ClientIdPrefix::DecentralizedIdentifier => {
+                let did = client.value();
+                let under_did = self
+                    .kid
+                    .as_deref()
+                    .and_then(|kid| kid.strip_prefix(did))
+                    .and_then(|rest| rest.strip_prefix('#'))
+                    .is_some_and(|fragment| !fragment.is_empty());
+                if !under_did {
+                    return refuse(format!("the header needs a kid that is a key of {did}"));
+                }
+            }
+            ClientIdPrefix::X509Hash | ClientIdPrefix::X509SanDns
+                if self.x5c.as_ref().is_none_or(|chain| chain.is_empty()) =>
+            {
+                return refuse(format!("a request from {client} needs an x5c header"));
+            }
+            ClientIdPrefix::RedirectUri => {
+                return refuse("a redirect_uri client's request cannot be signed".into());
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn to_json(&self, alg: &str) -> Result<Value, Oid4vpError> {
@@ -391,5 +480,126 @@ mod tests {
              &request_uri=https%3A%2F%2Fcommunity.example%2Fv1%2Foid4vp%2Frequest%2Fs1"
         );
         assert!(RequestObject::wallet_invocation_uri("bad scheme", &id, "https://x").is_err());
+    }
+
+    /// A DID client's request names a key of that DID by `kid`; an X.509
+    /// client's carries the certificate chain (OpenID4VP 1.0 §5.9.3).
+    #[test]
+    fn the_header_must_name_a_key_of_the_client() {
+        let signer = Es256Signer::generate();
+        for kid in [
+            "did:webvh:Qm2:other.example#key-1",
+            "did:webvh:Qm1:verifier.example.evil#key-1",
+            "did:webvh:Qm1:verifier.example#",
+            "did:webvh:Qm1:verifier.example",
+            "key-1",
+        ] {
+            let header = JarHeader::with_kid(kid);
+            assert!(request().sign(&header, &signer).is_err(), "{kid}");
+        }
+        let chain = JarHeader::with_x5c(vec!["MIIB...".into()]);
+        assert!(request().sign(&chain, &signer).is_err());
+
+        for client_id in [
+            ClientId::x509_san_dns("verifier.example"),
+            ClientId::x509_hash(b"leaf"),
+        ] {
+            let mut req = request();
+            req.client_id = client_id.to_string();
+            assert!(req.sign(&chain, &signer).is_ok());
+            assert!(req.sign(&JarHeader::with_kid("key-1"), &signer).is_err());
+        }
+    }
+
+    /// A `redirect_uri` client has no key a wallet could trust, so its request
+    /// cannot be signed (§5.9.3).
+    #[test]
+    fn a_redirect_uri_client_cannot_sign() {
+        let mut req = request();
+        req.client_id = "redirect_uri:https://community.example/cb".into();
+        let signer = Es256Signer::generate();
+        assert!(req.sign(&JarHeader::with_kid("key-1"), &signer).is_err());
+    }
+
+    /// Every `jwks` entry is a key with a `kty`, an `alg` and a `kid` no other
+    /// entry has (§5.1, §8.3).
+    #[test]
+    fn validate_refuses_jwks_entries_that_are_not_usable_keys() {
+        let key = metadata().jwks["keys"][0].clone();
+        let without = |member: &str| {
+            let mut k = key.clone();
+            k.as_object_mut().unwrap().remove(member);
+            k
+        };
+        let with = |member: &str, value: Value| {
+            let mut k = key.clone();
+            k[member] = value;
+            k
+        };
+        for keys in [
+            json!(["not a key"]),
+            json!([null]),
+            json!([{}]),
+            json!([key, 1]),
+            json!([without("kty")]),
+            json!([without("alg")]),
+            json!([without("kid")]),
+            json!([with("kid", json!(""))]),
+            json!([with("alg", json!(7))]),
+            json!([key, key]),
+        ] {
+            let mut req = request();
+            req.client_metadata.jwks = json!({ "keys": keys });
+            assert!(req.validate().is_err(), "{keys}");
+        }
+
+        let mut two = request();
+        two.client_metadata.jwks = json!({ "keys": [key, with("kid", json!("r2"))] });
+        assert!(two.validate().is_ok());
+    }
+
+    /// A wallet may pick any `enc` the request lists, so each one must be one
+    /// this crate can receive.
+    #[test]
+    fn validate_refuses_an_enc_value_this_crate_cannot_receive() {
+        for (values, ok) in [
+            (vec!["A128GCM", "A256GCM"], true),
+            (vec!["A128CBC-HS256"], false),
+            (vec!["A256GCM", "A128CBC-HS256"], false),
+            (vec!["a256gcm"], false),
+        ] {
+            let mut req = request();
+            req.client_metadata.encrypted_response_enc_values_supported =
+                values.iter().map(|v| v.to_string()).collect();
+            assert_eq!(req.validate().is_ok(), ok, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_request_that_is_never_valid() {
+        for (iat, exp, ok) in [
+            (Some(100), Some(400), true),
+            (Some(100), None, true),
+            (None, Some(400), true),
+            (Some(400), Some(100), false),
+            (Some(100), Some(100), false),
+        ] {
+            let mut req = request();
+            (req.iat, req.exp) = (iat, exp);
+            assert_eq!(req.validate().is_ok(), ok, "{iat:?} {exp:?}");
+        }
+    }
+
+    /// A `request_uri` the verifier hosts must be an `https` URI (RFC 9101
+    /// §5.2).
+    #[test]
+    fn the_invocation_uri_needs_an_https_request_uri() {
+        let id = ClientId::decentralized_identifier("did:webvh:Qm1:verifier.example").unwrap();
+        for bad in ["http://community.example/r", "community.example/r", ""] {
+            assert!(
+                RequestObject::wallet_invocation_uri("openid4vp", &id, bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
