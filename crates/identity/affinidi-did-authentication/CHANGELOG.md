@@ -1,5 +1,12 @@
 # Affinidi DID Authentication
 
+## [0.7.2] - 2026-12-31
+
+Requires affinidi-did-resolver-cache-sdk 0.11.9
+
+- A deactivated DID, for which that version has an error of its own, is
+  `DIDAuthError::UnresolvableDID` and not retried, as before.
+
 ## [0.7.1] - 2026-12-30
 
 A login can be ended safely when its caller no longer wants it.

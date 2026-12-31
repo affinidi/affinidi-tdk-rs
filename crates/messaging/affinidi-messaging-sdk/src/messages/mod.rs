@@ -9,6 +9,7 @@ pub mod known;
 pub mod list;
 pub mod pack;
 pub mod problem_report;
+pub(crate) mod sender_documents;
 pub(crate) mod sender_refresh;
 pub mod sending;
 pub mod unpack;

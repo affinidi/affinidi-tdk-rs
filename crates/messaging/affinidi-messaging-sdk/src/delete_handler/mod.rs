@@ -343,6 +343,8 @@ async fn ack_on_mux_socket(
         for id in &answer.acked {
             recent.record(alias, id.as_str());
         }
+        let deleted = answer.acked.len() as u64;
+        atm.inner.kept.note_deleted(&profile.inner.did, deleted);
         let mut refused = Vec::new();
         for r in &answer.refused {
             match r.reason {

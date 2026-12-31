@@ -96,7 +96,7 @@ pub fn verify_conformance_with_skew(
             "proofValue is missing".into(),
         ));
     };
-    multibase::decode(proof_value).map_err(|e| {
+    crate::proof_value::decode(proof_value).map_err(|e| {
         DataIntegrityError::Conformance(format!("proofValue is not valid multibase: {e}"))
     })?;
 

@@ -1,5 +1,13 @@
 # Changelog — `affinidi-tdk`
 
+## [0.65.0] - 2026-12-31
+
+affinidi-messaging-sdk 0.63
+
+- **Changed:** affinidi-messaging-sdk 0.63, re-exported here as `messaging`. The DID documents of senders
+  are looked up in the background, and a queued message is read when its sender's document is there
+  (receive behaviour, R3.6).
+
 ## [0.64.0] - 2026-12-30
 
 affinidi-messaging-sdk 0.62 (trust-tasks-rs 0.49)

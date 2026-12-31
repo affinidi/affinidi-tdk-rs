@@ -44,6 +44,13 @@ pub enum DIDCacheError {
         /// The version of the document held.
         held: u64,
     },
+    /// The DID is deactivated, as its verified history says (did:webvh, did:webs
+    /// and did:scid), so it has no document whose keys may be used.
+    ///
+    /// A host that serves no document for the DID, or a cache server that only
+    /// says so, is another error: neither proves it.
+    #[error("DID error: {0}")]
+    Deactivated(String),
     /// Unsupported DID Method
     #[error("Unsupported DID method: {0}")]
     UnsupportedMethod(String),

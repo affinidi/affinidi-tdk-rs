@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.51.0] - 2026-12-31
+
+A TSP frame does not hold a handler place while its sender's document is looked up
+
+**Breaking (R3.6): when a TSP frame is handled changes**, with affinidi-messaging-sdk 0.63; no signature
+does.
+
+- **Changed (receive behaviour):** a TSP frame whose sender's DID document is not held is left queued at
+  the mediator, and handled as soon as the document is there, before later frames of that sender. The
+  same goes for an invite that introduces another VID, whose document is needed. Other frames are
+  handled meanwhile.
+- **Fixed:** an invite that could not be recorded for a reason that may clear is not acknowledged. It is
+  offered again.
+
 ## [0.50.0] - 2026-12-30
 
 affinidi-messaging-sdk 0.62 (trust-tasks-rs 0.49)

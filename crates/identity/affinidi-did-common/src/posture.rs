@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Document, DocumentExt, service::Endpoint, verification_method::VerificationRelationship,
+    Document, key_limits::DocumentKeys, service::Endpoint,
+    verification_method::VerificationRelationship,
 };
 
 /// The top-level document member that declares a posture (§21.1).
@@ -148,6 +149,10 @@ pub enum PostureGap {
     /// A TSP service's `encryptionKey` names no X25519 or `MLKEM768-X25519` key
     /// under `keyAgreement`. Carries the value it names.
     TspEncryptionKeyInvalid(String),
+    /// The document lists more keys than [`crate::key_limits`] allows, so none
+    /// was read. Carries the reason. The declared posture stands without them:
+    /// it is never lowered because of this gap.
+    TooManyKeys(String),
 }
 
 /// The TSP encryption key a document publishes, as §21.6 and
@@ -203,10 +208,31 @@ impl PostureReport {
 
 /// Read `doc`'s cryptographic posture: what it declares, what it effectively
 /// requires, and what a sender can use (§21.1 items 2 to 4).
+///
+/// Of a document that lists more keys than [`crate::key_limits`] allows, no key
+/// is read. The report then has [`PostureGap::TooManyKeys`], no capability, and
+/// what the document declares as its effective posture, so that a `pq` identity
+/// does not read as a classical one.
 pub fn crypto_posture(doc: &Document) -> PostureReport {
-    let mut gaps = Vec::new();
+    match DocumentKeys::new(doc) {
+        Ok(keys) => crypto_posture_of(&keys),
+        Err(e) => {
+            let mut gaps = Vec::new();
+            let declared = declared_posture(doc, &mut gaps);
+            gaps.push(PostureGap::TooManyKeys(e.to_string()));
+            PostureReport {
+                declared,
+                effective: declared.unwrap_or(CryptoPosture::Classical),
+                capabilities: PqCapabilities::default(),
+                tsp_encryption_key: None,
+                gaps,
+            }
+        }
+    }
+}
 
-    let declared = match doc.parameters_set.get(CRYPTO_POSTURE_MEMBER) {
+fn declared_posture(doc: &Document, gaps: &mut Vec<PostureGap>) -> Option<CryptoPosture> {
+    match doc.parameters_set.get(CRYPTO_POSTURE_MEMBER) {
         None => None,
         Some(value) => match serde_json::from_value::<CryptoPosture>(value.clone()) {
             Ok(p) => Some(p),
@@ -218,11 +244,19 @@ pub fn crypto_posture(doc: &Document) -> PostureReport {
                 None
             }
         },
-    };
+    }
+}
 
-    let ka = keys(doc, &doc.key_agreement);
-    let auth = keys(doc, &doc.authentication);
-    let assertion = keys(doc, &doc.assertion_method);
+/// [`crypto_posture`] for a caller that reads more of the same document, so that
+/// no key is decoded twice.
+pub fn crypto_posture_of(document_keys: &DocumentKeys<'_>) -> PostureReport {
+    let doc = document_keys.document();
+    let mut gaps = Vec::new();
+    let declared = declared_posture(doc, &mut gaps);
+
+    let ka = keys(document_keys, &doc.key_agreement);
+    let auth = keys(document_keys, &doc.authentication);
+    let assertion = keys(document_keys, &doc.assertion_method);
 
     let has_ml_kem_1024 = ka.iter().any(|k| {
         k.codec == affinidi_encoding::ML_KEM_1024_PUB
@@ -328,22 +362,15 @@ struct ListedKey {
     len: usize,
 }
 
-fn keys(doc: &Document, relationships: &[VerificationRelationship]) -> Vec<ListedKey> {
-    relationships
-        .iter()
-        .filter_map(|rel| {
-            let vm = match rel {
-                VerificationRelationship::VerificationMethod(vm) => vm.as_ref(),
-                VerificationRelationship::Reference(id) => doc.get_verification_method(id)?,
-                #[allow(unreachable_patterns)]
-                _ => return None,
-            };
-            let (codec, bytes) = vm.decode_public_key().ok()?;
-            Some(ListedKey {
-                id: vm.id.to_string(),
-                codec,
-                len: bytes.len(),
-            })
+fn keys<'a>(
+    keys: &DocumentKeys<'a>,
+    relationships: &'a [VerificationRelationship],
+) -> Vec<ListedKey> {
+    keys.listed(relationships)
+        .map(|(vm, key)| ListedKey {
+            id: vm.id.to_string(),
+            codec: key.0,
+            len: key.1.len(),
         })
         .collect()
 }

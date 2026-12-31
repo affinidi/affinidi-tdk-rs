@@ -1,4 +1,11 @@
-use crate::{ATM, SharedState, errors::ATMError, messages::compat::UnpackMetadata};
+use crate::{
+    ATM, SharedState,
+    errors::ATMError,
+    messages::{
+        compat::UnpackMetadata,
+        sender_documents::{Asker, Judgement, may_recover},
+    },
+};
 use affinidi_messaging_didcomm::message::Message;
 use affinidi_secrets_resolver::SecretsResolver;
 use base64::{
@@ -113,30 +120,15 @@ fn charge_resolution(budget: &mut usize) -> Result<(), ATMError> {
 enum KeyResolutionError {
     /// The signer's DID did not resolve because the resolver could not reach
     /// what it needed (network, cache server, timeout). **May** succeed later
-    /// — safe to retry. See [`resolution_may_recover`].
+    /// — safe to retry. See [`may_recover`].
     Unresolvable,
+    /// The signer's document is not there yet.
+    NotTried,
     /// The DID resolved, but no verification key usable by this build could be
     /// derived from it — no matching verification method, undecodable key
     /// material, or a curve this build cannot verify (e.g. P-384/P-521). Fails
     /// identically on every retry.
     Unusable,
-}
-
-/// Could resolving this DID succeed later? Only when the resolver failed to
-/// reach what it needed: a failed fetch, the cache server's transport, or a
-/// timeout. Anything else (an unsupported method, a malformed DID, a host the
-/// policy refuses, an invalid document or log) fails the same way on every
-/// retry, so a frame that depends on it must not be kept for redelivery: a
-/// sender could otherwise park undecryptable frames in a recipient's queue by
-/// naming a DID that can never resolve.
-fn resolution_may_recover(err: &affinidi_did_resolver_cache_sdk::errors::DIDCacheError) -> bool {
-    use affinidi_did_resolver_cache_sdk::errors::DIDCacheError;
-    matches!(
-        err,
-        DIDCacheError::NetworkFetch(_)
-            | DIDCacheError::TransportError(_)
-            | DIDCacheError::NetworkTimeout
-    )
 }
 
 /// Why a signature did not verify.
@@ -151,7 +143,10 @@ enum SignatureFailure {
 impl SignatureFailure {
     /// Whether trying again against the same document would fail the same way.
     fn is_final(&self) -> bool {
-        !matches!(self, Self::Key(KeyResolutionError::Unresolvable))
+        !matches!(
+            self,
+            Self::Key(KeyResolutionError::Unresolvable | KeyResolutionError::NotTried)
+        )
     }
 }
 
@@ -174,26 +169,6 @@ enum SignerKeyMaterial {
 fn is_ml_dsa(alg: &str) -> bool {
     use affinidi_messaging_didcomm::jws::sign::{ALG_ML_DSA_44, ALG_ML_DSA_65, ALG_ML_DSA_87};
     cfg!(feature = "post-quantum") && [ALG_ML_DSA_44, ALG_ML_DSA_65, ALG_ML_DSA_87].contains(&alg)
-}
-
-/// A sender's DID document, fetched again for a message that did not check
-/// out ([`SharedState::refresh_sender_document`]).
-#[must_use]
-pub(crate) struct RefreshedSender {
-    /// It is recent enough that a failure against it stands.
-    settles: bool,
-}
-
-impl RefreshedSender {
-    /// The message failed against this document too: `Ok` when that failure
-    /// stands, else keep the message.
-    pub(crate) fn settle(self) -> Result<(), ATMError> {
-        if self.settles {
-            Ok(())
-        } else {
-            Err(sender_key_not_known())
-        }
-    }
 }
 
 /// A message from a sender whose latest keys are not known now.
@@ -232,6 +207,9 @@ struct Reading<'a> {
     /// The DID whose queue it was drained from, registered with this ATM or
     /// not; `None` on the live stream and for a message of the application's.
     receiver: Option<&'a str>,
+    /// What it is known by to [`SenderDocuments`](super::sender_documents), and
+    /// whether it can wait there: `frame`, but for what a forward contains.
+    asker: Asker<'a>,
 }
 
 /// Our own DID document, and what it proves ([`SharedState::own_document`]).
@@ -270,23 +248,66 @@ impl SharedState {
         let _span = span!(Level::DEBUG, "unpack",);
 
         async move {
-            self.unpack_with(message, self.config.unpack_policy(), None)
+            self.unpack_with(message, self.config.unpack_policy(), None, false)
                 .await
         }
         .instrument(_span)
         .await
     }
 
+    /// Unpack a message that is still queued at the mediator, for the profile
+    /// `receiver` if it was drained from its queue. It is not waited for a DID
+    /// document that has to be looked up: the message is then left
+    /// ([`ATMError::NotYet`]) and offered again.
+    pub(crate) async fn unpack_queued(
+        &self,
+        message: &str,
+        receiver: Option<&str>,
+    ) -> Result<(Message, UnpackMetadata), ATMError> {
+        self.unpack_with(message, self.config.unpack_policy(), receiver, true)
+            .await
+    }
+
     /// Unpack a message enforcing an explicit [`UnpackPolicy`]. Used internally
     /// so the message-pickup drain can pass the configured policy explicitly;
     /// application code goes through [`Self::unpack`], which applies
     /// `config.unpack_policy`. The drain also names the DID whose queue it reads
-    /// (`receiver`).
+    /// (`receiver`). `queued`: see [`Self::unpack_queued`].
     pub(crate) async fn unpack_with(
         &self,
         message: &str,
         policy: &UnpackPolicy,
         receiver: Option<&str>,
+        queued: bool,
+    ) -> Result<(Message, UnpackMetadata), ATMError> {
+        let id = sha256::digest(message);
+        if !queued {
+            let asker = Asker::Waiting(&id);
+            return self.unpack_for(message, policy, receiver, asker).await;
+        }
+        let asker = Asker::Queued(&id);
+        let result = self.unpack_for(message, policy, receiver, asker).await;
+        let documents = &self.kept.documents;
+        match &result {
+            Ok((_, metadata)) => {
+                let senders = [&metadata.encrypted_from_kid, &metadata.sign_from];
+                for kid in senders.into_iter().flatten() {
+                    documents.verified(did_of(kid));
+                }
+                documents.settle(&id);
+            }
+            Err(e) if !e.is_transient_unpack_failure() => documents.settle(&id),
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn unpack_for(
+        &self,
+        message: &str,
+        policy: &UnpackPolicy,
+        receiver: Option<&str>,
+        asker: Asker<'_>,
     ) -> Result<(Message, UnpackMetadata), ATMError> {
         let mut msg_string = message.to_string();
         let mut forward_depth: usize = 0;
@@ -308,6 +329,7 @@ impl SharedState {
             let reading = Reading {
                 frame: &sha256_hash,
                 receiver,
+                asker,
             };
             // Boxed: every future that awaits an unpack would hold all of its
             // state inline otherwise (`tests/future_size.rs`).
@@ -401,7 +423,7 @@ impl SharedState {
             } else if is_jws {
                 // JWS — verify each signature and attribute the signers.
                 let (payload, verified_kids, unverified_kids) = self
-                    .verify_all_signatures(&current, reading.frame, policy, budget)
+                    .verify_all_signatures(&current, reading.asker, policy, budget)
                     .await?;
                 non_repudiation = true;
                 // Accumulate across layers (outermost first) rather than
@@ -585,28 +607,29 @@ impl SharedState {
         // A sender DID that does not resolve is a `DIDError`, which is
         // transient: the frame is kept for redelivery, not deleted as
         // undecryptable. Only a missing or unusable key is "no sender key".
-        let (sender_public, cached) = match &skid {
-            Some(skid) => self.resolve_sender_key_agreement(skid, budget).await?,
-            None => (None, false),
+        let mut fetched = None;
+        let decrypted = loop {
+            let (sender_public, may_be_old) = match &skid {
+                Some(skid) => {
+                    self.resolve_sender_key_agreement(skid, reading.asker, budget)
+                        .await?
+                }
+                None => (None, false),
+            };
+            let decrypted = open(sender_public.as_ref());
+            // The sender may have rotated since its document was cached: the
+            // key is not listed, or the one listed is not the one it used.
+            if decrypted.is_err()
+                && may_be_old
+                && let Some(skid) = &skid
+                && self
+                    .try_later_document(did_of(skid), reading.asker, budget, &mut fetched)
+                    .await?
+            {
+                continue;
+            }
+            break decrypted;
         };
-        let mut decrypted = open(sender_public.as_ref());
-        // The sender may have rotated since its document was cached: the key
-        // is not listed, or the one listed is not the one it used.
-        if decrypted.is_err()
-            && cached
-            && let Some(skid) = &skid
-            && let Some(refreshed) = self
-                .refresh_sender_document(did_of(skid), reading.frame, budget)
-                .await?
-        {
-            let (fresh, _) = self.resolve_sender_key_agreement(skid, budget).await?;
-            if fresh.is_some() {
-                decrypted = open(fresh.as_ref());
-            }
-            if decrypted.is_err() {
-                refreshed.settle()?;
-            }
-        }
         let decrypted = decrypted.map_err(|e| {
             ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
         })?;
@@ -882,18 +905,19 @@ impl SharedState {
     ///
     /// `Ok(None)` means "no sender key": a malformed `skid`, an exhausted
     /// resolution budget, a DID that can never resolve (see
-    /// [`resolution_may_recover`]), or a document that lists no usable key
+    /// [`may_recover`]), or a document that lists no usable key
     /// for it. These are properties of the frame, so the authcrypt decrypt
     /// then fails as undecryptable. A resolver outage is different: the same
     /// frame may unpack once the resolver recovers, so it is returned as a
     /// [`ATMError::DIDError`], which every inbound path treats as transient
     /// ([`ATMError::is_transient_unpack_failure`]).
     ///
-    /// The flag says whether the document came from a cache, so that a fresh
-    /// fetch may answer differently ([`Self::refresh_sender_document`]).
+    /// The flag says whether the document may be an old one, so that a later one
+    /// may answer differently ([`Self::try_later_document`]).
     async fn resolve_sender_key_agreement(
         &self,
         skid: &str,
+        asker: Asker<'_>,
         budget: &mut usize,
     ) -> Result<
         (
@@ -918,21 +942,22 @@ impl SharedState {
         }
         *budget -= 1;
 
-        let sender_doc = self.tdk_common.did_resolver().resolve(sender_did).await;
-        let sender_doc = match sender_doc {
+        let resolver = self.tdk_common.did_resolver();
+        let documents = &self.kept.documents;
+        let sender_doc = match documents.document(resolver, sender_did, asker).await? {
             Ok(doc) => doc,
             // The resolver could not reach what it needed: the same frame
             // may unpack once it recovers.
-            Err(e) if resolution_may_recover(&e) => {
+            Err(e) if may_recover(sender_did, &e) => {
                 return Err(ATMError::DIDError(format!(
                     "couldn't resolve the authcrypt sender DID {sender_did:?}: {e}"
                 )));
             }
-            // A fact about the DID (unsupported method, malformed, refused by
-            // host policy, an invalid document): no sender key, now or later.
+            // A fact about the DID (unsupported method, malformed): no sender
+            // key, now or later.
             Err(_) => return Ok((None, false)),
         };
-        let cached = self.may_be_stale(sender_did, &sender_doc);
+        let cached = sender_doc.may_be_old;
 
         use affinidi_did_common::{
             document::DocumentExt, scid::same_reference,
@@ -979,74 +1004,34 @@ impl SharedState {
         ))
     }
 
-    /// Whether `response` may be an old copy of the document `did` has now.
-    pub(crate) fn may_be_stale(
+    /// The message does not check out against the document of `did`, its
+    /// sender, held here, which may be old. Whether a later one is there to try
+    /// once more; otherwise the failure stands. An error leaves the message
+    /// queued. `fetched` is for the calls made for one message and DID.
+    async fn try_later_document(
         &self,
         did: &str,
-        response: &affinidi_did_resolver_cache_sdk::ResolveResponse,
-    ) -> bool {
-        response.method.is_mutable()
-            && (response.cache_hit || self.tdk_common.did_resolver().answered_by_cache_server(did))
-    }
-
-    /// Fetch the document of `did`, the sender a message (`frame`, its id)
-    /// names, again, because the message did not check out against the cached
-    /// copy. `Some` when it was fetched, and the message is worth one more
-    /// try; `None` when the failure stands.
-    ///
-    /// `did` is only what the message says, so the fetches are limited
-    /// ([`crate::messages::sender_refresh`]). When none is allowed now the
-    /// message can be neither read nor given up, which is
-    /// [`ATMError::KeyNotAvailable`]; when the resolver cannot reach what it
-    /// needs, [`ATMError::DIDError`]. Both leave it queued.
-    async fn refresh_sender_document(
-        &self,
-        did: &str,
-        frame: &str,
+        asker: Asker<'_>,
         budget: &mut usize,
-    ) -> Result<Option<RefreshedSender>, ATMError> {
-        use crate::messages::sender_refresh::Decision;
-
+        fetched: &mut Option<bool>,
+    ) -> Result<bool, ATMError> {
+        // Tried again with it already.
+        match *fetched {
+            Some(true) => return Ok(false),
+            Some(false) => return Err(sender_key_not_known()),
+            None => {}
+        }
         // The fetch and the read of its result.
         if *budget < 2 {
-            return Ok(None);
-        }
-        let now = std::time::Instant::now();
-        match self.sender_refreshes.decide(did, frame, now, now) {
-            Decision::Settled => return Ok(None),
-            Decision::Wait => return Err(sender_key_not_known()),
-            Decision::Fetch => {}
+            return Ok(false);
         }
         *budget -= 1;
-        self.fetch_sender_document(did, frame).await
-    }
-
-    /// Record that `did`'s document was just fetched, for the message `frame`;
-    /// whether that settles it.
-    pub(crate) fn note_sender_fetched(&self, did: &str, frame: &str) -> bool {
-        self.sender_refreshes
-            .finished(did, frame, self.age_of_a_fetch(did))
-    }
-
-    /// The fetch [`Decision::Fetch`](crate::messages::sender_refresh::Decision)
-    /// allowed: whether the document is there to check the message against.
-    pub(crate) async fn fetch_sender_document(
-        &self,
-        did: &str,
-        frame: &str,
-    ) -> Result<Option<RefreshedSender>, ATMError> {
-        match self.tdk_common.did_resolver().refresh(did).await {
-            Ok(_) => Ok(Some(RefreshedSender {
-                settles: self.note_sender_fetched(did, frame),
-            })),
-            Err(e) if resolution_may_recover(&e) => Err(ATMError::DIDError(format!(
-                "couldn't fetch the sender's DID document again: {e}"
-            ))),
-            // The document held resolved once, so this says nothing about the
-            // key: a log cut short, or a replica behind the version held.
-            Err(e) => {
-                debug!(did, "couldn't fetch the sender's DID document again: {e}");
-                Err(sender_key_not_known())
+        let resolver = self.tdk_common.did_resolver();
+        match self.kept.documents.judge(resolver, did, asker).await? {
+            Judgement::Stands => Ok(false),
+            Judgement::Again { settles } => {
+                *fetched = Some(settles);
+                Ok(true)
             }
         }
     }
@@ -1098,7 +1083,7 @@ impl SharedState {
     async fn verify_all_signatures(
         &self,
         jws_str: &str,
-        frame: &str,
+        asker: Asker<'_>,
         policy: &UnpackPolicy,
         budget: &mut usize,
     ) -> Result<(String, Vec<String>, Vec<String>), ATMError> {
@@ -1225,35 +1210,27 @@ impl SharedState {
             // Charge the per-message resolution budget before resolving the
             // signer DID (a networked fetch for `did:web`).
             charge_resolution(budget)?;
-            let (mut outcome, cached) = self.verify_signature(sig, &kid).await;
+            let (mut outcome, mut may_be_old) = self.verify_signature(sig, &kid, asker).await;
             // The signer may have rotated since its document was cached: one
             // more try, against its latest document.
-            if cached && outcome.as_ref().is_err_and(SignatureFailure::is_final) {
-                let refreshed = self
-                    .refresh_sender_document(did_of(&kid), frame, budget)
+            let mut fetched = None;
+            while may_be_old && outcome.as_ref().is_err_and(SignatureFailure::is_final) {
+                let later = self
+                    .try_later_document(did_of(&kid), asker, budget, &mut fetched)
                     .await;
-                let settled = match refreshed {
-                    Ok(None) => Ok(()),
-                    Ok(Some(refreshed)) => {
-                        charge_resolution(budget)?;
-                        outcome = self.verify_signature(sig, &kid).await.0;
-                        match &outcome {
-                            Err(failure) if failure.is_final() => refreshed.settle(),
-                            _ => Ok(()),
-                        }
-                    }
-                    Err(e) => Err(e),
-                };
                 // Of a co-signature that may be tolerated, not knowing yet is
                 // one more reason it is unverified. The sender's own is not
                 // given up while it may still verify.
                 let from_sender = payload_from
                     .as_deref()
                     .is_some_and(|from| Self::base_did(&kid) == Self::base_did(from));
-                if let Err(e) = settled
-                    && (!tolerate || from_sender)
-                {
-                    return Err(e);
+                match later {
+                    Ok(true) => {
+                        charge_resolution(budget)?;
+                        (outcome, may_be_old) = self.verify_signature(sig, &kid, asker).await;
+                    }
+                    Err(e) if !tolerate || from_sender => return Err(e),
+                    _ => break,
                 }
             }
             match outcome {
@@ -1277,6 +1254,11 @@ impl SharedState {
                     return Err(ATMError::DIDError(format!(
                         "couldn't verify JWS: could not resolve the signer DID for '{kid}'"
                     )));
+                }
+                Err(SignatureFailure::Key(KeyResolutionError::NotTried)) => {
+                    return Err(ATMError::NotYet(
+                        "the signer's DID document is being looked up".into(),
+                    ));
                 }
                 // Resolved, but no key this build can verify with. This fails
                 // identically forever, so classify it as deterministic or the
@@ -1306,15 +1288,16 @@ impl SharedState {
 
     /// Verify `sig` with the key its signer `kid` names. The flag says whether
     /// the signer's document came from a cache, so that a fresh fetch may
-    /// answer differently ([`Self::refresh_sender_document`]).
+    /// answer differently ([`Self::try_later_document`]).
     async fn verify_signature(
         &self,
         sig: &affinidi_messaging_didcomm::jws::verify::AnyParsedSignature,
         kid: &str,
+        asker: Asker<'_>,
     ) -> (Result<(), SignatureFailure>, bool) {
         use affinidi_messaging_didcomm::jws::verify::verify_parsed_signature;
 
-        let (key, cached) = self.resolve_verify_key(kid).await;
+        let (key, cached) = self.resolve_verify_key(kid, asker).await;
         let key = match key {
             Ok(key) => key,
             Err(why) => return (Err(SignatureFailure::Key(why)), cached),
@@ -1354,16 +1337,19 @@ impl SharedState {
     async fn resolve_verify_key(
         &self,
         kid: &str,
+        asker: Asker<'_>,
     ) -> (Result<SignerKeyMaterial, KeyResolutionError>, bool) {
         let did = kid.split('#').next().unwrap_or(kid);
         // The DID itself did not resolve — network / registry / cache. Retrying
         // later may succeed, so this is the *transient* arm.
-        match self.tdk_common.did_resolver().resolve(did).await {
-            Ok(response) => (
-                Self::verify_key_in(&response.doc, kid),
-                self.may_be_stale(did, &response),
-            ),
-            Err(e) if resolution_may_recover(&e) => (Err(KeyResolutionError::Unresolvable), false),
+        let resolver = self.tdk_common.did_resolver();
+        let documents = &self.kept.documents;
+        let Ok(resolved) = documents.document(resolver, did, asker).await else {
+            return (Err(KeyResolutionError::NotTried), false);
+        };
+        match resolved {
+            Ok(response) => (Self::verify_key_in(&response.doc, kid), response.may_be_old),
+            Err(e) if may_recover(did, &e) => (Err(KeyResolutionError::Unresolvable), false),
             Err(_) => (Err(KeyResolutionError::Unusable), false),
         }
     }

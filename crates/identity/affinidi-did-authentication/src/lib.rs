@@ -2021,6 +2021,7 @@ mod tests {
                 !DIDAuthError::from(DIDCacheError::UnsupportedMethod("x".into())).is_retryable()
             );
             assert!(!DIDAuthError::from(DIDCacheError::DIDError("x".into())).is_retryable());
+            assert!(!DIDAuthError::from(DIDCacheError::Deactivated("x".into())).is_retryable());
         }
 
         const CHALLENGE: &str = r#"{"sessionId":"s","data":{"challenge":"c"}}"#;

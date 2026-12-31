@@ -129,6 +129,9 @@ impl From<Did> for String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Verkey([u8; 32]);
 
+/// The most characters 32 bytes take in base58.
+const MAX_BASE58_LEN: usize = 44;
+
 impl Verkey {
     /// Wrap raw Ed25519 public key bytes.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -137,7 +140,14 @@ impl Verkey {
 
     /// Decode a base58btc verkey, as it appears in an envelope `kid`.
     pub fn from_base58(encoded: &str) -> Result<Self, DIDCommV1Error> {
-        let decoded = bs58::decode(encoded.trim())
+        let encoded = encoded.trim();
+        if encoded.len() > MAX_BASE58_LEN {
+            return Err(DIDCommV1Error::InvalidKey(format!(
+                "verkey is {} characters, more than {MAX_BASE58_LEN}",
+                encoded.len()
+            )));
+        }
+        let decoded = bs58::decode(encoded)
             .into_vec()
             .map_err(|e| DIDCommV1Error::InvalidKey(format!("verkey is not valid base58: {e}")))?;
         let bytes: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
@@ -436,6 +446,16 @@ mod tests {
     fn verkey_rejects_wrong_length_and_bad_base58() {
         assert!(Verkey::from_base58(&bs58::encode([1u8; 31]).into_string()).is_err());
         assert!(Verkey::from_base58("not base58 0OIl").is_err());
+
+        let longest = bs58::encode([0xff; 32]).into_string();
+        assert_eq!(longest.len(), MAX_BASE58_LEN);
+        assert!(Verkey::from_base58(&longest).is_ok());
+        let began = std::time::Instant::now();
+        for len in [MAX_BASE58_LEN + 1, 1024 * 1024] {
+            let refused = Verkey::from_base58(&"z".repeat(len)).unwrap_err();
+            assert!(refused.to_string().contains("more than 44"), "{refused}");
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
     }
 
     /// The X25519 key derived from the private seed must match the one derived

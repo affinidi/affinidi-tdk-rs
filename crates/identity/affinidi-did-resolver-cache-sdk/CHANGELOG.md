@@ -1,5 +1,22 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.11.9] - 2026-12-31
+
+A DID found to be deactivated is reported as such, and its document is not kept
+
+- **Added:** `DIDCacheError::Deactivated`, for a did:webvh, did:webs or did:scid whose verified
+  history ends in a deactivation. It was `DIDCacheError::DIDError`; the text is the same. A `match`
+  that treats `DIDError` as final should treat this one alike.
+- **Changed:** `DIDCacheClient::refresh` removes the cached document when it finds the DID
+  deactivated. After any other failure the document stays, as before.
+- **Added:** `DIDCacheClient::cache_ttl()`, how long the document of a DID that can change is kept.
+- **Changed:** concurrent resolutions share one look-up only when they ask for the same DID URL. Those
+  of one did:scid through different sources run side by side; the cached document stays shared.
+- **Changed:** a DID document that lists more than 64 keys in one verification relationship, or more
+  than 8 of over 200 characters, is refused (`affinidi_did_common::key_limits`). The error names the
+  limit. Only the document a DID resolves to counts, not the earlier ones in
+  its history. `add_did_document` does not add such a document.
+
 ## [0.11.8] - 2026-12-27
 
 A caller with evidence that a cached document is out of date can have it resolved again

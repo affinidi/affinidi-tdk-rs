@@ -42,6 +42,14 @@ pub trait AsyncVidResolver: Send + Sync {
     /// (§7.4.2: the cached value is precisely what may have gone stale).
     fn refresh(&self, vid: &str) -> impl Future<Output = Result<ResolvedVid, TspError>> + Send;
 
+    /// Whether [`refresh`](Self::refresh) of `vid` can be asked for now. An
+    /// error ends the receive as a refresh that failed would, but is not
+    /// counted as one: a resolver that looks key state up in the background
+    /// answers so until it has it. By default it always can.
+    fn ready_to_refresh(&self, _vid: &str) -> impl Future<Output = Result<(), TspError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Key state for `vid` that the resolver re-resolved from its provenance
     /// chain on its own since a refresh failed, if it has any. See
     /// [`VidResolver::completed_refresh`]. The default has none.
@@ -574,6 +582,13 @@ where
     R: AsyncVidResolver + ?Sized,
     S: RelationshipLookup + ?Sized,
 {
+    if !ctx
+        .key_state
+        .may_resolve(vid, ctx.policy.resolution_rate_limit, ctx.now_ms)
+    {
+        return Ok(KeyStateRefresh::RateLimited);
+    }
+    ctx.resolver.ready_to_refresh(vid).await?;
     let Some(token) =
         ctx.key_state
             .try_begin_refresh(vid, ctx.policy.resolution_rate_limit, ctx.now_ms)
@@ -819,6 +834,65 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!err.is_transient(), "{err}");
+    }
+
+    /// Looks up a newer document in the background.
+    struct Background {
+        held: ResolvedVid,
+        newer: ResolvedVid,
+        there: std::sync::atomic::AtomicBool,
+    }
+
+    impl AsyncVidResolver for Background {
+        async fn resolve(&self, _vid: &str) -> Result<ResolvedVid, TspError> {
+            Ok(self.held.clone())
+        }
+        async fn ready_to_refresh(&self, _vid: &str) -> Result<(), TspError> {
+            if self.there.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(TspError::DidResolution("being looked up".into()))
+            }
+        }
+        async fn refresh(&self, _vid: &str) -> Result<ResolvedVid, TspError> {
+            Ok(self.newer.clone())
+        }
+    }
+
+    /// A refresh the resolver is not ready for is not counted, so that it can
+    /// be made as soon as it is.
+    #[tokio::test]
+    async fn a_refresh_that_is_not_ready_is_not_counted() {
+        let (wire, bob, alice) = invite();
+        let resolver = Background {
+            held: PrivateVid::generate("did:example:alice").to_resolved(),
+            newer: alice,
+            there: std::sync::atomic::AtomicBool::new(false),
+        };
+        let store = TspStore::new();
+        store.set_relationship_state(
+            "did:example:bob",
+            "did:example:alice",
+            RelationshipState::Bidirectional,
+        );
+        let key_state = KeyStateTracker::new();
+        let policy = KeyStatePolicy::default();
+        let ctx = ReceiveContext {
+            resolver: &resolver,
+            relationships: &store,
+            key_state: &key_state,
+            policy: &policy,
+            now_ms: 0,
+        };
+        let receive = || receive(&ctx, "did:example:bob", &bob.decryption_key, &wire);
+        for _ in 0..3 {
+            let err = receive().await.unwrap_err();
+            assert!(err.is_transient(), "{err}");
+        }
+        resolver
+            .there
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        receive().await.unwrap();
     }
 
     #[test]

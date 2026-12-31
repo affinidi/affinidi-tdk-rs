@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.12] - 2026-12-31
+
+A limit for the number of keys a DID document lists
+
+- **Added: `Document::check_key_limits`, with the limits in `key_limits`.** A
+  verification relationship may have 64 entries, of which 8 may name a key of
+  more than 200 characters, as post-quantum keys are. An entry listed twice
+  counts twice. `verificationMethod` may have 320 methods, of which 40 with such
+  a key. The new `DocumentError::TooManyKeys` and `TooManyLongKeys` name the list
+  and its limit.
+- **Changed: the functions that look through a document's keys refuse one over a
+  limit.** `negotiate_authcrypt` and `select_anoncrypt_key` return
+  `InvalidMaterial`, the `select_*` and `recipient_*` functions `None`.
+  `crypto_posture` reads no key of such a document: the report has the new
+  `PostureGap::TooManyKeys`, and what the document declares stays its effective
+  posture, so a `pq` identity never reads as `classical`.
+- **Added: `DocumentKeys`**, a reader that decodes each key of a document once,
+  and `posture::crypto_posture_of`, which takes one.
+
 ## [0.6.11] - 2026-12-23
 
 did:peer numalgo 4: the hash segment is length-bounded before it is decoded

@@ -54,6 +54,13 @@ pub enum ATMError {
     AddressingMismatch(String),
     #[error("Verification failed: {0}")]
     VerificationFailed(String),
+    /// The message was not read yet, because something it needs is not there: a
+    /// DID document that is being looked up, or an earlier message from the same
+    /// sender. That says nothing about the message, and is no failed attempt to
+    /// read it. Leave it queued: the live stream offers it again when what it
+    /// needs is there. Transient ([`ATMError::is_transient_unpack_failure`]).
+    #[error("Not read yet: {0}")]
+    NotYet(String),
     /// The message cannot be read *yet*: a key it needs may only just have
     /// been published. The sender's DID document was fetched again a moment
     /// ago for another message, so whether it names this sender key is not
@@ -379,6 +386,7 @@ impl ATMError {
     /// - [`ATMError::TransportError`] / [`ATMError::HttpStatus`] /
     ///   [`ATMError::Disconnected`] / [`ATMError::TDKError`] — network or
     ///   resolver-cache trouble underneath.
+    /// - [`ATMError::NotYet`] — something the message needs is not there yet.
     /// - [`ATMError::KeyNotAvailable`] — a key the message needs may only just
     ///   have been published.
     /// - Everything else — envelope parse, wrong recipient, decrypt/verify
@@ -393,6 +401,7 @@ impl ATMError {
         matches!(
             self,
             ATMError::DIDError(_)
+                | ATMError::NotYet(_)
                 | ATMError::KeyNotAvailable(_)
                 | ATMError::TransportError(_)
                 | ATMError::HttpStatus(_)

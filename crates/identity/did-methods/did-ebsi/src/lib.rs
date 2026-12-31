@@ -106,6 +106,9 @@ pub const EBSI_VERSION_BYTE: u8 = 0x01;
 /// Expected length of decoded EBSI identifier (1 version + 16 random = 17 bytes).
 pub const EBSI_IDENTIFIER_LENGTH: usize = 17;
 
+/// The most characters that many bytes take in base58, and the prefix.
+const MAX_IDENTIFIER_CHARS: usize = 1 + 24;
+
 /// Validate a did:ebsi identifier string.
 ///
 /// Checks:
@@ -117,6 +120,13 @@ pub fn validate_ebsi_identifier(identifier: &str) -> Result<(), EbsiError> {
         return Err(EbsiError::InvalidDid(
             "identifier must start with 'z' (base58btc)".into(),
         ));
+    }
+
+    if identifier.len() > MAX_IDENTIFIER_CHARS {
+        return Err(EbsiError::InvalidDid(format!(
+            "identifier is {} characters, more than {MAX_IDENTIFIER_CHARS}",
+            identifier.len()
+        )));
     }
 
     let decoded = bs58::decode(&identifier[1..])
@@ -387,6 +397,17 @@ mod resolver_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_identifier_too_long_for_its_bytes_is_not_decoded() {
+        let began = std::time::Instant::now();
+        for (len, decoded) in [(24, true), (25, false), (1024 * 1024, false)] {
+            let refused = validate_ebsi_identifier(&format!("z{}", "z".repeat(len)));
+            let refused = refused.unwrap_err().to_string();
+            assert_eq!(refused.contains("must be 17 bytes"), decoded, "{refused}");
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn validate_known_ebsi_did() {

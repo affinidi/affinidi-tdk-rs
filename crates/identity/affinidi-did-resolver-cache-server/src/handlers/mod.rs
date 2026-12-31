@@ -45,6 +45,7 @@ impl ResolveError {
             ResolveError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             ResolveError::Resolver(error) => match error {
                 DIDCacheError::DIDError(_)
+                | DIDCacheError::Deactivated(_)
                 | DIDCacheError::UnsupportedMethod(_)
                 | DIDCacheError::ParsingError(_) => StatusCode::BAD_REQUEST,
                 DIDCacheError::NetworkFetch(fetch) => match fetch.status {
@@ -397,6 +398,10 @@ mod tests {
         );
         assert_eq!(
             resolver(DIDCacheError::DIDError("bad".into())),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            resolver(DIDCacheError::Deactivated("bad".into())),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(

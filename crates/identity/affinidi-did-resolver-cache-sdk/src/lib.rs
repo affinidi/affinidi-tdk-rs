@@ -412,9 +412,11 @@ pub struct DIDCacheClient {
     /// wait on the other.
     #[cfg(feature = "agent-names")]
     agent_name_inflight: Arc<single_flight::InflightMap>,
-    /// Single-flight map: concurrent cache misses for the same DID hash share
-    /// one underlying resolution — its document on success, its error on
-    /// failure. See `single_flight`.
+    /// Single-flight map: concurrent cache misses for the same DID share one
+    /// underlying resolution — its document on success, its error on failure.
+    /// See `single_flight`. By the DID URL as given, not by `cache_key`: one
+    /// did:scid with two sources is two resolutions, and neither waits for, or
+    /// fails with, the other.
     inflight: Arc<single_flight::InflightMap>,
     /// Where each did:scid SCID's log was last found and the latest version
     /// verified for it, shared with the did:scid resolver.
@@ -537,6 +539,13 @@ pub(crate) enum Origin {
     /// The cache server, after `verify_network_response`.
     #[cfg_attr(not(feature = "network"), allow(dead_code))]
     Server,
+}
+
+/// Refuse a document that lists more keys than a reader has to accept
+/// ([`Document::check_key_limits`]).
+fn check_keys(did: &str, doc: &Document) -> Result<(), DIDCacheError> {
+    doc.check_key_limits()
+        .map_err(|e| DIDCacheError::DIDError(format!("{did}: {e}")))
 }
 
 /// Whether a resolved document goes into the cache.
@@ -699,6 +708,16 @@ impl DIDCacheClient {
         &self,
         did: &str,
     ) -> Result<ResolveResponse, DIDCacheError> {
+        let response = self.resolve_held_or_new(did).await?;
+        // A resolved document was checked before it was cached. One the caller
+        // put into the cache, or loaded as an example, was not.
+        if response.cache_hit {
+            check_keys(did, &response.doc)?;
+        }
+        Ok(response)
+    }
+
+    async fn resolve_held_or_new(&self, did: &str) -> Result<ResolveResponse, DIDCacheError> {
         let (parsed_did, method, hash) = self.parse_target(did)?;
 
         #[cfg(feature = "did_example")]
@@ -741,7 +760,9 @@ impl DIDCacheClient {
     /// Unlike [`remove`](Self::remove) followed by [`resolve`](Self::resolve),
     /// the cached document stays while the resolution runs, and until it
     /// expires when the resolution fails: a caller acting on what a peer says
-    /// must not be a way to take a document away from everyone else.
+    /// must not be a way to take a document away from everyone else. Only when
+    /// the DID turns out to be deactivated ([`DIDCacheError::Deactivated`]) is
+    /// the cached document removed: its keys are not to be used any more.
     ///
     /// Nor does an older version take its place: for did:webvh and did:webs a
     /// document with a lower version than the cached one is refused with
@@ -760,7 +781,7 @@ impl DIDCacheClient {
             return self.resolve_document(did).await;
         }
         let leadership = loop {
-            match single_flight::claim(&self.inflight, hash) {
+            match single_flight::claim(&self.inflight, DIDCacheClient::hash_did(did)) {
                 single_flight::Role::Leader(leadership) => break leadership,
                 // Whether that resolution finished or was cancelled does not
                 // show, so its answer is not taken for a fresh one; its failure
@@ -803,6 +824,9 @@ impl DIDCacheClient {
                 })
             }
             Err(error) => {
+                if matches!(error, DIDCacheError::Deactivated(_)) {
+                    self.cache.remove(&hash).await;
+                }
                 leadership.fail(&error);
                 Err(error)
             }
@@ -851,6 +875,11 @@ impl DIDCacheClient {
         }
     }
 
+    /// How long the document of a DID that can change stays in the cache.
+    pub fn cache_ttl(&self) -> Duration {
+        Duration::from_secs(self.config.cache_ttl.into())
+    }
+
     /// Check `did`'s size, parse it, and give the method and cache key it
     /// resolves under.
     fn parse_target(&self, did: &str) -> Result<(DID, DIDMethod, [u64; 2]), DIDCacheError> {
@@ -897,7 +926,7 @@ impl DIDCacheClient {
         hash: [u64; 2],
     ) -> Result<ResolveResponse, DIDCacheError> {
         loop {
-            match single_flight::claim(&self.inflight, hash) {
+            match single_flight::claim(&self.inflight, DIDCacheClient::hash_did(did)) {
                 single_flight::Role::Follower(receiver) => {
                     let failure = single_flight::follow(receiver).await;
                     if let Some(doc) = self.cache.get(&hash).await {
@@ -978,19 +1007,20 @@ impl DIDCacheClient {
                 && !self.resolves_locally_in_network_mode(parsed_did)
                 && let Some(doc) = self.network_resolve(did, hash).await?
             {
+                check_keys(did, &doc)?;
                 // The version of a did:webvh answer is in `webvh_versions`.
                 return Ok((doc, Origin::Server, None));
             }
-            self.local_resolve_versioned(parsed_did)
-                .await
-                .map(|(doc, version)| (doc, Origin::Local, version))
+            let (doc, version) = self.local_resolve_versioned(parsed_did).await?;
+            check_keys(did, &doc)?;
+            Ok((doc, Origin::Local, version))
         }
 
         #[cfg(not(feature = "network"))]
         {
-            self.local_resolve_versioned(parsed_did)
-                .await
-                .map(|(doc, version)| (doc, Origin::Local, version))
+            let (doc, version) = self.local_resolve_versioned(parsed_did).await?;
+            check_keys(did, &doc)?;
+            Ok((doc, Origin::Local, version))
         }
     }
 
@@ -1074,7 +1104,14 @@ impl DIDCacheClient {
     }
 
     /// Add a DID Document to the cache manually
+    ///
+    /// One that lists more keys than [`affinidi_did_common::key_limits`] allows
+    /// is not added, as none is taken from a resolution.
     pub async fn add_did_document(&mut self, did: &str, doc: Document) {
+        if let Err(e) = check_keys(did, &doc) {
+            warn!("not cached: {e}");
+            return;
+        }
         let hash = DIDCacheClient::cache_key(did);
         debug!("DID manually cached: {}", did);
         self.keep(hash, doc, None).await;
@@ -2371,6 +2408,54 @@ mod tests {
         // Nothing to compare with: a document without a version, or none held.
         assert_eq!(client.refresh(did).await.unwrap().doc, doc(0));
         assert_eq!(client.refresh(did).await.unwrap().doc, doc(1));
+    }
+
+    /// The answer depends on the source a did:scid names.
+    struct SourceResolver;
+
+    impl AsyncResolver for SourceResolver {
+        fn name(&self) -> &str {
+            "source-test-resolver"
+        }
+        fn resolve<'a>(
+            &'a self,
+            did: &'a DID,
+        ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+            Box::pin(async move {
+                if did.to_string().ends_with("src=one.example") {
+                    std::future::pending::<()>().await;
+                }
+                Some(Ok(Document::new("did:scid:vh:1:Qm123").unwrap()))
+            })
+        }
+    }
+
+    /// A resolution through one source of a did:scid does not wait for that
+    /// through another, and both share the cached document.
+    #[tokio::test]
+    async fn each_source_of_a_did_scid_is_resolved_by_itself() {
+        let one = "did:scid:vh:1:Qm123?src=one.example";
+        let two = "did:scid:vh:1:Qm123?src=two.example";
+        let mut client = basic_local_client().await;
+        client.set_resolver(MethodName::Scid, Box::new(SourceResolver));
+        let limit = Duration::from_secs(5);
+        let other = client.clone();
+        let waiting = tokio::spawn(async move { other.refresh(one).await.is_ok() });
+        tokio::task::yield_now().await;
+        for refresh in [false, true] {
+            let resolved = async {
+                if refresh {
+                    client.refresh(two).await
+                } else {
+                    client.resolve(two).await
+                }
+            };
+            let resolved = tokio::time::timeout(limit, resolved).await;
+            assert!(!resolved.expect("in time").unwrap().cache_hit);
+        }
+        assert!(!waiting.is_finished());
+        assert!(client.resolve(one).await.unwrap().cache_hit);
+        waiting.abort();
     }
 
     /// A document derived from its DID cannot have changed.

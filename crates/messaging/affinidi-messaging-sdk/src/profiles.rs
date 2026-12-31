@@ -4,7 +4,7 @@
  * For Profile network connections:
  * 1. REST based API is stateless
  * 2. WebSockets are managed via the WS_Handler task
-*/
+ */
 
 use crate::{
     ATM,
@@ -669,6 +669,18 @@ impl ATM {
             kept.dropped(did, message_id);
         }
         verdict == Verdict::Drop
+    }
+
+    /// A frame that was handed over still packed was not looked at, because an
+    /// earlier copy of it is still being handled. If it turns out that it has
+    /// to be tried again, it is handed over once more; without this the SDK
+    /// waits for the outcome of the copy that was handed over.
+    pub fn hand_back_frame(&self, profile: &ATMProfile, message_id: &str) {
+        tracing::debug!(
+            frame = message_id,
+            "handed back; it is offered again if it has to be"
+        );
+        self.inner.kept.hand_back(&profile.inner.did, message_id);
     }
 
     /// Name the extra key ids TSP receive decrypts with for `profile`'s DID,

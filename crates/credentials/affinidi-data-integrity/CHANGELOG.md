@@ -1,5 +1,18 @@
 # Affinidi Data Integrity Changelog
 
+## [0.11.2] - 2026-12-31
+
+A maximum length for `proofValue` in base58
+
+- **Changed: a `proofValue` in base58btc may have at most 16,384 characters.** A
+  longer one is refused with `MalformedProof`, or `Conformance` from
+  `verify_conformance`. The longest signature a suite makes, SLH-DSA-SHA2-128s, is
+  about 10,730 characters. In base58flickr, base36 or base10, which no suite
+  writes, at most 1,024. The other bases, base64url among them, have no limit.
+- **Added: `document_proofs` and `MAX_DOCUMENT_PROOFS`.** The function reads the
+  `proof` member of a document, one proof or an array, and refuses an array of
+  more than 8. `verify_multi` takes any number, as before.
+
 ## [0.11.1] - 2026-12-14
 
 `DidKeyResolver` checks the did:key fragment (w3c-ccg/did-key-spec#78)

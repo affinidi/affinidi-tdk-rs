@@ -177,12 +177,13 @@ impl From<DIDCommError> for DIDAuthError {
 }
 
 impl From<DIDCacheError> for DIDAuthError {
-    /// A malformed DID or an unsupported method is
+    /// A malformed or deactivated DID or an unsupported method is
     /// [`DIDAuthError::UnresolvableDID`]; anything else from the resolver is
     /// [`DIDAuthError::DIDResolver`].
     fn from(error: DIDCacheError) -> Self {
         match error {
             DIDCacheError::DIDError(_)
+            | DIDCacheError::Deactivated(_)
             | DIDCacheError::UnsupportedMethod(_)
             | DIDCacheError::ParsingError(_) => DIDAuthError::UnresolvableDID(error.to_string()),
             _ => DIDAuthError::DIDResolver(error.to_string()),

@@ -9,7 +9,7 @@ use super::{
         CONSUMER_STALL_AFTER, ProbeStep, UnpackFailure, classify_unpack_failure, consumer_stalled,
         frame_hint, probe_step,
     },
-    resync::{Resync, STATUS_TYPE, is_resync_signal},
+    resync::{KeptRedelivery, Resync, STATUS_TYPE, is_resync_signal},
     ws_cache::MessageCache,
 };
 use crate::{ATM, SharedState, errors::ATMError, messages::kept::Verdict, profiles::ATMProfile};
@@ -54,10 +54,12 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the transport task waits for one inbound frame to unpack.
 ///
-/// The unpack runs inline on the transport task and resolves DIDs over the
-/// network. Unbounded, a hung resolver stalled the whole socket — reads, sends,
-/// the watchdog — behind one frame (R1.2). A timed-out unpack is a transient
-/// failure: the frame is left at the mediator for redelivery.
+/// The unpack runs inline on the transport task. It does not wait for the DID
+/// documents of senders ([`crate::messages::sender_documents`]), but may for
+/// our own, or for a secrets resolver. Unbounded, that would stall the whole
+/// socket — reads, sends, the watchdog — behind one frame (R1.2). A timed-out
+/// unpack is a transient failure: the frame is left at the mediator for
+/// redelivery.
 const UNPACK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long the transport task waits to pack a receive-leg probe (packing can
@@ -267,6 +269,9 @@ pub(crate) struct WebSocketTransport {
     /// Redelivery owed on the mediator's resync signal. See
     /// [`Self::redeliver_on_resync`].
     resync: Resync,
+    /// Redelivery for kept frames without a copy. See
+    /// [`Self::redeliver_ready`].
+    kept_redelivery: KeptRedelivery,
 
     /// The request for live delivery on this socket, until the mediator
     /// confirms it. See [`Self::ask_for_live_delivery_again`].
@@ -488,6 +493,7 @@ impl WebSocketTransport {
             probe: None,
             own_request_ids: VecDeque::new(),
             resync: Resync::default(),
+            kept_redelivery: KeptRedelivery::default(),
             live_request: LiveRequest::default(),
             held_since: None,
             last_take_at: None,
@@ -513,6 +519,10 @@ impl WebSocketTransport {
             let mut watchdog = new_watchdog();
 
             // Frames left at the mediator because they could not be read yet.
+            let mut documents = self.shared.kept.documents.subscribe();
+            if let Ok((did, mediator)) = self.profile.dids() {
+                self.shared.kept.set_mediator(did, mediator);
+            }
             let mut keys_loaded = self.shared.kept.subscribe(&self.profile.inner.did);
             let mut kept_check = tokio::time::interval(KEPT_CHECK_INTERVAL);
             kept_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -530,6 +540,7 @@ impl WebSocketTransport {
             let mut deferred: VecDeque<WebSocketCommands> = VecDeque::new();
 
             loop {
+                self.note_deleted();
                 let resync_at = self.resync.due_at(tokio::time::Instant::now());
                 let ask_again_at = self.live_request.due_at();
                 if self.web_socket.is_none() && self.connect_delay_timer.is_none() {
@@ -633,6 +644,15 @@ impl WebSocketTransport {
                     Some(_) = Self::conditional_refresh(ask_again_at), if self.web_socket.is_some() && !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
                         self.ask_for_live_delivery_again(&atm).await;
                     },
+                    // A document that kept frames wait for is there, or could
+                    // not be had.
+                    Ok(()) = documents.changed(), if !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
+                        if !self.offer_kept(&atm, |ws, id| ws.shared.kept.documents.due(id)).await {
+                            documents.mark_changed();
+                        }
+                        self.redeliver_ready();
+                        self.publish_kept();
+                    },
                     Ok(()) = keys_loaded.changed(), if !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
                         self.retry_kept(&atm).await;
                         self.owe_kept_redelivery();
@@ -648,6 +668,8 @@ impl WebSocketTransport {
                             kept_redelivered_at = tokio::time::Instant::now();
                             self.owe_kept_redelivery();
                         }
+                        self.redeliver_ready();
+                        self.tend_documents(&atm);
                         self.publish_kept();
                     },
                     _ = watchdog.tick(), if self.web_socket.is_some() => {
@@ -1199,17 +1221,19 @@ impl WebSocketTransport {
         // What the message counts against the cache's byte limit, should it
         // end up there: its size on the wire, as for the packed cache.
         let frame_len = message.len() as u64;
-        let unpacked = match tokio::time::timeout(UNPACK_TIMEOUT, atm.unpack(&message)).await {
-            Ok(result) => result,
-            Err(_) => Err(ATMError::TransportError(format!(
-                "unpacking the inbound frame did not complete within {UNPACK_TIMEOUT:?}"
-            ))),
-        };
+        let unpacked =
+            match tokio::time::timeout(UNPACK_TIMEOUT, atm.inner.unpack_queued(&message, None))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(ATMError::TransportError(format!(
+                    "unpacking the inbound frame did not complete within {UNPACK_TIMEOUT:?}"
+                ))),
+            };
         match unpacked {
             Ok((message, metadata)) => {
-                self.shared
-                    .kept
-                    .forget(&self.profile.inner.did, &metadata.sha256_hash);
+                let (kept, did) = (&self.shared.kept, &self.profile.inner.did);
+                kept.forget(did, &metadata.sha256_hash);
                 // The answer to our request for live delivery. The one sent on
                 // connect is handed on below, as it always was.
                 if message.typ == STATUS_TYPE
@@ -1490,7 +1514,7 @@ impl WebSocketTransport {
     /// too, into the receive health.
     fn publish_kept(&mut self) {
         let counts = self.shared.kept.counts(&self.profile.inner.did);
-        self.health.unprocessable_retained = counts.waiting;
+        self.health.unprocessable_retained = counts.waiting - counts.untried;
         self.health.unprocessable_retained_total = counts.kept_total;
         self.health.unprocessable_deleted = counts.dropped_total;
         self.publish_health();
@@ -1500,19 +1524,27 @@ impl WebSocketTransport {
     /// the copies held here: the mediator offers what it stores only when live
     /// delivery is turned on.
     ///
-    /// Bounded in time, so a slow resolver does not hold up the socket; the
-    /// copies come in no particular order, so another turn starts elsewhere.
+    /// Bounded in time, so that this does not hold up the socket.
     async fn retry_kept(&mut self, atm: &ATM) {
+        self.offer_kept(atm, |_, _| true).await;
+    }
+
+    /// Offer the kept frames that are `wanted`, by their ids, oldest first.
+    /// Whether there was the time and the room for all of them.
+    async fn offer_kept(&mut self, atm: &ATM, wanted: impl Fn(&Self, &str) -> bool) -> bool {
         let did = self.profile.inner.did.clone();
         let started = tokio::time::Instant::now();
         for copy in self.shared.kept.copies(&did) {
+            let id = sha256::digest(&copy);
+            if !wanted(self, &id) {
+                continue;
+            }
             if started.elapsed() >= KEPT_RETRY_BUDGET
                 || self.inbound_cache.is_full()
                 || self.packed_cache_is_full()
             {
-                break;
+                return false;
             }
-            let id = sha256::digest(&copy);
             // Read by a drain, or given up, since the list was made.
             if !self.shared.kept.is_kept(&did, &id) {
                 continue;
@@ -1526,6 +1558,7 @@ impl WebSocketTransport {
             }
             self.process_inbound_didcomm_message(atm, copy).await;
         }
+        true
     }
 
     /// Ask the mediator for the inbox again, when kept frames wait there that
@@ -1537,6 +1570,41 @@ impl WebSocketTransport {
         if self.may_ask_for_redelivery() && self.shared.kept.has_uncopied(&self.profile.inner.did) {
             self.resync.raise();
         }
+    }
+
+    /// Ask for the inbox again when what kept frames without a copy waited for
+    /// is there ([`KeptRedelivery`]), or when our mediator's own document is
+    /// after it was missing: messages of its may have found no room.
+    fn redeliver_ready(&mut self) {
+        let kept = &self.shared.kept;
+        let mediator = self.profile.dids().ok().map(|(_, mediator)| mediator);
+        let returned = mediator.is_some_and(|did| kept.documents.returned(did));
+        if !self.may_ask_for_redelivery() {
+            return;
+        }
+        let did = &self.profile.inner.did;
+        let now = tokio::time::Instant::now();
+        let read = kept.counts(did).read_total;
+        if returned || (kept.has_uncopied_ready(did) && self.kept_redelivery.take(now, read)) {
+            self.resync.raise();
+        }
+    }
+
+    fn note_deleted(&mut self) {
+        let deleted = self
+            .shared
+            .kept
+            .counts(&self.profile.inner.did)
+            .deleted_total;
+        self.resync
+            .note_deleted(deleted, tokio::time::Instant::now());
+    }
+
+    /// Keep the documents ready that reading should not wait for.
+    fn tend_documents(&self, atm: &ATM) {
+        let mediator = self.profile.dids().ok().map(|(_, mediator)| mediator);
+        let resolver = atm.inner.tdk_common.did_resolver();
+        self.shared.kept.documents.tend(resolver, mediator);
     }
 
     /// Whether this transport may turn live delivery off and on to have the
@@ -1723,6 +1791,7 @@ impl WebSocketTransport {
     ///
     /// The mediator's answers to both changes are consumed here.
     async fn redeliver_on_resync(&mut self, atm: &ATM) {
+        self.note_deleted();
         if !self.resync.take(tokio::time::Instant::now()) {
             return;
         }
@@ -3820,6 +3889,44 @@ mod tests {
         commands.send(WebSocketCommands::Stop).await.unwrap();
     }
 
+    /// Live delivery that a redelivery turned off, and that did not come on
+    /// again, is asked for until it is confirmed, however many redeliveries
+    /// there were.
+    #[tokio::test]
+    async fn live_delivery_lost_in_a_redelivery_is_turned_on_again() {
+        let world = resync_world(true).await;
+        let mut ws = world.transport();
+        let (client, mut frames, _server) = recording_socket().await;
+        ws.web_socket = Some(client);
+        // All that may follow each other are used up by the last.
+        let mut now = tokio::time::Instant::now() - Duration::from_secs(25);
+        ws.resync.raise();
+        while ws.resync.take(now) {
+            now += Duration::from_secs(5);
+            ws.resync.raise();
+            if ws.resync.due_at(now).is_some_and(|due| due > now) {
+                break;
+            }
+        }
+        ws.redeliver_on_resync(&world.atm).await;
+        assert_eq!(ws.health.resync_redeliveries, 0, "none is left");
+
+        ws.await_live_delivery("lost".into());
+        for _ in 0..3 {
+            assert!(ws.live_request.due_at().is_some(), "still asked for");
+            ws.ask_for_live_delivery_again(&world.atm).await;
+            let frame = frames.recv().await.unwrap();
+            let (asked, _) = world.atm.unpack(&frame).await.unwrap();
+            assert_eq!(asked.body["live_delivery"].as_bool(), Some(true));
+            if ws.live_request.asked() == 4 {
+                let on = serde_json::json!({"message_count": 1, "live_delivery": true});
+                let answer = world.status(&world.mediator, Some(&asked.id), on).await;
+                ws.process_inbound_didcomm_message(&world.atm, answer).await;
+            }
+        }
+        assert_eq!(ws.live_request.due_at(), None, "confirmed");
+    }
+
     /// The answer to the request sent on connect goes to the application, as it
     /// always did, and nothing is asked again.
     #[tokio::test]
@@ -4007,5 +4114,420 @@ mod tests {
             );
         }
         commands.send(WebSocketCommands::Stop).await.unwrap();
+    }
+
+    /// The transport with senders whose documents have to be looked up.
+    mod look_ups {
+        use super::*;
+        use crate::messages::sender_documents::tests::{
+            Answer, Hosts, MEDIATOR, Receiver, Sender, receiver,
+        };
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        /// The transport of `to`, connected to a mediator that has `queue`, the
+        /// messages not read yet, by id and oldest first.
+        struct Connected<'a> {
+            to: &'a Receiver,
+            ws: WebSocketTransport,
+            queue: Vec<(String, String)>,
+            read: Vec<String>,
+            redeliveries: usize,
+            /// How many messages those had in all.
+            offered: usize,
+            /// The application never deletes what it has read.
+            keeps: bool,
+            seconds: u32,
+            _mediator: tokio::task::JoinHandle<()>,
+        }
+
+        impl<'a> Connected<'a> {
+            async fn new(to: &'a Receiver) -> Self {
+                let (conn_state_tx, _rx) = watch::channel(ConnState::Connecting);
+                let (health_tx, _rx) = watch::channel(ReceiveHealth::default());
+                let mut ws = WebSocketTransport::new(
+                    to.profile.clone(),
+                    to.atm.inner.clone(),
+                    None,
+                    false,
+                    false,
+                    conn_state_tx,
+                    health_tx,
+                );
+                let (client, _frames, _mediator) = recording_socket().await;
+                ws.web_socket = Some(client);
+                to.atm.inner.kept.set_mediator(&to.did, MEDIATOR);
+                Self {
+                    to,
+                    ws,
+                    queue: Vec::new(),
+                    read: Vec::new(),
+                    redeliveries: 0,
+                    offered: 0,
+                    keeps: false,
+                    seconds: 0,
+                    _mediator,
+                }
+            }
+
+            /// Note what the application was given, which has it deleted.
+            fn take(&mut self) {
+                while let Some((message, _)) = self.ws.inbound_cache.next() {
+                    if !self.keeps {
+                        self.queue.retain(|(id, _)| *id != message.id);
+                        self.to.atm.inner.kept.note_deleted(&self.to.did, 1);
+                    }
+                    self.read.push(message.id);
+                }
+            }
+
+            /// A message arrives, and is offered.
+            async fn arrives(&mut self, id: &str, frame: String) {
+                self.queue.push((id.to_string(), frame.clone()));
+                self.ws
+                    .process_inbound_didcomm_message(&self.to.atm, frame)
+                    .await;
+                self.take();
+            }
+
+            /// The mediator offers all it has.
+            async fn redeliver(&mut self) {
+                for (_, frame) in self.queue.clone() {
+                    self.ws
+                        .process_inbound_didcomm_message(&self.to.atm, frame)
+                        .await;
+                    self.take();
+                }
+            }
+
+            /// What the transport does in a second.
+            async fn second(&mut self) {
+                tokio::time::sleep(SECOND).await;
+                self.seconds += 1;
+                let (to, now) = (self.to, tokio::time::Instant::now());
+                let due = |ws: &WebSocketTransport, id: &str| ws.shared.kept.documents.due(id);
+                self.ws.offer_kept(&to.atm, due).await;
+                if self.seconds.is_multiple_of(30) {
+                    self.ws.retry_kept(&to.atm).await;
+                }
+                self.ws.redeliver_ready();
+                self.ws.note_deleted();
+                if self.seconds.is_multiple_of(5) {
+                    self.ws.tend_documents(&to.atm);
+                }
+                self.take();
+                if self.ws.resync.take(now) {
+                    self.redeliveries += 1;
+                    self.offered += self.queue.len();
+                    self.redeliver().await;
+                    // The mediator had no room to queue its answer.
+                    if self.queue.len() > 8 {
+                        self.ws.resync.raise();
+                    }
+                }
+            }
+
+            fn copies(&self) -> usize {
+                self.to.atm.inner.kept.copies(&self.to.did).len()
+            }
+        }
+
+        /// After a restart with a full inbox: two hundred messages, no document
+        /// held, and copies of less than a third of them.
+        #[tokio::test(start_paused = true)]
+        async fn a_full_inbox_is_read_in_the_order_of_each_sender() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            let senders: Vec<Sender> = (0..100)
+                .map(|n| Sender::new(&format!("did:web:h{n}.d{}.example", n % 7)))
+                .collect();
+            for (n, sender) in senders.iter().enumerate() {
+                hosts.publish(sender, SECOND * (n as u32 % 4));
+            }
+            for round in 0..2 {
+                for (n, sender) in senders.iter().enumerate() {
+                    let id = format!("{n}/{round}");
+                    ws.arrives(&id, sender.didcomm(&to, &id)).await;
+                }
+            }
+            while !ws.queue.is_empty() {
+                ws.second().await;
+                assert!(ws.seconds < 90, "{} left", ws.queue.len());
+            }
+            assert_eq!(ws.read.len(), 200, "each once");
+            for n in 0..senders.len() {
+                let place = |round| {
+                    let id = format!("{n}/{round}");
+                    ws.read.iter().position(|read| *read == id)
+                };
+                assert!(place(0) < place(1), "sender {n}");
+            }
+            assert_eq!(ws.to.atm.inner.kept.counts(&to.did).kept_total, 0);
+        }
+
+        /// Messages that cannot be read do not have the inbox handed out over
+        /// and over, and one that the mediator could not push is still read.
+        #[tokio::test(start_paused = true)]
+        async fn an_inbox_that_cannot_be_read_is_asked_for_less_and_less() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            let known = Sender::new("did:web:known.example");
+            hosts.publish(&known, SECOND);
+            ws.arrives("first", known.didcomm(&to, "first")).await;
+            for n in 0..120 {
+                let sender = Sender::new(&format!("did:web:host.d{n}.example"));
+                hosts.answer(&sender.did, SECOND, Answer::Failure);
+                let id = format!("unreadable {n}");
+                ws.arrives(&id, sender.didcomm(&to, &id)).await;
+            }
+            // The first push that found no room.
+            ws.ws.resync.raise();
+            let mut each = Vec::new();
+            for _ in 0..10 {
+                let before = ws.offered;
+                for _ in 0..60 {
+                    ws.second().await;
+                }
+                each.push(ws.offered - before);
+            }
+            assert_eq!(ws.read, ["first"]);
+            assert!(each[0] <= 5 * 121, "{each:?}");
+            assert!(each[1..].iter().all(|n| *n <= 120), "{each:?}");
+
+            // Nor does one wait long whose document has to be looked up, though
+            // there is room for no more copies, and none in the resolver's cache:
+            // it is offered twice, each time after a minute at most.
+            let new = Sender::new("did:web:new.example");
+            hosts.publish(&new, Duration::ZERO);
+            for (sender, longest) in [(&known, 61), (&new, 122)] {
+                let frame = sender.didcomm(&to, &sender.did);
+                ws.queue.push((sender.did.clone(), frame));
+                ws.ws.resync.raise();
+                let asked = ws.seconds;
+                while !ws.read.contains(&sender.did) {
+                    ws.second().await;
+                    to.atm
+                        .inner
+                        .tdk_common
+                        .did_resolver()
+                        .remove(&new.did)
+                        .await;
+                    let waited = ws.seconds - asked;
+                    assert!(waited <= longest, "{} waits {waited} s", sender.did);
+                }
+            }
+        }
+
+        /// Nor do messages that can be read and are never deleted.
+        #[tokio::test(start_paused = true)]
+        async fn an_inbox_that_is_never_deleted_is_asked_for_less_and_less() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            ws.keeps = true;
+            let sender = Sender::new("did:web:sender.example");
+            hosts.publish(&sender, SECOND);
+            for n in 0..20 {
+                let id = n.to_string();
+                ws.arrives(&id, sender.didcomm(&to, &id)).await;
+            }
+            ws.ws.resync.raise();
+            let mut each = Vec::new();
+            for _ in 0..6 {
+                let before = ws.redeliveries;
+                for _ in 0..60 {
+                    ws.second().await;
+                }
+                each.push(ws.redeliveries - before);
+            }
+            assert!(ws.read.len() >= 5 * 20, "they were read again and again");
+            assert!(each[0] <= 5, "{each:?}");
+            assert!(each[1..].iter().all(|n| *n <= 1), "{each:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_burst_during_the_first_look_up_arrives_in_order() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            let sender = Sender::new("did:web:sender.example");
+            hosts.publish(&sender, SECOND);
+            let ids: Vec<String> = (0..30).map(|n| n.to_string()).collect();
+            for (n, id) in ids.iter().enumerate() {
+                ws.arrives(id, sender.didcomm(&to, id)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if n % 20 == 0 {
+                    ws.second().await;
+                }
+            }
+            ws.second().await;
+            assert_eq!(ws.read, ids);
+        }
+
+        /// An anonymous message, `anoncrypt(sign(..))`, whose encryption header
+        /// carries a `skid`, which that kind has no use for.
+        fn anonymous(to: &Receiver, signer: &Sender, skid: &str) -> String {
+            use affinidi_crypto::jose::{
+                aes_kw, content_encryption, ecdh, key_agreement::EphemeralKeyPair,
+            };
+            use affinidi_messaging_didcomm::jws::sign::{JwsSigner, sign_multi};
+            use base64::prelude::*;
+            let encode = |bytes: &[u8]| BASE64_URL_SAFE_NO_PAD.encode(bytes);
+            let payload = serde_json::json!({
+                "id": "anonymous", "type": "example/v1", "from": signer.did, "body": {}
+            });
+            let kid = format!("{}#ed", signer.did);
+            let private = signer.ed.get_private_bytes().try_into().unwrap();
+            let signature = JwsSigner::Ed25519 {
+                kid: &kid,
+                private: &private,
+            };
+            let signed = sign_multi(payload.to_string().as_bytes(), &[signature]).unwrap();
+            let to_public = to.public();
+            let ephemeral = EphemeralKeyPair::generate(to_public.curve());
+            let apv = b"recipient";
+            let protected = encode(
+                serde_json::json!({
+                    "alg": "ECDH-ES+A256KW", "enc": "A256CBC-HS512", "skid": skid,
+                    "apv": encode(apv), "epk": ephemeral.public.to_jwk(),
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            let cek = content_encryption::generate_cek();
+            let iv = content_encryption::generate_iv();
+            let aad = protected.as_bytes();
+            let (ciphertext, tag) =
+                content_encryption::encrypt(signed.as_bytes(), &cek, &iv, aad).unwrap();
+            let kek = ecdh::derive_sender_key(&ephemeral, &to_public, &[], apv).unwrap();
+            serde_json::json!({
+                "protected": protected,
+                "recipients": [{
+                    "header": { "kid": to.x.id },
+                    "encrypted_key": encode(&aes_kw::wrap(&kek, cek.as_slice()).unwrap()),
+                }],
+                "iv": encode(&iv), "ciphertext": encode(&ciphertext), "tag": encode(&tag),
+            })
+            .to_string()
+        }
+
+        /// The order goes by the documents reading needs, not by names nothing
+        /// vouches for.
+        #[tokio::test(start_paused = true)]
+        async fn only_the_documents_reading_needs_are_looked_up_and_waited_for() {
+            use affinidi_messaging_didcomm::jws::sign::{JwsSigner, sign_multi};
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            let absent = Sender::new("did:web:absent.example");
+            let friend = Sender::new("did:web:friend.org");
+            hosts.publish(&friend, SECOND);
+            let named = format!("{}#x", friend.did);
+            ws.arrives("a", anonymous(&to, &absent, &named)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(hosts.asked_for(&absent.did).len(), 1, "it opened");
+
+            // The same with a `kid` outside what is signed.
+            let kid = format!("{}#ed", absent.did);
+            let private = [9; 32];
+            let signature = JwsSigner::Ed25519 {
+                kid: &kid,
+                private: &private,
+            };
+            let signed = sign_multi(b"{}", &[signature]).unwrap();
+            let mut signed: serde_json::Value = serde_json::from_str(&signed).unwrap();
+            signed["signatures"][0]["header"] = serde_json::json!({ "kid": named });
+            ws.arrives("b", signed.to_string()).await;
+            assert!(hosts.asked_for(&friend.did).is_empty());
+
+            ws.arrives("c", friend.didcomm(&to, "c")).await;
+            ws.second().await;
+            ws.second().await;
+            assert_eq!(ws.read, ["c"]);
+        }
+
+        /// The mediator's messages to this connection are not stored, so they
+        /// are held even when others have taken all the room for copies.
+        #[tokio::test(start_paused = true)]
+        async fn our_mediators_messages_have_room_of_their_own() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            to.atm
+                .get_tdk()
+                .did_resolver()
+                .clone()
+                .remove(MEDIATOR)
+                .await;
+            for n in 0..80 {
+                let sender = Sender::new(&format!("did:web:h{n}.example"));
+                ws.arrives("absent", sender.didcomm(&to, "absent")).await;
+            }
+            let copies = ws.copies();
+            assert!(copies < 80);
+            let mediator = Sender::new(MEDIATOR);
+            hosts.publish(&mediator, 3 * SECOND);
+            for id in ["1", "2", "3"] {
+                ws.arrives(id, mediator.didcomm(&to, id)).await;
+            }
+            assert_eq!(ws.copies(), copies + 3);
+            for _ in 0..12 {
+                ws.second().await;
+            }
+            assert_eq!(ws.read, ["1", "2", "3"]);
+            assert_eq!(ws.redeliveries, 1, "one may have found no room");
+        }
+
+        /// Messages whose documents do not come do not make the
+        /// transport ask for the inbox again and again.
+        #[tokio::test(start_paused = true)]
+        async fn documents_that_do_not_come_cause_no_redelivery() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            for n in 0..200 {
+                let sender = Sender::new(&format!("did:web:h{n}.d{n}.example"));
+                ws.arrives("absent", sender.didcomm(&to, "absent")).await;
+            }
+            for _ in 0..600 {
+                ws.second().await;
+            }
+            assert_eq!(ws.redeliveries, 0);
+            assert_eq!(ws.queue.len(), 200, "none given up");
+        }
+
+        /// A sender verified before goes ahead of those that are not, also when
+        /// its document has expired.
+        #[tokio::test(start_paused = true)]
+        async fn a_known_sender_is_read_while_all_places_are_taken() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let mut ws = Connected::new(&to).await;
+            let known = Sender::new("did:web:known.org");
+            hosts.publish(&known, SECOND);
+            ws.arrives("1", known.didcomm(&to, "1")).await;
+            ws.second().await;
+            ws.second().await;
+            assert_eq!(ws.read, ["1"]);
+            to.atm
+                .get_tdk()
+                .did_resolver()
+                .clone()
+                .remove(&known.did)
+                .await;
+            tokio::time::sleep(61 * SECOND).await;
+            for n in 0..200 {
+                let sender = Sender::new(&format!("did:web:h{n}.d{n}.example"));
+                hosts.answer(&sender.did, Duration::ZERO, Answer::None);
+                ws.arrives("absent", sender.didcomm(&to, "absent")).await;
+            }
+            ws.arrives("2", known.didcomm(&to, "2")).await;
+            for _ in 0..23 {
+                ws.second().await;
+            }
+            assert_eq!(ws.read, ["1", "2"]);
+        }
     }
 }

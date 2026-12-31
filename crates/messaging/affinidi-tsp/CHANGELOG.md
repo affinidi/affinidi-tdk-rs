@@ -1,5 +1,17 @@
 # Affinidi TSP Changelog
 
+## [0.7.8] - 2026-12-31
+
+A resolver can look key state up in the background
+
+- **Added:** `AsyncVidResolver::ready_to_refresh`, asked before a refresh of a VID is begun. A resolver
+  that looks key state up by itself answers with an error until it has it, which ends the receive
+  without counting as a failed refresh. By default a refresh can always be asked for.
+- **Added:** `vid::extract_vid`, the keys and endpoints of a DID document the caller already holds.
+- **Changed:** a DID document that lists more than 64 keys in one verification relationship, or more
+  than 8 of over 200 characters, is refused (`affinidi_did_common::key_limits`). The error names the
+  limit.
+
 ## [0.7.7] - 2026-12-22
 
 Read a TSP relay published under the `tsp` service spelling, as published, apart from `TSPTransport` (draft VTI-LNK-153)

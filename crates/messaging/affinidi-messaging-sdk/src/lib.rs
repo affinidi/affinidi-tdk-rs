@@ -277,11 +277,8 @@ pub(crate) struct SharedState {
     pub(crate) mediator_speaks: std::sync::Mutex<
         std::collections::HashMap<String, protocols::trust_task_versions::MediatorSpeaks>,
     >,
-    /// The sender documents fetched again for messages that did not check
-    /// out against the cached copy.
-    pub(crate) sender_refreshes: messages::sender_refresh::SenderRefreshes,
-    /// The same for our own documents, fetched to tell a key this process has
-    /// not loaded yet from one that is nobody's.
+    /// Our own documents fetched again, to tell a key this process has not
+    /// loaded yet from one that is nobody's.
     pub(crate) own_refreshes: messages::sender_refresh::SenderRefreshes,
     /// Inbound frames that cannot be read yet, left at the mediator.
     pub(crate) kept: messages::kept::KeptFrames,
@@ -392,7 +389,6 @@ impl ATM {
             deletion_handler_recv_stream: Mutex::new(sdk_deletion_rx),
             deletion_shutdown: CancellationToken::new(),
             mediator_speaks: std::sync::Mutex::new(std::collections::HashMap::new()),
-            sender_refreshes: Default::default(),
             own_refreshes: Default::default(),
             kept: Default::default(),
             #[cfg(feature = "tsp")]

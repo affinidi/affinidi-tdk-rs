@@ -570,6 +570,7 @@ impl Listener {
 
         let Some(claim) = self.in_flight.claim(&frame.ack_id()) else {
             debug!(profile = %profile.inner.alias, "Message already being handled; skipped");
+            atm.hand_back_frame(profile, &frame.ack_id());
             return Ok(());
         };
 
@@ -870,9 +871,10 @@ impl Listener {
         order: Option<OrderSlot>,
         sign_messages: bool,
     ) -> bool {
-        let inbound = match atm.tsp().unpack_message(profile, qb2).await {
+        let inbound = match atm.tsp().unpack_queued_message(profile, qb2).await {
             Ok(v) => v,
-            // A failure that may clear — the sender's DID did not resolve,
+            // A failure that may clear — the sender's DID document is still
+            // being looked up (which holds no handler place), did not resolve,
             // its key state is not confirmed after a silence (Rev 3 §7.4.2)
             // because a refresh failed, or the key of ours it is sealed to is
             // not loaded yet. The frame may well be valid, so it is not acked:
@@ -941,8 +943,15 @@ impl Listener {
                 // digest carried here.
                 let recorded = atm
                     .tsp()
-                    .record_incoming_control(profile, &sender, &control)
+                    .record_queued_control(profile, &sender, &control, qb2)
                     .await;
+                // The VID it introduces is not resolved yet, or the store did
+                // not answer.
+                if let Err(e) = &recorded
+                    && e.is_transient_unpack_failure()
+                {
+                    return atm.give_up_on_frame(profile, message_id, packed, e);
+                }
                 // Recorded (or refused): the sender's next frame may go ahead.
                 drop(order);
                 match recorded {
@@ -1999,6 +2008,229 @@ mod multiplexed_path_tests {
         Listener::spawn_then_ack(&mut tasks, permit, claim, ack_on(), async { true });
         join(&mut tasks).await;
         assert!(l.in_flight.is_recent(&id), "acked once handled");
+    }
+
+    /// The did:web hosts of these tests, which answer after a second.
+    struct SlowHosts(std::collections::HashMap<String, serde_json::Value>);
+
+    impl affinidi_did_resolver_cache_sdk::AsyncResolver for SlowHosts {
+        fn name(&self) -> &str {
+            "SlowHosts"
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            did: &'a affinidi_did_common::DID,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = affinidi_did_resolver_cache_sdk::Resolution> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let doc = self.0[&did.to_string()].clone();
+                Some(Ok(serde_json::from_value(doc).unwrap()))
+            })
+        }
+    }
+
+    /// Counts what reaches the application.
+    #[derive(Default)]
+    struct Seen {
+        payloads: AtomicUsize,
+        controls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TspHandler for Seen {
+        async fn handle(
+            &self,
+            _ctx: HandlerContext,
+            _payload: Vec<u8>,
+            _sender_vid: String,
+        ) -> Result<Option<TspResponse>, DIDCommServiceError> {
+            self.payloads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        async fn handle_control(
+            &self,
+            _ctx: HandlerContext,
+            _control: affinidi_tsp::message::control::ControlMessage,
+            _sender_vid: String,
+            _thread_digest: [u8; 32],
+        ) {
+            self.controls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// While a sender's document, or that of a VID it introduces, is looked up,
+    /// its frames are neither acked nor hold a handler place, and they are
+    /// handled when it is there.
+    #[tokio::test(start_paused = true)]
+    async fn frames_are_left_while_a_document_is_looked_up() {
+        use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+        use affinidi_did_resolver_cache_sdk::{
+            DIDCacheClient, MethodName, config::DIDCacheConfigBuilder,
+        };
+        use affinidi_secrets_resolver::{SecretsResolver, secrets::Secret};
+        use affinidi_tsp::{MessageType, message::control::ControlMessage, message::direct};
+
+        let pair = || {
+            let x = Secret::generate_x25519(None, None).unwrap();
+            (Secret::generate_ed25519(None, None), x)
+        };
+        let (mut my_ed, mut my_x) = pair();
+        let public = |key: &Secret| key.get_public_keymultibase().unwrap();
+        let keys = [
+            PeerCreateKey::from_multibase(PeerKeyPurpose::Verification, public(&my_ed)),
+            PeerCreateKey::from_multibase(PeerKeyPurpose::Encryption, public(&my_x)),
+        ];
+        let me = DID::generate_peer(&keys, None).unwrap().0.to_string();
+        my_ed.id = format!("{me}#key-1");
+        my_x.id = format!("{me}#key-2");
+        let my_public = my_x.get_public_bytes().try_into().unwrap();
+
+        let (sender, introduced) = ("did:web:sender.example", "did:web:introduced.example");
+        let ((ed, x), (new_ed, new_x)) = (pair(), pair());
+        let document = |did: &str, ed: &Secret, x: &Secret| {
+            let method = |name: &str, key: &Secret| {
+                json!({
+                    "id": format!("{did}#{name}"), "type": "Multikey", "controller": did,
+                    "publicKeyMultibase": public(key),
+                })
+            };
+            json!({
+                "id": did,
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "verificationMethod": [method("ed", ed), method("x", x)],
+                "authentication": [format!("{did}#ed")],
+                "keyAgreement": [format!("{did}#x")],
+            })
+        };
+        let mediator = "did:web:mediator.example";
+        let endpoints = json!({
+            "id": mediator,
+            "service": [{
+                "id": format!("{mediator}#didcomm"), "type": "DIDCommMessaging",
+                "serviceEndpoint": [{ "uri": "https://mediator.example" }],
+            }],
+        });
+        let hosts = [
+            (mediator.to_string(), endpoints),
+            (sender.to_string(), document(sender, &ed, &x)),
+            (
+                introduced.to_string(),
+                document(introduced, &new_ed, &new_x),
+            ),
+        ];
+        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        resolver.set_resolver(MethodName::Web, Box::new(SlowHosts(hosts.into())));
+        let config = affinidi_tdk_common::config::TDKConfig::builder()
+            .with_load_environment(false)
+            .with_did_resolver(resolver)
+            .build()
+            .unwrap();
+        let tdk = Arc::new(TDKSharedState::new(config).await.unwrap());
+        tdk.secrets_resolver().insert(my_ed).await;
+        tdk.secrets_resolver().insert(my_x).await;
+        let config = affinidi_messaging_sdk::config::ATMConfig::builder().build();
+        let atm = ATM::new(config.unwrap(), tdk).await.unwrap();
+
+        let mut l = listener(Arc::new(Gate::default()), Duration::from_secs(5)).await;
+        let profile = ATMProfile::new(&atm, None, me.clone(), Some(mediator.into()))
+            .await
+            .unwrap();
+        let seen = Arc::new(Seen::default());
+        l.tsp_handler = Some(seen.clone());
+        l.profile = Some(Arc::new(profile));
+        l.atm = Some(atm.clone());
+
+        let key = |key: &Secret| key.get_private_bytes().try_into().unwrap();
+        let pack = |kind, payload: &[u8]| {
+            direct::pack(payload, kind, sender, &me, &key(&ed), &my_public).unwrap()
+        };
+        let referral = direct::pack_referral_invite(
+            &ControlMessage::invite_referral(introduced),
+            sender,
+            &me,
+            &key(&ed),
+            &key(&new_ed),
+            &my_public,
+        );
+        let frames = [
+            pack(MessageType::Control, &ControlMessage::invite().encode()),
+            pack(MessageType::Direct, b"hello"),
+            referral.unwrap(),
+        ]
+        .map(|packed| InboundFrame::Tsp(Box::new(atm.tsp().encode(&packed.bytes))));
+
+        let offer = async |frame: &InboundFrame| {
+            let InboundFrame::Tsp(packed) = frame else {
+                unreachable!()
+            };
+            let mut tasks = JoinSet::new();
+            let permit = l.acquire_permit().await.unwrap();
+            let copy = InboundFrame::Tsp(packed.clone());
+            l.route_frame(copy, permit, &mut tasks).await.unwrap();
+            join(&mut tasks).await;
+            l.in_flight.is_recent(&frame.ack_id())
+        };
+        let began = tokio::time::Instant::now();
+        for frame in &frames {
+            assert!(!offer(frame).await, "left");
+        }
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!offer(&frames[1]).await, "the invite before it is not read");
+        assert!(offer(&frames[0]).await && offer(&frames[1]).await);
+        assert!(
+            !offer(&frames[2]).await,
+            "who is introduced is not known yet"
+        );
+        assert_eq!(seen.controls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.payloads.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(offer(&frames[2]).await);
+        assert_eq!(seen.controls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A copy that comes while an earlier one is still being handled goes back
+    /// to the SDK, which would otherwise not offer it again.
+    #[tokio::test]
+    async fn a_copy_that_is_skipped_is_handed_back() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(line);
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let l = listener(Arc::new(Gate::default()), Duration::from_secs(5)).await;
+        let log = Log::default();
+        let writer = log.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let frame = InboundFrame::Tsp(Box::new(tsp_frame(&l, 9)));
+        let id = frame.ack_id();
+        let _handling = l.in_flight.claim(&id).unwrap();
+        let permit = l.acquire_permit().await.unwrap();
+        l.route_frame(frame, permit, &mut JoinSet::new())
+            .await
+            .unwrap();
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let handed_back = |line: &str| line.contains(&id) && line.contains("handed back");
+        assert!(log.lines().any(handed_back), "{log}");
     }
 
     /// A TSP frame the live stream dispatched is skipped by the offline drain,

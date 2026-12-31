@@ -241,6 +241,8 @@ struct ServiceInner {
     redeliveries: Mutex<HashMap<InboxKey, u32>>,
     /// Rate limit for the warning logged when the inbox refuses a record.
     refusal_log: Mutex<RateLimitedLog>,
+    /// The same for messages dropped because a name in them is too long.
+    dropped_log: Mutex<RateLimitedLog>,
     receipt_packer: Option<Arc<dyn ReceiptPacker>>,
     /// Decides which senders are sent the receipts they ask for, and charges
     /// the work to their bound ([`MessagingService::with_receipt_policy`]);
@@ -644,6 +646,53 @@ struct RateLimitedLog {
 /// See [`RateLimitedLog`].
 const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
+impl RateLimitedLog {
+    /// How many lines were left out since the last one, or `None` when this
+    /// one is left out as well.
+    fn due(&mut self) -> Option<u64> {
+        let now = tokio::time::Instant::now();
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < REFUSAL_LOG_INTERVAL)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+/// The longest message id and thread id that are taken, in bytes. A Trust Task
+/// document id has at most 256 bytes and a delivery id 256 characters.
+const MAX_ID_BYTES: usize = 1024;
+
+/// The longest sender and recipient that are taken, in bytes: the longest DID
+/// the Trust Task specifications admit.
+const MAX_PARTY_BYTES: usize = 8192;
+
+/// Which name in `item` is longer than this service keeps, and its length. The
+/// sender chooses all of them, and they are kept long after the payload.
+fn too_long(item: &Inbound) -> Option<(&'static str, usize)> {
+    let message = &item.message;
+    [
+        ("message id", message.id.len(), MAX_ID_BYTES),
+        (
+            "thread id",
+            item.thread_id.as_ref().map_or(0, String::len),
+            MAX_ID_BYTES,
+        ),
+        (
+            "sender",
+            message.sender.as_ref().map_or(0, String::len),
+            MAX_PARTY_BYTES,
+        ),
+        ("recipient", message.recipient.len(), MAX_PARTY_BYTES),
+    ]
+    .into_iter()
+    .find_map(|(name, len, max)| (len > max).then_some((name, len)))
+}
+
 /// How many times `redeliver_pending` hands one record over in a process
 /// before it stops trying and says so.
 const MAX_REDELIVERIES: u32 = 3;
@@ -662,23 +711,37 @@ impl ServiceInner {
             .refusal_log
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = tokio::time::Instant::now();
-        if log
-            .last
-            .is_some_and(|last| now.duration_since(last) < REFUSAL_LOG_INTERVAL)
-        {
-            log.suppressed += 1;
+        let Some(suppressed) = log.due() else {
             return;
-        }
+        };
         tracing::warn!(
             sender = %key.sender,
             reason = why,
-            suppressed = log.suppressed,
+            suppressed,
             "inbox refused an inbound message; leaving it unacked at the mediator \
              (backpressure). Further refusals are logged once a minute"
         );
-        log.last = Some(now);
-        log.suppressed = 0;
+    }
+
+    /// Log a message dropped by [`too_long`], at most once per
+    /// [`REFUSAL_LOG_INTERVAL`]. Names the transport's own handle, never the
+    /// text that is too long.
+    fn log_dropped(&self, transport: &str, ack: &InboundAck, name: &str, bytes: usize) {
+        let mut log = self
+            .dropped_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(suppressed) = log.due() {
+            tracing::warn!(
+                transport,
+                frame = %ack.0,
+                name,
+                bytes,
+                suppressed,
+                "dropping an inbound message: a name in it is too long. Further ones are logged \
+                 once a minute"
+            );
+        }
     }
 
     fn classifier(&self) -> Option<Arc<dyn SenderClassifier>> {
@@ -926,6 +989,7 @@ impl MessagingService {
             inbox_retention: RwLock::new(InboxRetention::default()),
             redeliveries: Mutex::new(HashMap::new()),
             refusal_log: Mutex::new(RateLimitedLog::default()),
+            dropped_log: Mutex::new(RateLimitedLog::default()),
             receipt_packer,
             receipt_policy: RwLock::new(None),
             reach: Arc::new(ReceiptReach::new()),
@@ -1212,6 +1276,9 @@ impl MessagingService {
     /// message in the same thread from any other sender, or from no
     /// authenticated sender, is not this request's reply: it is routed to
     /// [`subscribe`](Self::subscribe) and the request keeps waiting.
+    ///
+    /// Keep `correlation_thid` within 1,024 bytes: a message with a longer
+    /// thread id is dropped, the reply among them, so the request times out.
     pub async fn request(
         &self,
         to: &str,
@@ -1765,6 +1832,13 @@ impl MessageTransport for PrimaryTransport {
 async fn run_dispatcher(inner: Arc<ServiceInner>, mut rx: mpsc::Receiver<(TransportId, Inbound)>) {
     while let Some((src_id, item)) = rx.recv().await {
         let ack = item.ack.clone();
+        // Before anything of the message is kept or logged. It would be as long
+        // on every redelivery, so it is acked.
+        if let Some((name, bytes)) = too_long(&item) {
+            inner.log_dropped(&src_id, &ack, name, bytes);
+            ack_via_source(&inner, &src_id, ack).await;
+            continue;
+        }
         // Kept for the no-consumer diagnostic below: `item` is moved into the
         // routing arms, and a warning that cannot name the message is one an
         // operator cannot act on.
@@ -2878,6 +2952,60 @@ mod tests {
             thid.map(str::to_string),
             InboundAck(ack.to_string()),
         )
+    }
+
+    /// A message whose id, thread id, sender or recipient is too long is acked
+    /// and dropped: not delivered, not recorded, no receipt. At the limit it is
+    /// a message like any other.
+    #[tokio::test]
+    async fn a_message_with_a_name_that_is_too_long_is_acked_and_dropped() {
+        let long = |bytes: usize| "a".repeat(bytes);
+        for (which, max) in [
+            ("id", MAX_ID_BYTES),
+            ("thread", MAX_ID_BYTES),
+            ("sender", MAX_PARTY_BYTES),
+            ("recipient", MAX_PARTY_BYTES),
+        ] {
+            for bytes in [max, max + 1] {
+                let h = mock();
+                let inbox = Arc::new(InMemoryInboxStore::new());
+                let svc = receipting(
+                    h.transport.clone(),
+                    Arc::new(InMemoryOutboxStore::new()),
+                    MockPacker::new(),
+                )
+                .with_inbox(inbox.clone());
+                let mut stream = svc.subscribe();
+
+                let mut item = inbound("m1", None, "long").with_delivery_id("d1");
+                match which {
+                    "id" => item.message.id = long(bytes),
+                    "thread" => item.thread_id = Some(long(bytes)),
+                    "sender" => item.message.sender = Some(long(bytes)),
+                    _ => item.message.recipient = long(bytes),
+                }
+                h.inbound_tx.send(item).unwrap();
+                h.inbound_tx.send(inbound("m2", None, "next")).unwrap();
+
+                let taken = bytes == max;
+                if taken {
+                    stream.next().await.unwrap();
+                }
+                assert_eq!(stream.next().await.unwrap().message.id, "m2", "{which}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    h.transport.acked.lock().unwrap().as_slice(),
+                    &["long", "next"],
+                    "{which} of {bytes} bytes"
+                );
+                assert_eq!(inbox.len(), 1 + usize::from(taken), "{which}");
+                assert_eq!(
+                    h.transport.sent.lock().unwrap().len(),
+                    usize::from(taken),
+                    "receipts for a {which} of {bytes} bytes"
+                );
+            }
+        }
     }
 
     #[tokio::test]

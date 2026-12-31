@@ -279,7 +279,7 @@ impl EventOpener for AtmOpener {
         let unpacked = self
             .atm
             .tsp()
-            .receive_verified(&self.principal, qb2)
+            .receive_for_application(&self.principal, qb2)
             .await?
             .unpacked;
         if unpacked.message_type != affinidi_tsp::MessageType::Direct || unpacked.control.is_some()

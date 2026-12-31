@@ -26,11 +26,13 @@
 //! library's existing "register, then resolve" model.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use affinidi_did_common::Document;
+use affinidi_did_common::key_limits::{DecodedKey, DocumentKeys};
 use affinidi_did_common::verification_method::VerificationRelationship;
-use affinidi_did_common::{Document, DocumentExt};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_encoding::{ED25519_PUB, X25519_PUB};
 #[cfg(feature = "pq")]
@@ -92,14 +94,17 @@ pub enum EncryptionKeyType {
 /// one ciphertext code). So a VID publishing exactly one type says which KEM
 /// protected a message sealed to it, which an observer such as a mediator
 /// can report without holding any key.
+///
+/// Empty for a document that lists more keys than
+/// [`key_limits`](affinidi_did_common::key_limits) allows: nothing is sealed to
+/// one ([`tsp_encryption_key`]).
 pub fn encryption_key_types(doc: &Document) -> Vec<EncryptionKeyType> {
     let mut types = Vec::new();
-    for (codec, bytes) in doc
-        .key_agreement
-        .iter()
-        .filter_map(|rel| verification_key(doc, rel))
-    {
-        let found = match (codec, bytes.len()) {
+    let Ok(keys) = DocumentKeys::new(doc) else {
+        return types;
+    };
+    for (_, key) in keys.listed(&doc.key_agreement) {
+        let found = match (key.0, key.1.len()) {
             (X25519_PUB, 32) => EncryptionKeyType::X25519,
             (MLKEM768_X25519_PUB, MLKEM768_X25519_PUB_LEN) => EncryptionKeyType::MlKem768X25519,
             _ => continue,
@@ -164,30 +169,39 @@ pub fn tsp_encryption_key(
     doc: &Document,
     require_pq: bool,
 ) -> Result<Option<PublishedEncryptionKey>, TspError> {
+    encryption_key(&document_keys(doc.id.as_str(), doc)?, require_pq)
+}
+
+/// A reader of `doc`'s keys, or an error where it lists more than
+/// [`key_limits`](affinidi_did_common::key_limits) allows.
+fn document_keys<'a>(did: &str, doc: &'a Document) -> Result<DocumentKeys<'a>, TspError> {
+    DocumentKeys::new(doc).map_err(|e| TspError::DidResolution(format!("{did}: {e}")))
+}
+
+fn encryption_key(
+    keys: &DocumentKeys<'_>,
+    require_pq: bool,
+) -> Result<Option<PublishedEncryptionKey>, TspError> {
+    let doc = keys.document();
     // The first Multikey whose key type could not be read. A method in another
     // form (a JWK of a type not handled here, `publicKeyBase58`) cannot be an
     // `MLKEM768-X25519` key, and is skipped.
     #[cfg(feature = "pq")]
     let mut undecodable: Option<String> = None;
-    let listed: Vec<(String, u64, Vec<u8>)> = doc
+    let listed: Vec<(&str, Rc<DecodedKey>)> = doc
         .key_agreement
         .iter()
         .filter_map(|rel| {
-            let vm = match rel {
-                VerificationRelationship::VerificationMethod(vm) => vm.as_ref(),
-                VerificationRelationship::Reference(id) => doc.get_verification_method(id)?,
-                _ => return None,
-            };
-            match vm.decode_public_key() {
-                Ok((codec, bytes)) => Some((vm.id.to_string(), codec, bytes)),
-                Err(_) => {
-                    #[cfg(feature = "pq")]
-                    if undecodable.is_none() && vm.property_set.contains_key("publicKeyMultibase") {
-                        undecodable = Some(vm.id.to_string());
-                    }
-                    None
-                }
+            let vm = keys.method(rel)?;
+            let key = keys.key(vm);
+            #[cfg(feature = "pq")]
+            if key.is_none()
+                && undecodable.is_none()
+                && vm.property_set.contains_key("publicKeyMultibase")
+            {
+                undecodable = Some(vm.id.to_string());
             }
+            Some((vm.id.as_str(), key?))
         })
         .collect();
 
@@ -207,12 +221,13 @@ pub fn tsp_encryption_key(
         } else {
             name.to_string()
         };
-        let Some((id, codec, bytes)) = listed.iter().find(|(id, ..)| *id == wanted) else {
+        let Some((id, key)) = listed.iter().find(|(id, _)| *id == wanted) else {
             return Err(TspError::DidResolution(format!(
                 "{}: the TSP service names encryption key {name}, which is not under keyAgreement",
                 doc.id
             )));
         };
+        let (codec, bytes) = key.as_ref();
         return match *codec {
             X25519_PUB if require_pq => Err(TspError::PqRequired(format!(
                 "{}: the TSP service names X25519 key {name}, and a post-quantum key is required",
@@ -228,8 +243,8 @@ pub fn tsp_encryption_key(
     }
 
     #[cfg(feature = "pq")]
-    if let Some((id, _, bytes)) = listed.iter().find(|(_, c, _)| *c == MLKEM768_X25519_PUB) {
-        return hybrid_key(&doc.id, id, bytes).map(Some);
+    if let Some((id, key)) = listed.iter().find(|(_, key)| key.0 == MLKEM768_X25519_PUB) {
+        return hybrid_key(&doc.id, id, &key.1).map(Some);
     }
     #[cfg(feature = "pq")]
     if let Some(id) = undecodable {
@@ -246,8 +261,8 @@ pub fn tsp_encryption_key(
     }
     listed
         .iter()
-        .find(|(_, c, _)| *c == X25519_PUB)
-        .map(|(id, _, bytes)| x25519_key(&doc.id, id, bytes))
+        .find(|(_, key)| key.0 == X25519_PUB)
+        .map(|(id, key)| x25519_key(&doc.id, id, &key.1))
         .transpose()
 }
 
@@ -454,16 +469,19 @@ impl VidKeys {
 /// key is not an error. A malformed post-quantum key still is: an ML-DSA-65
 /// key of the wrong length, or a hybrid encryption key that fails its checks
 /// (`keys/_shared/0.5` §10.2), since resolving either as absent would hide a
-/// document that claims a post-quantum key it does not hold.
+/// document that claims a post-quantum key it does not hold. So is a document
+/// that lists more keys than [`key_limits`](affinidi_did_common::key_limits)
+/// allows.
 pub fn vid_keys(did: &str, doc: &Document) -> Result<VidKeys, TspError> {
     let services = tsp_endpoints(doc);
+    let keys = document_keys(did, doc)?;
     Ok(VidKeys {
         id: did.to_string(),
-        ed25519: first_public_key(doc, &doc.authentication, ED25519_PUB),
+        ed25519: first_public_key(&keys, &doc.authentication, ED25519_PUB),
         #[cfg(feature = "pq")]
-        ml_dsa_65: ml_dsa_65_key(did, doc)?,
-        encryption_key: tsp_encryption_key(doc, false)?,
-        posture: affinidi_did_common::posture::crypto_posture(doc).effective,
+        ml_dsa_65: ml_dsa_65_key(did, &keys)?,
+        encryption_key: encryption_key(&keys, false)?,
+        posture: affinidi_did_common::posture::crypto_posture_of(&keys).effective,
         endpoints: services.urls,
         mediators: services.mediators,
     })
@@ -476,6 +494,17 @@ struct Resolution {
     vid: ResolvedVid,
     #[cfg(feature = "pq")]
     ml_dsa_65: Option<MlDsa65VerifyingKey>,
+}
+
+impl Resolution {
+    fn read(did: &str, doc: &Document) -> Result<Self, TspError> {
+        let keys = document_keys(did, doc)?;
+        Ok(Self {
+            vid: vid_of(did, &keys)?,
+            #[cfg(feature = "pq")]
+            ml_dsa_65: ml_dsa_65_key(did, &keys)?,
+        })
+    }
 }
 
 /// Resolves DID-based VIDs to their public keys and TSP endpoints by reading
@@ -539,11 +568,7 @@ impl DidVidResolver {
                     TspError::DidResolution(format!("could not resolve {did}: {e}"))
                 })?;
 
-            let resolution = Resolution {
-                vid: extract_vid(did, &response.doc)?,
-                #[cfg(feature = "pq")]
-                ml_dsa_65: ml_dsa_65_key(did, &response.doc)?,
-            };
+            let resolution = Resolution::read(did, &response.doc)?;
             let resolved = resolution.vid.clone();
 
             let mut cache = self.cache.write().unwrap();
@@ -702,26 +727,38 @@ impl VidResolver for DidVidResolver {
 /// Signing key = first `authentication` verification method decoding to an
 /// Ed25519 public key; encryption key = first `keyAgreement` method decoding to
 /// an X25519 public key. The `serviceEndpoint` of every [`TSP_SERVICE_TYPE`]
-/// service is split by [`tsp_endpoints`] into transport URLs (`endpoints`) and
+/// service is split by `tsp_endpoints` into transport URLs (`endpoints`) and
 /// mediator DIDs (`mediators`). Decoding is delegated to
 /// `VerificationMethod::decode_public_key`, which handles both
 /// `publicKeyMultibase` and `publicKeyJwk` uniformly across DID methods.
-fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
-    let signing_key = first_public_key(doc, &doc.authentication, ED25519_PUB).ok_or_else(|| {
-        TspError::DidResolution(format!(
-            "{did}: no Ed25519 authentication key in DID document{}",
-            if publishes_ml_dsa_65(doc) {
-                " (it publishes an ML-DSA-65 key, but a ResolvedVid still needs Ed25519 \
+///
+/// For a caller that already holds the document. An error says that the
+/// document names no usable key, never that it could not be read, which
+/// [`DidVidResolver::resolve_did`] reports as the same
+/// [`TspError::DidResolution`]. A document that lists more keys than
+/// [`key_limits`](affinidi_did_common::key_limits) allows is an error too.
+pub fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
+    vid_of(did, &document_keys(did, doc)?)
+}
+
+fn vid_of(did: &str, keys: &DocumentKeys<'_>) -> Result<ResolvedVid, TspError> {
+    let doc = keys.document();
+    let signing_key =
+        first_public_key(keys, &doc.authentication, ED25519_PUB).ok_or_else(|| {
+            TspError::DidResolution(format!(
+                "{did}: no Ed25519 authentication key in DID document{}",
+                if publishes_ml_dsa_65(keys) {
+                    " (it publishes an ML-DSA-65 key, but a ResolvedVid still needs Ed25519 \
                  until the VID model carries a VID's signature key type; see \
                  docs/tsp/post-quantum.md)"
-            } else {
-                ""
-            }
-        ))
-    })?;
+                } else {
+                    ""
+                }
+            ))
+        })?;
 
     let encryption_key =
-        first_public_key(doc, &doc.key_agreement, X25519_PUB).ok_or_else(|| {
+        first_public_key(keys, &doc.key_agreement, X25519_PUB).ok_or_else(|| {
             TspError::DidResolution(format!("{did}: no X25519 keyAgreement key in DID document"))
         })?;
 
@@ -737,15 +774,13 @@ fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
 
 /// Whether `doc` names an ML-DSA-65 key in `authentication`.
 #[cfg(feature = "pq")]
-fn publishes_ml_dsa_65(doc: &Document) -> bool {
-    doc.authentication
-        .iter()
-        .filter_map(|rel| verification_key(doc, rel))
-        .any(|(codec, _)| codec == ML_DSA_65_PUB)
+fn publishes_ml_dsa_65(keys: &DocumentKeys<'_>) -> bool {
+    keys.listed(&keys.document().authentication)
+        .any(|(_, key)| key.0 == ML_DSA_65_PUB)
 }
 
 #[cfg(not(feature = "pq"))]
-fn publishes_ml_dsa_65(_: &Document) -> bool {
+fn publishes_ml_dsa_65(_: &DocumentKeys<'_>) -> bool {
     false
 }
 
@@ -759,21 +794,26 @@ fn publishes_ml_dsa_65(_: &Document) -> bool {
 /// skipped: the document claims a post-quantum key it does not hold, and
 /// resolving it as though it published none would hide that.
 #[cfg(feature = "pq")]
-fn ml_dsa_65_key(did: &str, doc: &Document) -> Result<Option<MlDsa65VerifyingKey>, TspError> {
-    for (codec, bytes) in doc
-        .authentication
-        .iter()
-        .filter_map(|rel| verification_key(doc, rel))
-    {
-        match codec {
+fn ml_dsa_65_key(
+    did: &str,
+    keys: &DocumentKeys<'_>,
+) -> Result<Option<MlDsa65VerifyingKey>, TspError> {
+    for (_, key) in keys.listed(&keys.document().authentication) {
+        let (codec, bytes) = key.as_ref();
+        match *codec {
             ML_DSA_65_PUB => {
                 let len = bytes.len();
-                return bytes.into_boxed_slice().try_into().map(Some).map_err(|_| {
-                    TspError::DidResolution(format!(
-                        "{did}: ML-DSA-65 authentication key is {len} bytes, not {}",
-                        crate::crypto::ml_dsa::PK_LEN
-                    ))
-                });
+                return bytes
+                    .clone()
+                    .into_boxed_slice()
+                    .try_into()
+                    .map(Some)
+                    .map_err(|_| {
+                        TspError::DidResolution(format!(
+                            "{did}: ML-DSA-65 authentication key is {len} bytes, not {}",
+                            crate::crypto::ml_dsa::PK_LEN
+                        ))
+                    });
             }
             // Not bound by TSP: never a TSP signing key.
             ML_DSA_44_PUB | ML_DSA_87_PUB => {}
@@ -784,27 +824,14 @@ fn ml_dsa_65_key(did: &str, doc: &Document) -> Result<Option<MlDsa65VerifyingKey
 }
 
 /// First key in `relationships` that decodes to the given multicodec, as 32 raw bytes.
-fn first_public_key(
-    doc: &Document,
-    relationships: &[VerificationRelationship],
+fn first_public_key<'a>(
+    keys: &DocumentKeys<'a>,
+    relationships: &'a [VerificationRelationship],
     codec: u64,
 ) -> Option<[u8; 32]> {
-    relationships
-        .iter()
-        .filter_map(|rel| verification_key(doc, rel))
-        .find(|(c, _)| *c == codec)
-        .and_then(|(_, bytes)| <[u8; 32]>::try_from(bytes).ok())
-}
-
-/// Resolve a verification relationship (embedded or by reference) to its
-/// `(multicodec, key_bytes)`.
-fn verification_key(doc: &Document, rel: &VerificationRelationship) -> Option<(u64, Vec<u8>)> {
-    let vm = match rel {
-        VerificationRelationship::VerificationMethod(vm) => vm.as_ref(),
-        VerificationRelationship::Reference(id) => doc.get_verification_method(id)?,
-        _ => return None,
-    };
-    vm.decode_public_key().ok()
+    keys.listed(relationships)
+        .find(|(_, key)| key.0 == codec)
+        .and_then(|(_, key)| <[u8; 32]>::try_from(key.1.as_slice()).ok())
 }
 
 /// Every `TSPTransport` `serviceEndpoint` in the document, split by what it
@@ -1322,6 +1349,86 @@ mod tests {
         );
     }
 
+    /// About 1 MiB, with one long key listed as often as fits, or as many
+    /// different long keys as fit.
+    #[test]
+    fn a_document_that_lists_too_many_keys_is_refused_at_once() {
+        let did = "did:web:many.example";
+        let key = "z".to_string() + &"2".repeat(affinidi_encoding::MAX_MULTIKEY_LEN - 1);
+        for (methods, times) in [(1, 10_000), (125, 1)] {
+            let vm = |i| {
+                serde_json::json!({"id": format!("{did}#k{i}"), "type": "Multikey",
+                                   "controller": did, "publicKeyMultibase": key})
+            };
+            let list: Vec<_> = (0..methods * times)
+                .map(|i| format!("{did}#k{}", i % methods))
+                .collect();
+            let doc: Document = serde_json::from_value(serde_json::json!({
+                "id": did, "cryptoPosture": "pq",
+                "verificationMethod": (0..methods).map(vm).collect::<Vec<_>>(),
+                "authentication": list, "keyAgreement": list, "assertionMethod": list,
+            }))
+            .unwrap();
+            let start = std::time::Instant::now();
+            let refused = |e: TspError| assert!(e.to_string().contains("limit of"), "{e}");
+            refused(extract_vid(did, &doc).unwrap_err());
+            refused(vid_keys(did, &doc).unwrap_err());
+            refused(tsp_encryption_key(&doc, false).unwrap_err());
+            assert!(encryption_key_types(&doc).is_empty());
+            let took = start.elapsed();
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        }
+    }
+
+    /// The most work a document within the limits asks for: 8 keys as long as
+    /// the decoder takes and 56 others in each list, all different, and none
+    /// that ends the search.
+    #[test]
+    fn the_largest_document_allowed_is_read_fast() {
+        let did = "did:web:large.example";
+        let mut methods = Vec::new();
+        let mut lists = Vec::new();
+        for list in 0..3u8 {
+            let mut entries = Vec::new();
+            for i in 0..64u8 {
+                let key = if i < 8 {
+                    "z".to_string() + &"z".repeat(affinidi_encoding::MAX_MULTIKEY_LEN - 1)
+                } else {
+                    encode_multikey(affinidi_encoding::P521_PUB, &[i; 67])
+                };
+                let id = format!("{did}#{list}-{i}");
+                methods.push(serde_json::json!({"id": id, "type": "Multikey",
+                    "controller": did, "publicKeyMultibase": key}));
+                entries.push(id);
+            }
+            lists.push(entries);
+        }
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "id": did, "verificationMethod": methods, "authentication": lists[0],
+            "assertionMethod": lists[1], "keyAgreement": lists[2],
+        }))
+        .unwrap();
+        let time = |name: &str, read: &dyn Fn()| {
+            let began = std::time::Instant::now();
+            read();
+            let took = began.elapsed();
+            println!("allowed: {name} {took:?}");
+            assert!(
+                took < std::time::Duration::from_secs(10),
+                "{name}: {took:?}"
+            );
+        };
+        time("check", &|| doc.check_key_limits().unwrap());
+        time("extract_vid", &|| assert!(extract_vid(did, &doc).is_err()));
+        time("vid_keys", &|| drop(vid_keys(did, &doc)));
+        time("tsp_encryption_key", &|| {
+            drop(tsp_encryption_key(&doc, false))
+        });
+        time("crypto_posture", &|| {
+            affinidi_did_common::posture::crypto_posture(&doc);
+        });
+    }
+
     #[test]
     fn extract_vid_reads_keys_and_endpoint() {
         let did = "did:web:alice.example";
@@ -1622,7 +1729,10 @@ mod tests {
                 extract_vid(did, &doc).unwrap().signing_key,
                 vid.verifying_key
             );
-            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), Some(pk));
+            assert_eq!(
+                ml_dsa_65_key(did, &DocumentKeys::new(&doc).unwrap()).unwrap(),
+                Some(pk)
+            );
         }
 
         /// ML-DSA-44 and ML-DSA-87 are not bound by TSP: such a key is never
@@ -1638,7 +1748,10 @@ mod tests {
                 &vid,
                 &[(ML_DSA_44_PUB, k44.as_slice()), (ML_DSA_87_PUB, &k87)],
             );
-            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), None);
+            assert_eq!(
+                ml_dsa_65_key(did, &DocumentKeys::new(&doc).unwrap()).unwrap(),
+                None
+            );
             // The classical VID still resolves.
             assert!(extract_vid(did, &doc).is_ok());
 
@@ -1652,7 +1765,10 @@ mod tests {
                     (ML_DSA_65_PUB, pk.as_slice()),
                 ],
             );
-            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), Some(pk));
+            assert_eq!(
+                ml_dsa_65_key(did, &DocumentKeys::new(&doc).unwrap()).unwrap(),
+                Some(pk)
+            );
         }
 
         /// An ML-DSA-65 key of the wrong length is refused, not skipped.
@@ -1663,7 +1779,8 @@ mod tests {
             for len in [PK_LEN - 1, PK_LEN + 1, 1312, 2592] {
                 let key = vec![6u8; len];
                 let doc = doc_with(did, &vid, &[(ML_DSA_65_PUB, &key)]);
-                let err = ml_dsa_65_key(did, &doc).expect_err("wrong length");
+                let err = ml_dsa_65_key(did, &DocumentKeys::new(&doc).unwrap())
+                    .expect_err("wrong length");
                 assert!(err.to_string().contains("ML-DSA-65"), "{err}");
             }
         }
@@ -1676,7 +1793,10 @@ mod tests {
             let vid = PrivateVid::generate(did);
             let doc: Document =
                 serde_json::from_str(&did_doc_json(did, &vid, None)).expect("doc parses");
-            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), None);
+            assert_eq!(
+                ml_dsa_65_key(did, &DocumentKeys::new(&doc).unwrap()).unwrap(),
+                None
+            );
 
             let (_, pk) = pq_alice();
             let mk = encode_multikey(ML_DSA_65_PUB, pk.as_slice());
@@ -1690,7 +1810,10 @@ mod tests {
                      "keyAgreement":["{did}#pq"]}}"#
             ))
             .expect("doc parses");
-            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), None);
+            assert_eq!(
+                ml_dsa_65_key(did, &DocumentKeys::new(&doc).unwrap()).unwrap(),
+                None
+            );
         }
 
         /// An ML-DSA-65 key published as an RFC 9964 AKP `publicKeyJwk` is
@@ -1725,7 +1848,10 @@ mod tests {
                      "keyAgreement":["{did}#x"]}}"#
             ))
             .expect("doc parses");
-            assert_eq!(ml_dsa_65_key(did, &doc).unwrap(), Some(pk));
+            assert_eq!(
+                ml_dsa_65_key(did, &DocumentKeys::new(&doc).unwrap()).unwrap(),
+                Some(pk)
+            );
         }
 
         /// A `pq` VID: ML-DSA-65 and the hybrid KEM only, no Ed25519 and no

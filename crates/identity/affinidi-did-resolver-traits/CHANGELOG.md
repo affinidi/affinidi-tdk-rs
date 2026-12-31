@@ -1,5 +1,11 @@
 # Affinidi DID Resolver Traits
 
+## [0.3.2] - 2026-12-31
+
+A resolver can say that a DID is deactivated
+
+- **Added:** `ResolverError::Deactivated`, for a DID whose verified history ends in a deactivation.
+
 ## [0.3.1] - 2026-12-27
 
 A resolver can say which version of a DID's document it found
