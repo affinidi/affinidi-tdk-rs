@@ -1,5 +1,11 @@
 # Affinidi OID4VC Core Changelog
 
+## [0.2.1] - 2026-12-31
+
+`Es256Verifier::from_jwk` checks the key type and curve
+
+- `Es256Verifier::from_jwk` refuses a JWK whose `kty` isn't `EC` or whose `crv` isn't `P-256`, or that lacks either. It used to read `x` and `y` and ignore both, unlike `EdDsaVerifier::from_jwk`. If a key is now refused, add `"kty": "EC"` and `"crv": "P-256"` to it, as RFC 7518 §6.2.1 requires.
+
 ## [0.2.0] - 2026-12-02
 
 the deprecated any-alg JWS decoder is gone (#1201)

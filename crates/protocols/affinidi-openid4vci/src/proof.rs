@@ -65,7 +65,8 @@ pub struct KeyProofClaims {
     pub iss: Option<String>,
     /// `aud` — the Credential Issuer Identifier. REQUIRED.
     pub aud: Audience,
-    /// `iat` — when the proof was created (seconds since the Unix epoch).
+    /// `iat` — when the proof was created (seconds since the Unix epoch). A
+    /// fraction of a second in the proof is rounded down.
     pub iat: i64,
     /// `nonce` — the issuer-supplied `c_nonce` the proof commits to, binding it
     /// to one issuance. Present whenever the issuer provided a nonce.
@@ -135,7 +136,7 @@ impl KeyProof {
             .map_err(|e| Oid4vciError::InvalidProof(format!("invalid `aud`: {e}")))?;
         let iat = payload
             .get("iat")
-            .and_then(Value::as_i64)
+            .and_then(numeric_date)
             .ok_or_else(|| Oid4vciError::InvalidProof("proof missing numeric `iat`".into()))?;
         let iss = payload
             .get("iss")
@@ -318,6 +319,17 @@ pub fn build_key_proof_jwt(
         payload["nonce"] = Value::String(n.to_string());
     }
     jwt::encode_compact_jws(&header, &payload, signer).map_err(jwt_err)
+}
+
+/// A NumericDate in whole seconds. RFC 7519 §2 allows a fraction, which is
+/// rounded down. `None` if it isn't a number or doesn't fit an `i64`.
+fn numeric_date(value: &Value) -> Option<i64> {
+    // 2^63, the first value past `i64::MAX`. An `f64` holds it exactly.
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    value.as_i64().or_else(|| {
+        let seconds = value.as_f64()?.floor();
+        (-LIMIT..LIMIT).contains(&seconds).then_some(seconds as i64)
+    })
 }
 
 /// Map a JWT-layer error onto the crate's `InvalidProof`.
@@ -511,6 +523,51 @@ mod tests {
         };
         assert!(proof_at(0).verify_claims(&wide).is_ok());
         assert!(proof_at(i64::MAX).verify_claims(&wide).is_ok());
+    }
+
+    fn proof_with_iat(iat: Value) -> Result<KeyProof> {
+        let s = signer(15, "did:key:zH#0");
+        let header =
+            serde_json::json!({ "typ": KEY_PROOF_TYP, "alg": "EdDSA", "kid": "did:key:zH#0" });
+        let payload = serde_json::json!({ "aud": ISSUER, "iat": iat });
+        KeyProof::parse(&jwt::encode_compact_jws(&header, &payload, &s).unwrap())
+    }
+
+    /// RFC 7519 §2: a NumericDate may have a fraction. It is rounded down.
+    #[test]
+    fn parse_accepts_a_fractional_iat() {
+        for (iat, seconds) in [
+            (serde_json::json!(NOW as f64), NOW),
+            (serde_json::json!(NOW as f64 + 0.75), NOW),
+            (serde_json::json!(-0.5), -1),
+        ] {
+            let proof = proof_with_iat(iat.clone()).unwrap();
+            assert_eq!(proof.claims().iat, seconds, "iat {iat}");
+        }
+        // Rounding down keeps a time before the epoch negative, so it is refused.
+        let before_epoch = proof_with_iat(serde_json::json!(-0.5)).unwrap();
+        assert!(before_epoch.verify_claims(&policy(ISSUER, NOW)).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_an_iat_that_is_not_a_time() {
+        for iat in [
+            serde_json::json!("1700000000"),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(9_223_372_036_854_775_808.0_f64),
+            serde_json::json!(1e300),
+            serde_json::json!(-1e300),
+        ] {
+            assert!(
+                matches!(
+                    proof_with_iat(iat.clone()),
+                    Err(Oid4vciError::InvalidProof(_))
+                ),
+                "iat {iat} was accepted"
+            );
+        }
     }
 
     #[test]

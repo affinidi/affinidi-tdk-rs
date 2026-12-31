@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-oid4vc-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-sd-jwt",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-openid4vci"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "affinidi-oid4vc-core",
  "serde",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-status-list"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "affinidi-oid4vc-core",
  "base64 0.23.1",

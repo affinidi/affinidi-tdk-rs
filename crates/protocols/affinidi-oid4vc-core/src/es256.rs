@@ -106,8 +106,21 @@ impl Es256Verifier {
         Ok(Self { verifying_key })
     }
 
-    /// Create a verifier from a JWK Value containing EC P-256 key material.
+    /// Create a verifier from an RFC 7518 EC JWK `Value` (`crv: "P-256"`).
+    ///
+    /// A JWK with another `kty` or `crv`, or without one, is refused.
     pub fn from_jwk(jwk: &serde_json::Value) -> Result<Self, JwtError> {
+        for (member, expected) in [("kty", "EC"), ("crv", "P-256")] {
+            match jwk.get(member).and_then(|v| v.as_str()) {
+                Some(found) if found == expected => {}
+                Some(other) => {
+                    return Err(JwtError::Verification(format!(
+                        "expected JWK {member} {expected}, got {other}"
+                    )));
+                }
+                None => return Err(JwtError::Verification(format!("JWK missing {member}"))),
+            }
+        }
         let x = jwk
             .get("x")
             .and_then(|v| v.as_str())
@@ -190,6 +203,34 @@ mod tests {
         let (_, payload) =
             decode_compact_jws_verified_with_algs(&jws, &verifier, &["ES256"]).unwrap();
         assert_eq!(payload["test"], true);
+    }
+
+    /// The coordinates are a valid P-256 point each time; only the label is wrong.
+    #[test]
+    fn es256_from_jwk_rejects_another_kty_or_crv() {
+        let good = Es256Signer::generate().public_key_jwk();
+        for (member, value) in [
+            ("kty", json!("OKP")),
+            ("kty", json!(null)),
+            ("crv", json!("P-384")),
+            ("crv", json!("secp256k1")),
+            ("crv", json!(null)),
+        ] {
+            let mut jwk = good.clone();
+            jwk[member] = value.clone();
+            assert!(
+                Es256Verifier::from_jwk(&jwk).is_err(),
+                "{member} {value} was accepted"
+            );
+        }
+        for member in ["kty", "crv"] {
+            let mut jwk = good.clone();
+            jwk.as_object_mut().unwrap().remove(member);
+            assert!(
+                Es256Verifier::from_jwk(&jwk).is_err(),
+                "a JWK without {member} was accepted"
+            );
+        }
     }
 
     #[test]
