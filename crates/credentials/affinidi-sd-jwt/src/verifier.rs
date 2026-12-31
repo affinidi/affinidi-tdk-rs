@@ -194,6 +194,9 @@ impl VerificationResult {
 /// claim: check those on the returned claims, as the application's validity
 /// rules decide them.
 ///
+/// It does not return the Key Binding JWT's claims. To read claims the holder
+/// added to it, use [`verify_key_bound`].
+///
 /// # Arguments
 ///
 /// * `sd_jwt` - The parsed SD-JWT to verify
@@ -256,7 +259,10 @@ pub struct KeyBoundResult {
 /// Use it when a protocol defines additional Key Binding JWT claims, such as
 /// OpenID4VP 1.0's `transaction_data_hashes` (Appendix B.3.3.1). This function
 /// verifies that the holder signed them, not what they say: the caller checks
-/// that a claim it needs is present and has the value it expects.
+/// that a claim it needs is present and has the value it expects. For
+/// transaction data that includes `transaction_data_hashes_alg`, the hash
+/// algorithm the wallet used, which must be there when the request named the
+/// algorithms to choose from.
 ///
 /// # Errors
 ///

@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-sd-jwt"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "affinidi-sd-jwt",
  "base64 0.23.1",

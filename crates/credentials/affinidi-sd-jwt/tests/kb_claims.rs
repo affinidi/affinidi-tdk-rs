@@ -117,6 +117,27 @@ fn key_binding_is_required_and_checked() {
 }
 
 #[test]
+fn a_wrong_issuer_key_is_refused() {
+    let sent = presented(HOLDER, &transaction()).unwrap();
+    let other = HmacSha256Verifier::new(b"other-issuer-key-for-hmac-256!!!");
+    let result = verify_key_bound(&sent, &other, &Sha256Hasher, &check(NONCE));
+    // The issuer's signature is what fails, not the key binding.
+    assert!(matches!(result, Err(SdJwtError::Verification(_))));
+}
+
+#[test]
+fn a_disclosure_removed_after_signing_is_refused() {
+    let sent = presented(HOLDER, &transaction()).unwrap();
+    assert!(!sent.disclosures.is_empty());
+    let trimmed = SdJwt::new(sent.jws, vec![], sent.kb_jwt);
+    // The issuer-signed part still verifies; `sd_hash` no longer matches.
+    let Err(SdJwtError::KeyBinding(reason)) = verified(&trimmed, NONCE) else {
+        panic!("a trimmed presentation was not refused by key binding");
+    };
+    assert!(reason.contains("sd_hash"), "{reason}");
+}
+
+#[test]
 fn verify_accepts_additional_claims() {
     let sent = presented(HOLDER, &transaction()).unwrap();
     let options = VerificationOptions::with_key_binding(check(NONCE));

@@ -1,5 +1,11 @@
 # Affinidi SD-JWT Changelog
 
+## [0.2.7] - 2026-12-30
+
+docs: `transaction_data_hashes_alg`, and where to read Key Binding JWT claims
+
+- `present_with_kb_claims` and `verify_key_bound` say when OpenID4VP's `transaction_data_hashes_alg` is needed, and `verify` points to `verify_key_bound`. No API or behaviour change.
+
 ## [0.2.6] - 2026-12-30
 
 additional Key Binding JWT claims, such as OpenID4VP transaction data
