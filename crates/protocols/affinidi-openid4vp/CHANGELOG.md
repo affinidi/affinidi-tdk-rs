@@ -14,6 +14,7 @@ If a request is now refused:
 - `kid`: use the full DID URL, such as `did:web:verifier.example#key-1`, not `key-1`.
 - `jwks`: use the output of `EcdhEsDecryptionKey::public_jwk`, which sets `kty`, `alg` and `kid`, with a different `kid` for each key.
 - `request_uri` on `http://localhost` in development: serve it over `https`, with a local certificate or an HTTPS tunnel.
+- `A128CBC-HS256` or another `enc` that OpenID4VP allows but this crate can't receive: list only `A128GCM` and `A256GCM`. This applies even if your verifier decrypts the responses itself.
 
 ## [0.2.0] - 2026-12-02
 
