@@ -36,6 +36,7 @@ use tracing::{debug, warn};
 use crate::{
     config::ATMConfig,
     errors::ATMError,
+    messages::sender_documents::SenderDocuments,
     transports::websockets::receive_leg::{
         UnpackFailure, UnpackSightings, classify_unpack_failure, unpack_failure_disposition,
     },
@@ -49,6 +50,11 @@ const TRY_AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// rest wait for the mediator to offer them again.
 const MAX_COPIES: usize = 64;
 const MAX_COPY_BYTES: usize = 4 * 1024 * 1024;
+
+/// The same for frames past that which name our mediator as their sender: its
+/// own messages to this connection are not stored, so they come only once.
+const MAX_OWN_COPIES: usize = 64;
+const MAX_OWN_COPY_BYTES: usize = 1024 * 1024;
 
 /// How many of our key ids are watched for, per DID.
 const MAX_AWAITED_KEYS: usize = 64;
@@ -70,8 +76,17 @@ pub(crate) enum Verdict {
 /// The kept frames of one DID.
 struct Kept {
     sightings: UnpackSightings,
+    /// The sender each kept TSP frame names, which nothing vouches for.
+    named: HashMap<String, String>,
+    /// When a frame could last not be remembered for want of room.
+    full_at: Option<Instant>,
     copies: HashMap<String, String>,
     copied_bytes: usize,
+    /// The mediator this DID is connected to, and the copies of frames that name
+    /// it past the limit on the others.
+    mediator: Option<String>,
+    own_copies: HashMap<String, String>,
+    own_bytes: usize,
     /// The frames the live stream offered and there was no room to copy.
     uncopied: HashSet<String>,
     /// When a frame was last tried or handed over, and the value of `loaded`
@@ -91,14 +106,23 @@ struct Kept {
     /// How many frames were ever kept, and how many were dropped unread.
     kept_total: u64,
     dropped_total: u64,
+    /// How many were read after all, or dealt with by somebody else.
+    read_total: u64,
+    /// All messages deleted at the mediator, kept before or not.
+    deleted_total: u64,
 }
 
 impl Default for Kept {
     fn default() -> Self {
         Self {
             sightings: UnpackSightings::default(),
+            named: HashMap::new(),
+            full_at: None,
             copies: HashMap::new(),
             copied_bytes: 0,
+            mediator: None,
+            own_copies: HashMap::new(),
+            own_bytes: 0,
             uncopied: HashSet::new(),
             tried: HashMap::new(),
             handed_over: HashSet::new(),
@@ -108,6 +132,8 @@ impl Default for Kept {
             behind: false,
             kept_total: 0,
             dropped_total: 0,
+            read_total: 0,
+            deleted_total: 0,
         }
     }
 }
@@ -118,6 +144,10 @@ impl Kept {
         if let Some(copy) = self.copies.remove(id) {
             self.copied_bytes -= copy.len();
         }
+        if let Some(copy) = self.own_copies.remove(id) {
+            self.own_bytes -= copy.len();
+        }
+        self.named.remove(id);
         self.uncopied.remove(id);
         self.tried.remove(id);
         self.handed_over.remove(id);
@@ -132,18 +162,27 @@ impl Kept {
     fn forget_expired(&mut self) {
         let Self {
             sightings,
+            named,
             uncopied,
             tried,
             handed_over,
             ..
         } = self;
         let most = sightings.len();
-        if tried.len() > most || uncopied.len() > most || handed_over.len() > most {
+        if [tried.len(), uncopied.len(), handed_over.len(), named.len()]
+            .iter()
+            .any(|len| *len > most)
+        {
             let live = |id: &String| sightings.first_seen(id).is_some();
             tried.retain(|id, _| live(id));
             uncopied.retain(&live);
+            named.retain(|id, _| live(id));
             handed_over.retain(live);
         }
+    }
+
+    fn has_copy(&self, id: &str) -> bool {
+        self.copies.contains_key(id) || self.own_copies.contains_key(id)
     }
 
     fn note_tried(&mut self, id: &str) {
@@ -156,14 +195,20 @@ impl Kept {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub(crate) waiting: u32,
+    /// Those of them that were not tried yet.
+    pub(crate) untried: u32,
     pub(crate) kept_total: u64,
     pub(crate) dropped_total: u64,
+    pub(crate) read_total: u64,
+    pub(crate) deleted_total: u64,
 }
 
 /// See the [module](self) documentation.
 #[derive(Default)]
 pub(crate) struct KeptFrames {
     by_did: Mutex<HashMap<String, Kept>>,
+    /// What the frames wait for of their senders' documents, and their order.
+    pub(crate) documents: SenderDocuments,
     /// Our own keys that will never be loaded again, by DID.
     withdrawn: Mutex<HashMap<String, HashSet<String>>>,
 }
@@ -192,7 +237,15 @@ impl KeptFrames {
         let mut by_did = lock(&self.by_did);
         let kept = by_did.entry(did.to_string()).or_default();
         kept.handed_over.remove(id);
-        let sightings = kept.sightings.record(id, now);
+        let known = kept.sightings.was_tried(id);
+        let untried = matches!(err, ATMError::NotYet(_));
+        let sightings = if untried {
+            kept.sightings.note_untried(id, now);
+            0
+        } else {
+            kept.sightings.record(id, now)
+        };
+        self.documents.offered(id);
         kept.forget_expired();
         let age = kept
             .sightings
@@ -224,21 +277,38 @@ impl KeptFrames {
 
         if let Some(copy) = copy
             && may_become_readable
-            && !kept.copies.contains_key(id)
+            && !kept.has_copy(id)
             && kept.sightings.first_seen(id).is_some()
         {
             if kept.copies.len() < MAX_COPIES && kept.copied_bytes + copy.len() <= MAX_COPY_BYTES {
                 kept.copied_bytes += copy.len();
                 kept.copies.insert(id.to_string(), copy.to_string());
                 kept.uncopied.remove(id);
+            } else if kept.mediator.is_some()
+                && named_sender(copy) == kept.mediator
+                && kept.own_copies.len() < MAX_OWN_COPIES
+                && kept.own_bytes + copy.len() <= MAX_OWN_COPY_BYTES
+            {
+                kept.own_bytes += copy.len();
+                kept.own_copies.insert(id.to_string(), copy.to_string());
+                kept.uncopied.remove(id);
             } else {
                 kept.uncopied.insert(id.to_string());
             }
+            #[cfg(feature = "tsp")]
+            if crate::tsp_wire::looks_like_tsp(copy)
+                && let Some(sender) = named_sender(copy)
+            {
+                kept.named.insert(id.to_string(), sender);
+            }
         }
-        if sightings > 0 {
+        let remembered = kept.sightings.first_seen(id).is_some();
+        if remembered {
             kept.note_tried(id);
+        } else {
+            kept.full_at = Some(now);
         }
-        let first = sightings == 1;
+        let first = remembered && !known && !untried;
         if first {
             kept.kept_total += 1;
             warn!(
@@ -261,17 +331,55 @@ impl KeptFrames {
 
     /// The deletion of `id` is under way.
     pub(crate) fn dropped(&self, did: &str, id: &str) {
+        self.documents.settle(id);
         let mut by_did = lock(&self.by_did);
         let kept = by_did.entry(did.to_string()).or_default();
         kept.forget(id);
         kept.dropped_total += 1;
     }
 
+    /// `count` messages to `did` were deleted at the mediator.
+    pub(crate) fn note_deleted(&self, did: &str, count: u64) {
+        let mut by_did = lock(&self.by_did);
+        by_did.entry(did.to_string()).or_default().deleted_total += count;
+    }
+
     /// `id` was read, or somebody else dealt with it.
     pub(crate) fn forget(&self, did: &str, id: &str) {
+        self.documents.settle(id);
         if let Some(kept) = lock(&self.by_did).get_mut(did) {
+            if kept.sightings.first_seen(id).is_some() {
+                kept.read_total += 1;
+            }
             kept.forget(id);
         }
+    }
+
+    /// An earlier kept TSP frame than `id` that names `sender`: `id`, which is
+    /// `sender`'s, may be refused only for want of what that one says.
+    #[cfg(feature = "tsp")]
+    pub(crate) fn earlier_from(&self, did: &str, sender: &str, id: &str) -> Option<String> {
+        let by_did = lock(&self.by_did);
+        let kept = by_did.get(did)?;
+        let order = self.documents.order(id);
+        let live = |other: &String| kept.sightings.first_seen(other).is_some();
+        kept.named
+            .iter()
+            .filter(|(other, named)| *named == sender && *other != id && live(other))
+            .map(|(other, _)| (self.documents.order(other), other))
+            .filter(|(at, _)| *at < order)
+            .min()
+            .map(|(_, other)| other.clone())
+    }
+
+    /// Whether an earlier frame to `did` may be waiting that
+    /// [`earlier_from`](Self::earlier_from) does not know of, because there was
+    /// no room to remember it.
+    #[cfg(feature = "tsp")]
+    pub(crate) fn may_have_lost_one(&self, did: &str) -> bool {
+        use crate::messages::sender_documents::FULL_FOR;
+        let full_at = lock(&self.by_did).get(did).and_then(|kept| kept.full_at);
+        full_at.is_some_and(|at| at.elapsed() < FULL_FOR) || self.documents.was_full()
     }
 
     pub(crate) fn is_kept(&self, did: &str, id: &str) -> bool {
@@ -289,12 +397,27 @@ impl KeptFrames {
         })
     }
 
+    /// The mediator `did` is connected to.
+    pub(crate) fn set_mediator(&self, did: &str, mediator: &str) {
+        let mut by_did = lock(&self.by_did);
+        by_did.entry(did.to_string()).or_default().mediator = Some(mediator.to_string());
+    }
+
+    /// Whether what one of those frames waited for is there now.
+    pub(crate) fn has_uncopied_ready(&self, did: &str) -> bool {
+        lock(&self.by_did)
+            .get(did)
+            .is_some_and(|kept| kept.uncopied.iter().any(|id| self.documents.ready(id)))
+    }
+
     /// Whether a drain should try the kept frame `id` again: a key was loaded
     /// since it was last tried, or that was a while ago.
     pub(crate) fn is_due(&self, did: &str, id: &str) -> bool {
         lock(&self.by_did).get(did).is_none_or(|kept| {
             kept.tried.get(id).is_none_or(|(loaded, at)| {
-                *loaded != *kept.loaded.borrow() || at.elapsed() >= TRY_AGAIN_AFTER
+                self.documents.due(id)
+                    || *loaded != *kept.loaded.borrow()
+                    || at.elapsed() >= TRY_AGAIN_AFTER
             })
         })
     }
@@ -314,6 +437,13 @@ impl KeptFrames {
         kept.handed_over.insert(id.to_string())
     }
 
+    /// The consumer did not take the frame `id`: hand it over again.
+    pub(crate) fn hand_back(&self, did: &str, id: &str) {
+        if let Some(kept) = lock(&self.by_did).get_mut(did) {
+            kept.handed_over.remove(id);
+        }
+    }
+
     /// Whether any frame to `did` is kept.
     pub(crate) fn any(&self, did: &str) -> bool {
         self.counts(did).waiting > 0
@@ -323,19 +453,25 @@ impl KeptFrames {
         lock(&self.by_did).get(did).map_or(
             Counts {
                 waiting: 0,
+                untried: 0,
                 kept_total: 0,
                 dropped_total: 0,
+                read_total: 0,
+                deleted_total: 0,
             },
             |kept| Counts {
                 waiting: kept.sightings.len() as u32,
+                untried: kept.sightings.untried() as u32,
                 kept_total: kept.kept_total,
                 dropped_total: kept.dropped_total,
+                read_total: kept.read_total,
+                deleted_total: kept.deleted_total,
             },
         )
     }
 
-    /// The copies held of `did`'s kept frames, to try again. They stay held
-    /// until [`forget`](Self::forget).
+    /// The copies held of `did`'s kept frames, to try again, oldest first. They
+    /// stay held until [`forget`](Self::forget).
     pub(crate) fn copies(&self, did: &str) -> Vec<String> {
         let mut by_did = lock(&self.by_did);
         let Some(kept) = by_did.get_mut(did) else {
@@ -346,16 +482,22 @@ impl KeptFrames {
             sightings,
             copies,
             copied_bytes,
+            own_copies,
+            own_bytes,
             ..
         } = kept;
-        copies.retain(|id, copy| {
-            let live = sightings.first_seen(id).is_some();
-            if !live {
-                *copied_bytes -= copy.len();
-            }
-            live
-        });
-        copies.values().cloned().collect()
+        for (copies, bytes) in [(&mut *copies, copied_bytes), (&mut *own_copies, own_bytes)] {
+            copies.retain(|id, copy| {
+                let live = sightings.first_seen(id).is_some();
+                if !live {
+                    *bytes -= copy.len();
+                }
+                live
+            });
+        }
+        let mut held: Vec<_> = copies.iter().chain(own_copies.iter()).collect();
+        held.sort_by_cached_key(|(id, _)| self.documents.order(id));
+        held.into_iter().map(|(_, copy)| copy.clone()).collect()
     }
 
     /// Kept frames to `did` are sealed to these keys of its own, which are not
@@ -466,6 +608,26 @@ impl KeptFrames {
     }
 }
 
+/// The sender a packed frame names. Nothing vouches for it.
+fn named_sender(packed: &str) -> Option<String> {
+    use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+    let decode = |text: &str| {
+        BASE64_URL_SAFE_NO_PAD
+            .decode(text.trim_end_matches('='))
+            .ok()
+    };
+    #[cfg(feature = "tsp")]
+    if crate::tsp_wire::looks_like_tsp(packed) {
+        let envelope = affinidi_tsp::MetaEnvelope::parse(&decode(packed)?).ok()?;
+        return Some(envelope.sender);
+    }
+    let packed: serde_json::Value = serde_json::from_str(packed).ok()?;
+    let header = decode(packed.get("protected")?.as_str()?)?;
+    let header: serde_json::Value = serde_json::from_slice(&header).ok()?;
+    let sender = header.get("skid")?.as_str()?;
+    Some(sender.split('#').next()?.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +660,32 @@ mod tests {
         assert_eq!(counts.dropped_total, 1);
         assert!(kept.copies(DID).is_empty());
         assert!(!kept.is_kept(DID, "a"));
+    }
+
+    /// A frame nobody tried to read is not given up, however long that lasts,
+    /// and has its hour and its attempts still before it when one does.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_was_not_tried_is_not_given_up() {
+        let kept = KeptFrames::default();
+        let config = config();
+        let offer = |err: &ATMError| kept.unreadable(&config, DID, "a", Some("frame"), err);
+        let busy = ATMError::NotYet("busy".into());
+        assert_eq!(offer(&busy), Verdict::Keep { first: false });
+        assert_eq!(kept.counts(DID).untried, 1);
+        for _ in 0..100 {
+            tokio::time::advance(TRANSIENT_UNPACK_MIN_AGE).await;
+            assert_eq!(offer(&busy), Verdict::Keep { first: false });
+            assert_eq!(kept.copies(DID), ["frame"]);
+        }
+        assert_eq!(offer(&not_held()), Verdict::Keep { first: true });
+        assert_eq!(kept.counts(DID).untried, 0);
+        for _ in 0..2 {
+            assert_eq!(offer(&not_held()), Verdict::Keep { first: false });
+        }
+        tokio::time::advance(TRANSIENT_UNPACK_MIN_AGE).await;
+        assert_eq!(offer(&busy), Verdict::Keep { first: false });
+        assert_eq!(offer(&not_held()), Verdict::Drop);
+        assert_eq!(kept.counts(DID).kept_total, 1);
     }
 
     /// However many frames a sender piles up, the ones already waiting keep
@@ -566,6 +754,8 @@ mod tests {
         assert!(kept.hand_over(DID, "a"));
         assert!(!kept.is_due(DID, "a"));
         assert!(!kept.hand_over(DID, "a"), "no answer to the last one yet");
+        kept.hand_back(DID, "a");
+        assert!(kept.hand_over(DID, "a"), "the last one was not taken");
         kept.keys_loaded(DID);
         assert!(kept.is_due(DID, "a"));
         kept.unreadable(&config, DID, "a", None, &not_held());

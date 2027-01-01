@@ -57,7 +57,7 @@ pub(crate) const TRANSIENT_UNPACK_MIN_AGE: Duration = Duration::from_secs(3600);
 /// message deleted here leaves no entry, so there is room for several inboxes
 /// of messages that others took off the queue meanwhile. A frame that finds no
 /// room is kept without its hour being counted until there is.
-const SIGHTINGS_CAPACITY: usize = 4096;
+pub(crate) const SIGHTINGS_CAPACITY: usize = 4096;
 const SIGHTINGS_TTL: Duration = Duration::from_secs(6 * 3600);
 
 /// What the receive-leg probe does on a watchdog tick.
@@ -230,9 +230,14 @@ impl UnpackSightings {
     /// restart the time any of them has left.
     pub(crate) fn record(&mut self, id: &str, now: Instant) -> u32 {
         self.expire(now);
-        if let Some((count, _)) = self.counts.get_mut(id) {
-            *count += 1;
-            return *count;
+        match self.counts.get_mut(id) {
+            // Its time starts with the first attempt to read it.
+            Some((0, _)) => self.forget(id),
+            Some((count, _)) => {
+                *count += 1;
+                return *count;
+            }
+            None => {}
         }
         if self.counts.len() >= SIGHTINGS_CAPACITY {
             return 0;
@@ -242,9 +247,32 @@ impl UnpackSightings {
         1
     }
 
-    /// When `id` first failed, while it is remembered.
+    /// `id` was offered but not tried: remember it, without counting an attempt.
+    pub(crate) fn note_untried(&mut self, id: &str, now: Instant) {
+        if self.counts.get(id).is_some_and(|(count, _)| *count > 0) {
+            return;
+        }
+        self.forget(id);
+        if self.record(id, now) == 1 {
+            self.counts.insert(id.to_string(), (0, now));
+        }
+    }
+
+    /// When `id` first failed, or was last offered untried, while it is remembered.
     pub(crate) fn first_seen(&self, id: &str) -> Option<Instant> {
         self.counts.get(id).map(|(_, first)| *first)
+    }
+
+    /// Whether an attempt to read `id` was made, while it is remembered.
+    pub(crate) fn was_tried(&self, id: &str) -> bool {
+        self.counts.get(id).is_some_and(|(count, _)| *count > 0)
+    }
+
+    pub(crate) fn untried(&self) -> usize {
+        self.counts
+            .values()
+            .filter(|(count, _)| *count == 0)
+            .count()
     }
 
     /// Forget `id` — it was deleted.

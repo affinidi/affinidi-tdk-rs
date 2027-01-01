@@ -2,6 +2,13 @@
 
 All notable changes to this crate are documented here.
 
+## [0.17.2] - 2026-12-31
+
+The `AsyncResolver` of `WebsResolver` reports a deactivated identifier as such
+
+- **Changed:** with the `resolver-traits` feature, a deactivated identifier is
+  `ResolverError::Deactivated`. It was `ResolverError::ResolutionFailed`, with the same text.
+
 ## [0.17.1] - 2026-12-27
 
 The `AsyncResolver` of `WebsResolver` gives the document's version

@@ -36,30 +36,11 @@ const INBOUND_POLL_WAIT: Duration = Duration::from_secs(10);
 /// stream doesn't spin.
 const INBOUND_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 
-/// Attempts (including the first) at unpacking one inbound TSP frame in
-/// process. A frame still failing transiently after them is left queued at the
-/// mediator for a later reconnect or sync; one failing deterministically is
-/// deleted as undeliverable.
-///
-/// Deliberately small: the inbound stream is **sequential**, so every retry here
-/// stalls all other inbound traffic for this profile. Matches the trust
-/// registry's own TSP retry budget (`trust-registry`'s `UNPACK_MAX_ATTEMPTS`),
-/// which faces the identical failure and settled on the same number.
-#[cfg(feature = "tsp")]
-const TSP_UNPACK_MAX_ATTEMPTS: u32 = 3;
-/// Backoff before the second unpack attempt; doubles up to
-/// [`TSP_UNPACK_MAX_BACKOFF`].
-#[cfg(feature = "tsp")]
-const TSP_UNPACK_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-/// Ceiling on the unpack backoff, bounding the stall a poison frame can impose
-/// on the shared inbound stream.
-#[cfg(feature = "tsp")]
-const TSP_UNPACK_MAX_BACKOFF: Duration = Duration::from_millis(800);
-
-/// Ceiling on one TSP unpack attempt. Unpacking resolves the sender's VID over
-/// the network, and the inbound stream is sequential: an unbounded await here
-/// stalls every frame behind it (R1.2). A timed-out attempt counts as
-/// transient, inside the same retry budget.
+/// Ceiling on unpacking a TSP frame. The inbound stream is sequential, and
+/// unpacking does not wait for the sender's DID document, but may for our own,
+/// a secrets resolver or a relationship store: an unbounded await stalls every
+/// frame behind it (R1.2). A timed-out frame is left at the mediator, as after
+/// any failure that may clear.
 #[cfg(feature = "tsp")]
 const TSP_UNPACK_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -392,8 +373,8 @@ async fn tsp_to_inbound(atm: &ATM, profile: &Arc<ATMProfile>, packed: &str) -> O
     // to hide this by decoding internally; doing it here is the cost of an API
     // that can name the message kind.
     //
-    // Decoded once, outside the retry loop: a base64url failure is a property
-    // of the bytes and will not become true on a second attempt.
+    // A base64url failure is a property of the bytes and will not become true
+    // on a second attempt.
     let qb2 = match atm.tsp().decode(packed) {
         Ok(v) => v,
         Err(e) => {
@@ -407,81 +388,54 @@ async fn tsp_to_inbound(atm: &ATM, profile: &Arc<ATMProfile>, packed: &str) -> O
         }
     };
 
-    let mut backoff = TSP_UNPACK_INITIAL_BACKOFF;
-    let mut attempt = 1;
-    let unpacked = loop {
-        let attempt_result =
-            match tokio::time::timeout(TSP_UNPACK_TIMEOUT, atm.tsp().unpack_message(profile, &qb2))
-                .await
-            {
-                Ok(result) => result,
-                // A hung resolver is the transient case by definition.
-                Err(_) => Err(ATMError::TransportError(format!(
-                    "unpacking the inbound TSP frame did not complete within {TSP_UNPACK_TIMEOUT:?}"
-                ))),
-            };
-        match attempt_result {
-            Ok(v) => break v,
-            // Not for a key that is not available yet: it will not be moments
-            // later, and whoever sends such frames must not slow this stream.
-            Err(e)
-                if is_transient_unpack_error(&e)
-                    && !matches!(e, ATMError::KeyNotAvailable(_))
-                    && attempt < TSP_UNPACK_MAX_ATTEMPTS =>
-            {
-                // A resolver hiccup must not cost us the frame. Retry in-process
-                // rather than waiting for the next redelivery — the bytes are
-                // still in hand, and the stream is sequential, so the budget is
-                // deliberately tight.
-                tracing::warn!(
-                    error = %e,
-                    attempt,
-                    "failed to unpack inbound TSP frame — retrying in {backoff:?}",
-                );
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(TSP_UNPACK_MAX_BACKOFF);
-                attempt += 1;
-            }
-            Err(e) if is_transient_unpack_error(&e) => {
-                // Out of in-process attempts on a failure that may still clear
-                // — a resolver outage, or a sender whose key state is not yet
-                // confirmed after a silence (Rev 3 §7.4.2). Deleting it would
-                // lose a message that may well be valid, so it is left at the
-                // mediator (this stream polls with `auto_delete = false`) and
-                // offered again — for an hour, after which it counts as one
-                // that can never unpack.
-                if atm.give_up_on_frame(profile, &ack, packed, &e) {
-                    release_frame(atm, profile, &ack).await;
-                }
-                return None;
-            }
-            Err(e) => {
-                // Bytes that can never unpack.
-                //
-                // Delete the frame. This stream polls with `auto_delete = false`,
-                // so the mediator still holds it, and a frame that never becomes
-                // an `Inbound` never reaches the delivery layer that would ack it
-                // — the ack handle computed above is the only chance anyone gets
-                // to release it. Left alone it is redelivered on every reconnect
-                // and every restart until the mediator's own expiry, which is how
-                // a single unresolvable sender turns into a permanent boot-time
-                // error on the receiving node.
-                //
-                // Only a deterministic failure gets here: a transient one (a
-                // resolver outage, unconfirmed key state) is left queued above,
-                // so an outage longer than the retry budget does not discard a
-                // frame that would have been valid. Logged at error level, with
-                // the frame id, so the deletion is auditable.
-                tracing::error!(
-                    error = %e,
-                    attempts = attempt,
-                    frame = %ack,
-                    "cannot unpack an inbound TSP frame — deleting it from the mediator so it \
-                     stops being redelivered",
-                );
+    // Tried once. A failure that may clear is tried again when the frame is
+    // offered again, not here, where every other frame would wait for it.
+    let tsp = atm.tsp();
+    let unpack = tsp.unpack_queued_message(profile, &qb2);
+    let attempt = tokio::time::timeout(TSP_UNPACK_TIMEOUT, unpack)
+        .await
+        .unwrap_or_else(|_| {
+            // A hung resolver is the transient case by definition.
+            Err(ATMError::TransportError(format!(
+                "unpacking the inbound TSP frame did not complete within {TSP_UNPACK_TIMEOUT:?}"
+            )))
+        });
+    let unpacked = match attempt {
+        Ok(v) => v,
+        Err(e) if is_transient_unpack_error(&e) => {
+            // A failure that may still clear — a resolver outage, or a sender
+            // whose key state is not yet confirmed after a silence (Rev 3
+            // §7.4.2). Deleting it would lose a message that may well be
+            // valid, so it is left at the mediator (this stream polls with
+            // `auto_delete = false`) and offered again — for an hour, after
+            // which it counts as one that can never unpack.
+            if atm.give_up_on_frame(profile, &ack, packed, &e) {
                 release_frame(atm, profile, &ack).await;
-                return None;
             }
+            return None;
+        }
+        Err(e) => {
+            // Bytes that can never unpack.
+            //
+            // Delete the frame. This stream polls with `auto_delete = false`,
+            // so the mediator still holds it, and a frame that never becomes
+            // an `Inbound` never reaches the delivery layer that would ack it
+            // — the ack handle computed above is the only chance anyone gets
+            // to release it. Left alone it is redelivered on every reconnect
+            // and every restart until the mediator's own expiry, which is how
+            // a single unresolvable sender turns into a permanent boot-time
+            // error on the receiving node.
+            //
+            // Only a deterministic failure gets here. Logged at error level,
+            // with the frame id, so the deletion is auditable.
+            tracing::error!(
+                error = %e,
+                frame = %ack,
+                "cannot unpack an inbound TSP frame — deleting it from the mediator so it \
+                 stops being redelivered",
+            );
+            release_frame(atm, profile, &ack).await;
+            return None;
         }
     };
     // Each kind is answered here or handed up; none may fall through to the
@@ -516,28 +470,20 @@ async fn tsp_to_inbound(atm: &ATM, profile: &Arc<ATMProfile>, packed: &str) -> O
             // there is no relationship for a consumer to make a decision
             // about, and handing it one to answer would invite a reply to a
             // message TSP has already discarded.
-            let recorded = match tokio::time::timeout(
+            let recorded = tokio::time::timeout(
                 TSP_RECORD_CONTROL_TIMEOUT,
                 atm.tsp()
-                    .record_incoming_control(profile, &sender, &control),
+                    .record_queued_control(profile, &sender, &control, &qb2),
             )
             .await
-            {
-                Ok(recorded) => recorded,
-                Err(_) => {
-                    // Unknown whether it was recorded. NOT released: the frame
-                    // stays at the mediator and is offered again, where
-                    // recording a repeated invite/accept is idempotent.
-                    tracing::warn!(
-                        sender = %sender,
-                        frame = %ack,
-                        timeout_secs = TSP_RECORD_CONTROL_TIMEOUT.as_secs(),
-                        "recording an inbound TSP control message timed out — leaving the frame \
-                         at the mediator for redelivery",
-                    );
-                    return None;
-                }
-            };
+            // Unknown whether it was recorded. Recording a repeated invite or
+            // accept is idempotent, so it is left and offered again.
+            .unwrap_or_else(|_| {
+                Err(ATMError::TransportError(format!(
+                    "recording the inbound TSP control message did not complete within \
+                     {TSP_RECORD_CONTROL_TIMEOUT:?}"
+                )))
+            });
             let incoming = match recorded {
                 Ok(incoming) => {
                     tracing::debug!(
@@ -547,6 +493,14 @@ async fn tsp_to_inbound(atm: &ATM, profile: &Arc<ATMProfile>, packed: &str) -> O
                         "recorded an inbound TSP control message",
                     );
                     incoming
+                }
+                // Not recorded yet: the VID it introduces is not resolved, or
+                // the store did not answer.
+                Err(e) if is_transient_unpack_error(&e) => {
+                    if atm.give_up_on_frame(profile, &ack, packed, &e) {
+                        release_frame(atm, profile, &ack).await;
+                    }
+                    return None;
                 }
                 Err(e) => {
                     tracing::debug!(
@@ -1190,6 +1144,219 @@ mod tests {
             meta.wrapping = wrapping;
             let inbound = to_inbound(msg_from("did:example:alice"), &meta).unwrap();
             assert_eq!(inbound.message.sender, None, "{wrapping:?}");
+        }
+    }
+
+    /// The inbound stream with senders whose documents have to be looked up.
+    #[cfg(feature = "tsp")]
+    mod look_ups {
+        use super::*;
+        use crate::messages::sender_documents::tests::{Answer, Hosts, Receiver, Sender, receiver};
+        use affinidi_tsp::{
+            MessageType, message::control::ControlMessage, relationship::RelationshipState,
+        };
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        fn invite() -> Vec<u8> {
+            ControlMessage::invite().encode()
+        }
+
+        fn kept(to: &Receiver, frame: &str) -> bool {
+            to.atm.inner.kept.is_kept(&to.did, &digest(frame))
+        }
+
+        async fn offer(to: &Receiver, frame: &str) -> Option<Inbound> {
+            tsp_to_inbound(&to.atm, &to.profile, frame).await
+        }
+
+        async fn relate(to: &Receiver, sender: &Sender) {
+            let store = to.atm.inner.config.relationship_store();
+            let state = RelationshipState::Bidirectional;
+            store.set(&to.did, &sender.did, state).await.unwrap();
+        }
+
+        /// What follows an invite is not refused while that one is not read.
+        #[tokio::test(start_paused = true)]
+        async fn what_follows_an_invite_waits_for_it() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let sender = Sender::new("did:web:sender.example");
+            hosts.publish(&sender, 3 * SECOND);
+            let invite = sender.tsp(&to, MessageType::Control, &invite());
+            let payload = sender.tsp(&to, MessageType::Direct, b"hello");
+            assert!(offer(&to, &invite).await.is_none());
+            tokio::time::sleep(4 * SECOND).await;
+            // Its document is there now, but the invite is still unread.
+            assert!(offer(&to, &payload).await.is_none());
+            assert!(kept(&to, &invite) && kept(&to, &payload));
+
+            assert!(offer(&to, &invite).await.is_some());
+            assert!(!kept(&to, &invite));
+            assert!(to.atm.inner.kept.is_due(&to.did, &digest(&payload)));
+            let read = offer(&to, &payload).await.expect("admitted");
+            assert_eq!(read.message.payload, b"hello");
+            assert!(!kept(&to, &payload));
+        }
+
+        /// The earlier message waits because of its own failure, not for a
+        /// document.
+        #[tokio::test(start_paused = true)]
+        async fn a_payload_waits_while_an_earlier_message_of_its_sender_is_kept() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let sender = Sender::new("did:web:sender.example");
+            hosts.publish(&sender, SECOND);
+            let first = sender.tsp(&to, MessageType::Direct, b"first");
+            let outage = ATMError::DIDError("the store is down".into());
+            let id = digest(&first);
+            assert!(!to.atm.give_up_on_frame(&to.profile, &id, &first, &outage));
+            let payload = sender.tsp(&to, MessageType::Direct, b"hello");
+            offer(&to, &payload).await;
+            tokio::time::sleep(2 * SECOND).await;
+            assert!(offer(&to, &payload).await.is_none());
+            assert!(kept(&to, &payload), "not refused");
+
+            // Without a relationship and with nothing before it, it is.
+            offer(&to, &first).await;
+            assert!(!kept(&to, &first));
+            assert!(offer(&to, &payload).await.is_none());
+            assert!(!kept(&to, &payload));
+        }
+
+        /// The earlier message may have found no room to be remembered.
+        #[tokio::test(start_paused = true)]
+        async fn a_refusal_is_not_final_when_an_earlier_message_may_be_lost() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let sender = Sender::new("did:web:sender.example");
+            hosts.publish(&sender, SECOND);
+            let e = ATMError::KeyNotAvailable("not loaded".into());
+            for n in 0..=crate::transports::websockets::receive_leg::SIGHTINGS_CAPACITY {
+                to.atm
+                    .give_up_on_frame(&to.profile, &n.to_string(), "frame", &e);
+            }
+            let payload = sender.tsp(&to, MessageType::Direct, b"hello");
+            let read = async || {
+                let qb2 = to.atm.tsp().decode(&payload).unwrap();
+                let tsp = to.atm.tsp();
+                tsp.unpack_queued_message(&to.profile, &qb2)
+                    .await
+                    .unwrap_err()
+            };
+            read().await;
+            tokio::time::sleep(2 * SECOND).await;
+            assert!(matches!(read().await, ATMError::KeyNotAvailable(_)));
+            tokio::time::sleep(16 * 60 * SECOND).await;
+            read().await;
+            tokio::time::sleep(2 * SECOND).await;
+            let e = read().await;
+            assert!(!e.is_transient_unpack_failure(), "{e}");
+        }
+
+        /// Messages that do not check out take nothing away from the sender
+        /// they name.
+        #[tokio::test(start_paused = true)]
+        async fn a_message_that_does_not_check_out_leaves_the_document_held() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let sender = Sender::new("did:web:sender.example");
+            hosts.publish(&sender, SECOND);
+            relate(&to, &sender).await;
+            let good = |text: &[u8]| sender.tsp(&to, MessageType::Direct, text);
+            let first = good(b"0");
+            offer(&to, &first).await;
+            tokio::time::sleep(2 * SECOND).await;
+            assert!(offer(&to, &first).await.is_some());
+            let other = Sender::new("did:web:sender.example");
+            for n in 1..5u8 {
+                // The host does not answer any more.
+                hosts.answer(&sender.did, Duration::ZERO, Answer::None);
+                let bad = other.tsp(&to, MessageType::Direct, &[n]);
+                assert!(offer(&to, &bad).await.is_none());
+                assert!(kept(&to, &bad));
+                assert!(offer(&to, &good(&[n])).await.is_some(), "still read");
+                tokio::time::sleep(30 * SECOND).await;
+            }
+        }
+
+        /// A look-up that found no place is no attempt, however often the
+        /// message is offered.
+        #[tokio::test(start_paused = true)]
+        async fn a_look_up_without_a_place_is_not_an_attempt() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let sender = Sender::new("did:web:sender.example");
+            hosts.publish(&sender, SECOND);
+            relate(&to, &sender).await;
+            let first = sender.tsp(&to, MessageType::Direct, b"0");
+            offer(&to, &first).await;
+            tokio::time::sleep(2 * SECOND).await;
+            assert!(offer(&to, &first).await.is_some());
+            // It changes its keys while no place is free.
+            tokio::time::sleep(60 * SECOND).await;
+            let changed = Sender::new("did:web:sender.example");
+            hosts.publish(&changed, SECOND);
+            to.use_all_places().await;
+            let message = changed.tsp(&to, MessageType::Direct, b"new key");
+            for _ in 0..5 {
+                assert!(offer(&to, &message).await.is_none());
+                assert_eq!(to.atm.inner.kept.counts(&to.did).untried, 1);
+                tokio::time::sleep(3 * SECOND).await;
+            }
+            tokio::time::sleep(10 * SECOND).await;
+            assert!(offer(&to, &message).await.is_some());
+        }
+
+        /// The VID a referral introduces is looked up before anything is
+        /// recorded, and the invite is left meanwhile.
+        #[tokio::test(start_paused = true)]
+        async fn a_referral_is_left_until_the_vid_it_introduces_is_there() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let sender = Sender::new("did:web:sender.example");
+            let introduced = Sender::new("did:web:introduced.org");
+            hosts.publish(&sender, SECOND);
+            hosts.publish(&introduced, 3 * SECOND);
+            let key = |of: &Sender| of.ed.get_private_bytes().try_into().unwrap();
+            let packed = affinidi_tsp::message::direct::pack_referral_invite(
+                &ControlMessage::invite_referral(&introduced.did),
+                &sender.did,
+                &to.did,
+                &key(&sender),
+                &key(&introduced),
+                &to.x.get_public_bytes().try_into().unwrap(),
+            );
+            let referral = to.atm.tsp().encode(&packed.unwrap().bytes);
+            relate(&to, &sender).await;
+            let began = tokio::time::Instant::now();
+            assert!(offer(&to, &referral).await.is_none());
+            tokio::time::sleep(2 * SECOND).await;
+            assert!(offer(&to, &referral).await.is_none());
+            assert_eq!(began.elapsed(), 2 * SECOND);
+            assert_eq!(to.atm.inner.kept.counts(&to.did).untried, 1);
+            tokio::time::sleep(4 * SECOND).await;
+            assert!(to.atm.inner.kept.is_due(&to.did, &digest(&referral)));
+            let read = offer(&to, &referral).await.expect("recorded");
+            assert!(matches!(
+                read.kind,
+                InboundKind::RelationshipControl { introduces: Some(did), .. }
+                    if did == introduced.did
+            ));
+            assert!(!kept(&to, &referral));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn reading_never_waits_for_a_host() {
+            let hosts = Hosts::default();
+            let to = receiver(&hosts).await;
+            let absent = Sender::new("did:web:absent.example");
+            let began = tokio::time::Instant::now();
+            for n in 0..50u8 {
+                let message = absent.tsp(&to, MessageType::Direct, &[n]);
+                assert!(offer(&to, &message).await.is_none());
+            }
+            assert_eq!(began.elapsed(), Duration::ZERO);
         }
     }
 }

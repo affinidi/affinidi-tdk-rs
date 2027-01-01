@@ -80,9 +80,11 @@ pub mod conformance;
 pub mod crypto_suites;
 mod date_time;
 pub mod did_vm;
+mod document_proofs;
 pub mod error;
 pub mod multi;
 pub mod options;
+mod proof_value;
 pub mod signer;
 pub mod suite_ops;
 pub mod verification_proof;
@@ -90,6 +92,7 @@ pub mod verification_proof;
 pub use caching_signer::{CachingSigner, GetPrivateBytes};
 pub use conformance::{verify_conformance, verify_conformance_with_skew};
 pub use did_vm::{DidKeyResolver, ResolvedKey, VerificationMethodResolver};
+pub use document_proofs::{MAX_DOCUMENT_PROOFS, document_proofs};
 pub use multi::{MultiVerifyResult, VerifyPolicy, verify_multi};
 
 /// W3C vc-di-bbs `bbs-2023` cryptosuite (RDF-canonical, standards-interoperable)
@@ -689,9 +692,8 @@ where
             "proofValue is missing in the proof".to_string(),
         ));
     };
-    let proof_value = multibase::decode(proof_value)
-        .map_err(|e| DataIntegrityError::MalformedProof(format!("Invalid proof value: {e}")))?
-        .1;
+    let proof_value = proof_value::decode(proof_value)
+        .map_err(|e| DataIntegrityError::MalformedProof(format!("Invalid proof value: {e}")))?;
 
     // Strip the proof_value from the proof config for re-hashing.
     let proof_config = DataIntegrityProof {

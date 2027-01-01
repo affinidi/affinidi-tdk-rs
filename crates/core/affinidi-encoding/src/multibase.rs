@@ -15,18 +15,30 @@ pub const BASE58BTC_PREFIX: char = 'z';
 /// Multibase prefix for base64url without padding (RFC 4648 §5)
 pub const BASE64URL_PREFIX: char = 'u';
 
+/// The longest string [`decode_base58btc`] accepts, in bytes, prefix included.
+///
+/// The longest one the TDK uses is a long-form did:peer:4 document, which has
+/// this limit too; a signature by SLH-DSA-SHA2-128s is about 10,730 characters.
+/// Use [`MAX_MULTIKEY_LEN`] for a key.
+pub const MAX_BASE58BTC_LEN: usize = 16 * 1024;
+
 /// Decode a base58btc multibase string (must start with 'z')
 ///
-/// Returns the decoded bytes without the prefix.
+/// Returns the decoded bytes without the prefix. A string longer than
+/// [`MAX_BASE58BTC_LEN`] is refused.
 pub fn decode_base58btc(s: &str) -> Result<Vec<u8>, EncodingError> {
     let Some(encoded) = s.strip_prefix(BASE58BTC_PREFIX) else {
         let prefix = s.chars().next().unwrap_or('\0');
         return Err(EncodingError::InvalidMultibasePrefix(prefix));
     };
+    if s.len() > MAX_BASE58BTC_LEN {
+        return Err(EncodingError::Base58TooLong {
+            len: s.len(),
+            max: MAX_BASE58BTC_LEN,
+        });
+    }
 
-    bs58::decode(encoded)
-        .into_vec()
-        .map_err(|e| EncodingError::InvalidBase58(e.to_string()))
+    crate::base58::decode(encoded)
 }
 
 /// Encode bytes as base58btc with multibase prefix 'z'
@@ -81,8 +93,7 @@ pub fn canonical_multikey_prefix(codec: Codec) -> char {
 ///
 /// The largest public key the TDK knows, ML-DSA-87 (2,592 bytes plus a
 /// 2-byte multicodec prefix), is about 3,540 characters in base58btc and
-/// 3,460 in base64url. base58 decoding costs time quadratic in the input
-/// length, so a longer string is refused before it is decoded.
+/// 3,460 in base64url. A longer string is refused before it is decoded.
 pub const MAX_MULTIKEY_LEN: usize = 8192;
 
 /// Decode the multibase layer of a Multikey: base58btc (`z`) for every
@@ -245,6 +256,22 @@ pub fn encode_multikey(codec: u64, key_bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base58btc_is_decoded_up_to_a_limit() {
+        // Digits of any value; "1" alone would cost nothing.
+        let text = |len: usize| format!("z{}", "z".repeat(len - 1));
+        assert!(decode_base58btc(&text(MAX_BASE58BTC_LEN)).is_ok());
+        let began = std::time::Instant::now();
+        for len in [MAX_BASE58BTC_LEN + 1, 1024 * 1024] {
+            let refused = decode_base58btc(&text(len));
+            assert!(
+                matches!(refused, Err(EncodingError::Base58TooLong { len: l, .. }) if l == len)
+            );
+            assert!(validate_base58btc(&text(len)).is_err());
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn test_decode_base58btc() {

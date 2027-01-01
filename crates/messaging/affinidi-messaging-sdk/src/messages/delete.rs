@@ -110,8 +110,12 @@ impl ATM {
                     "No mediator URL found".to_string(),
                 ));
             };
-            self.delete_messages_with_token(&mediator_url, &tokens.access_token, messages)
-                .await
+            let response = self
+                .delete_messages_with_token(&mediator_url, &tokens.access_token, messages)
+                .await?;
+            let deleted = response.success.len() as u64;
+            self.inner.kept.note_deleted(&profile.inner.did, deleted);
+            Ok(response)
         }
         .instrument(_span)
         .await

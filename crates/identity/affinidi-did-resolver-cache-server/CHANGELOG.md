@@ -1,5 +1,12 @@
 # Affinidi DID Resolver Cache Server
 
+## [0.15.2] - 2026-12-31
+
+Requires affinidi-did-resolver-cache-sdk 0.11.9
+
+- A deactivated DID, for which that version has an error of its own, is answered with status 400, as
+  before.
+
 ## [0.15.1] - 2026-12-15
 
 Moves to didwebvh-rs 0.11 and affinidi-did-resolver-cache-sdk 0.11.3, so the server and its SDK share one didwebvh-rs. No source change.

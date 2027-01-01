@@ -446,7 +446,7 @@ impl DIDCacheClient {
         // A cache server that predates the deactivation check still
         // serves the retired document; the log it sent says otherwise.
         if result.1.deactivated {
-            return Err(DIDCacheError::DIDError(
+            return Err(DIDCacheError::Deactivated(
                 crate::resolver::network_resolvers::webvh_deactivated(did).to_string(),
             ));
         }

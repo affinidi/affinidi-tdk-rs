@@ -1,5 +1,19 @@
 # Affinidi Encoding Changelog
 
+## [0.2.6] - 2026-12-31
+
+A maximum length for base58btc strings
+
+- **Changed: `decode_base58btc` and `validate_base58btc` accept at most
+  `MAX_BASE58BTC_LEN` (16,384) bytes**, and refuse a longer string with
+  `EncodingError::Base58TooLong`. The Multikey decoders keep their lower limit,
+  `MAX_MULTIKEY_LEN`.
+- **Added: `MAX_BASE58BTC_LEN` and `EncodingError::Base58TooLong`** (the enum is
+  `#[non_exhaustive]`).
+- **Changed: strings of more than 200 characters are decoded by code of this
+  crate**, which works on 64 bits at a time where bs58 works on 8. The results are
+  the same.
+
 ## [0.2.5] - 2026-12-20
 
 Added the ML-KEM-512 public-key multicodec constant

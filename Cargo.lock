@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-authentication"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.11"
+version = "0.6.12"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-pkh"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-server"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-traits"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "affinidi-did-common",
  "thiserror 2.0.27",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-delivery"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm-service"
-version = "0.50.0"
+version = "0.51.0"
 dependencies = [
  "affinidi-did-authentication",
  "affinidi-did-common",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm-v1"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-messaging-core",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.62.0"
+version = "0.63.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.7.7"
+version = "0.7.8"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "did-ebsi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",

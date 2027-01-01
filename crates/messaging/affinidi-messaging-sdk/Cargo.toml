@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.62.0"
+version = "0.63.0"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -61,7 +61,7 @@ affinidi-messaging-didcomm = { path = "../affinidi-messaging-didcomm", version =
 affinidi-messaging-core = { path = "../affinidi-messaging-core", version = "0.1.13" }
 ## The delivery layer's receipt contract (`ReceiptPacker`), which
 ## `delivery::AtmReceiptPacker` implements over this SDK.
-affinidi-messaging-delivery = { path = "../affinidi-messaging-delivery", version = "0.4.0" }
+affinidi-messaging-delivery = { path = "../affinidi-messaging-delivery", version = "0.4.1" }
 ## Trust Tasks runtime. The task types themselves are generated at build time
 ## from the versions pinned in trust-tasks.lock (see build.rs and `crate::tasks`),
 ## so no prebuilt specification module is compiled.
@@ -72,13 +72,13 @@ trust-tasks-rs = { version = "0.49.0", default-features = false }
 trust-tasks-proof = { version = "0.51.1", default-features = false, features = ["affinidi"] }
 affinidi-time = { version = "0.1", path = "../../core/affinidi-time" }
 ## Optional: Trust Spanning Protocol (activated by the `tsp` feature)
-affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.5", optional = true }
+affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.8", optional = true }
 ## Async trait support for the pluggable TSP `RelationshipStore` (tsp feature only).
 async-trait.workspace = true
 ## Pure-TSP auth handler needs the resolver-cache types named by the
 ## `CustomAuthHandler` trait it implements (tsp feature only).
 # Always on: unpack classifies a resolver failure by its error type.
-affinidi-did-resolver-cache-sdk = { version = "0.11.8", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+affinidi-did-resolver-cache-sdk = { version = "0.11.9", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 ## The HTTP client type `affinidi-tdk-common` hands out. Named directly so a
 ## non-success response can be read into `HttpStatusError` with its headers.
 ## Named only to recognise hyper's `IncompleteMessage` / closed-connection
@@ -92,8 +92,8 @@ reqwest = { workspace = true, features = ["default", "rustls", "json"] }
 ## SDK depends on nothing from the mediator.
 affinidi-messaging-mediator-types = { path = "../affinidi-messaging-mediator-types", version = "0.2" }
 affinidi-did-authentication = { version = "0.7.0", path = "../../identity/affinidi-did-authentication" }
-affinidi-did-common = { version = "0.6.9", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
-affinidi-encoding = { version = "0.2.3", path = "../../core/affinidi-encoding" }
+affinidi-did-common = { version = "0.6.12", path = "../../identity/affinidi-did-common", features = ["key-agreement"] }
+affinidi-encoding = { version = "0.2.6", path = "../../core/affinidi-encoding" }
 affinidi-secrets-resolver = { version = "0.7.6", path = "../../core/affinidi-secrets-resolver" }
 ## Shared background-task supervision (delete-handler restart + health)
 affinidi-task-utils = { version = "0.2", path = "../../core/affinidi-task-utils" }
@@ -128,7 +128,7 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 # A did:scid sender, from a signed did:webvh log served on loopback.
 didwebvh-rs = "0.11"
-affinidi-did-resolver-cache-sdk = { version = "0.11.8", path = "../../identity/affinidi-did-resolver-cache-sdk" }
+affinidi-did-resolver-cache-sdk = { version = "0.11.9", path = "../../identity/affinidi-did-resolver-cache-sdk" }
 clap = { workspace = true, features = ["derive"] }
 console = "0.16"
 dialoguer = "0.12"

@@ -23,6 +23,9 @@ pub enum EncodingError {
     #[error("Multikey is {len} bytes long, more than the {max} allowed")]
     MultikeyTooLong { len: usize, max: usize },
 
+    #[error("base58 text is {len} bytes long, more than the {max} allowed")]
+    Base58TooLong { len: usize, max: usize },
+
     #[error("Invalid multicodec: {0}")]
     InvalidMulticodec(String),
 

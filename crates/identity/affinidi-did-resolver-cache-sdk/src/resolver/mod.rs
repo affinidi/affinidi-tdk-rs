@@ -24,6 +24,7 @@ impl DIDCacheClient {
                 if let Some(result) = resolver.resolve_versioned(did).await {
                     return result.map_err(|e| match e {
                         ResolverError::NetworkFetch(fetch) => DIDCacheError::NetworkFetch(fetch),
+                        ResolverError::Deactivated(e) => DIDCacheError::Deactivated(e),
                         other => DIDCacheError::DIDError(other.to_string()),
                     });
                 }

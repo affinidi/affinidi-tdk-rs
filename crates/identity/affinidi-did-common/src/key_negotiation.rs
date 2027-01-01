@@ -20,9 +20,11 @@
 
 use affinidi_crypto::jose::key_agreement::{Curve, PublicKeyAgreement};
 
-#[cfg(feature = "post-quantum")]
-use crate::verification_method::VerificationMethod;
-use crate::{Document, DocumentExt, verification_method::VerificationRelationship};
+use crate::{
+    Document, DocumentExt,
+    key_limits::{DecodedKey, DocumentKeys},
+    verification_method::{VerificationMethod, VerificationRelationship},
+};
 
 /// Default curve preference, most-preferred first.
 ///
@@ -112,24 +114,18 @@ pub fn resolve_public_key_agreement(
     doc: &Document,
     kid: &str,
 ) -> Result<PublicKeyAgreement, KeyNegotiationError> {
-    let vm = doc
-        .key_agreement
-        .iter()
-        .filter_map(|ka| match ka {
-            VerificationRelationship::VerificationMethod(vm) if vm.id.as_str() == kid => {
-                Some(vm.as_ref())
-            }
-            _ => None,
-        })
-        .next()
-        .or_else(|| doc.get_verification_method(kid))
-        .ok_or_else(|| KeyNegotiationError::NotFound(kid.to_string()))?;
-
-    let (codec, key_bytes) = vm
+    let vm =
+        key_agreement_vm(doc, kid).ok_or_else(|| KeyNegotiationError::NotFound(kid.to_string()))?;
+    let key = vm
         .decode_public_key()
         .map_err(|e| KeyNegotiationError::InvalidMaterial(e.to_string()))?;
+    public_key_agreement(&key)
+}
 
-    let curve = match codec {
+fn public_key_agreement(
+    (codec, key_bytes): &DecodedKey,
+) -> Result<PublicKeyAgreement, KeyNegotiationError> {
+    let curve = match *codec {
         affinidi_encoding::X25519_PUB => Curve::X25519,
         affinidi_encoding::P256_PUB => Curve::P256,
         affinidi_encoding::SECP256K1_PUB => Curve::K256,
@@ -138,26 +134,31 @@ pub fn resolve_public_key_agreement(
         other => return Err(KeyNegotiationError::UnsupportedCodec(other)),
     };
 
-    PublicKeyAgreement::from_raw_bytes(curve, &key_bytes)
+    PublicKeyAgreement::from_raw_bytes(curve, key_bytes)
         .map_err(|e| KeyNegotiationError::InvalidKeyBytes(e.to_string()))
 }
 
 /// Resolve the recipient's advertised key-agreement keys, preserving
 /// document order and skipping entries that do not resolve to a supported
-/// curve (undecodable codecs, unsupported curves, bad key bytes).
+/// curve (undecodable codecs, unsupported curves, bad key bytes). A document
+/// over the limits of [`crate::key_limits`] is refused.
 fn resolve_recipient_keys<'a>(
     doc: &Document,
     recipient_ka_kids: &[&'a str],
-) -> Vec<(&'a str, PublicKeyAgreement)> {
-    recipient_ka_kids
+) -> Result<Vec<(&'a str, PublicKeyAgreement)>, KeyNegotiationError> {
+    let keys = document_keys(doc)?;
+    Ok(recipient_ka_kids
         .iter()
         .copied()
         .filter_map(|kid| {
-            resolve_public_key_agreement(doc, kid)
-                .ok()
-                .map(|pk| (kid, pk))
+            let key = keys.key(key_agreement_vm(doc, kid)?)?;
+            Some((kid, public_key_agreement(&key).ok()?))
         })
-        .collect()
+        .collect())
+}
+
+fn document_keys(doc: &Document) -> Result<DocumentKeys<'_>, KeyNegotiationError> {
+    DocumentKeys::new(doc).map_err(|e| KeyNegotiationError::InvalidMaterial(e.to_string()))
 }
 
 /// Negotiate the best authcrypt pairing from the cross-product of the
@@ -172,14 +173,15 @@ fn resolve_recipient_keys<'a>(
 /// document order) is returned.
 ///
 /// Returns [`KeyNegotiationError::NoCommonCurve`] (naming both offered sets)
-/// when no shared curve exists.
+/// when no shared curve exists, and [`KeyNegotiationError::InvalidMaterial`]
+/// for a document that lists more keys than [`crate::key_limits`] allows.
 pub fn negotiate_authcrypt<'a>(
     sender_curves: &[Curve],
     doc: &Document,
     recipient_ka_kids: &[&'a str],
     preference: &[Curve],
 ) -> Result<AuthcryptMatch<'a>, KeyNegotiationError> {
-    let recipient = resolve_recipient_keys(doc, recipient_ka_kids);
+    let recipient = resolve_recipient_keys(doc, recipient_ka_kids)?;
 
     for &curve in preference {
         if sender_curves.contains(&curve)
@@ -210,7 +212,7 @@ pub fn select_anoncrypt_key<'a>(
     recipient_ka_kids: &[&'a str],
     preference: &[Curve],
 ) -> Result<(&'a str, PublicKeyAgreement), KeyNegotiationError> {
-    let recipient = resolve_recipient_keys(doc, recipient_ka_kids);
+    let recipient = resolve_recipient_keys(doc, recipient_ka_kids)?;
 
     for &curve in preference {
         if let Some((kid, pk)) = recipient.iter().find(|(_, pk)| pk.curve() == curve) {
@@ -306,19 +308,30 @@ pub fn select_pq_key<'a>(
 /// The first `keyAgreement` key in `recipient_ka_kids` (document order) that
 /// is an ML-KEM public key of `set`, decoded and validated. Keys that fail to
 /// decode or validate are skipped.
+///
+/// `None` too for a document that lists more keys than [`crate::key_limits`]
+/// allows; [`select_anoncrypt_key`] and [`negotiate_authcrypt`] refuse it.
 #[cfg(feature = "post-quantum")]
 pub fn select_ml_kem_key<'a>(
     doc: &Document,
     recipient_ka_kids: &[&'a str],
     set: affinidi_crypto::ml_kem::ParameterSet,
 ) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKemPublicKey)> {
+    ml_kem_key(&DocumentKeys::new(doc).ok()?, recipient_ka_kids, set)
+}
+
+#[cfg(feature = "post-quantum")]
+fn ml_kem_key<'a>(
+    keys: &DocumentKeys<'_>,
+    recipient_ka_kids: &[&'a str],
+    set: affinidi_crypto::ml_kem::ParameterSet,
+) -> Option<(&'a str, affinidi_crypto::ml_kem::MlKemPublicKey)> {
     recipient_ka_kids.iter().copied().find_map(|kid| {
-        let vm = key_agreement_vm(doc, kid)?;
-        let (codec, bytes) = vm.decode_public_key().ok()?;
-        if codec != set.public_codec() {
+        let key = keys.key(key_agreement_vm(keys.document(), kid)?)?;
+        if key.0 != set.public_codec() {
             return None;
         }
-        affinidi_crypto::ml_kem::MlKemPublicKey::from_bytes(set, &bytes)
+        affinidi_crypto::ml_kem::MlKemPublicKey::from_bytes(set, &key.1)
             .ok()
             .map(|pk| (kid, pk))
     })
@@ -331,12 +344,14 @@ pub fn select_ml_kem_key<'a>(
 /// `priv`, are skipped.
 ///
 /// Unlike [`recipient_ml_kem_key`] this does not look for a service accept
-/// profile; [`recipient_hpke_10_ke_key`] adds that check.
+/// profile; [`recipient_hpke_10_ke_key`] adds that check. `None` too for a
+/// document that lists more keys than [`crate::key_limits`] allows.
 #[cfg(feature = "post-quantum")]
 pub fn select_hpke_10_ke_key<'a>(
     doc: &Document,
     recipient_ka_kids: &[&'a str],
 ) -> Option<(&'a str, affinidi_crypto::hpke_10_ke::PublicKey)> {
+    doc.check_key_limits().ok()?;
     recipient_ka_kids.iter().copied().find_map(|kid| {
         let vm = key_agreement_vm(doc, kid)?;
         let jwk: affinidi_crypto::JWK =
@@ -366,7 +381,6 @@ pub fn recipient_hpke_10_ke_key<'a>(
 
 /// The verification method `kid` names, embedded in `keyAgreement` or listed
 /// in `verificationMethod`.
-#[cfg(feature = "post-quantum")]
 fn key_agreement_vm<'d>(doc: &'d Document, kid: &str) -> Option<&'d VerificationMethod> {
     doc.key_agreement
         .iter()
@@ -409,10 +423,11 @@ pub fn recipient_ml_kem_key<'a>(
     if !advertises_pq_hybrid(doc) {
         return None;
     }
+    let keys = DocumentKeys::new(doc).ok()?;
     affinidi_crypto::ml_kem::ParameterSet::ALL
         .iter()
         .copied()
-        .find_map(|set| select_ml_kem_key(doc, recipient_ka_kids, set))
+        .find_map(|set| ml_kem_key(&keys, recipient_ka_kids, set))
 }
 
 /// Deduplicate curves preserving first-seen order, for stable, readable

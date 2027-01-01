@@ -275,8 +275,8 @@ fn parse_derived_proof_value(proof_value: &str) -> Result<DerivedProofValue, Dat
     if !proof_value.starts_with('u') {
         return Err(malformed("proofValue must be multibase base64url ('u')"));
     }
-    let (_base, bytes) =
-        multibase::decode(proof_value).map_err(|e| malformed(&format!("multibase: {e}")))?;
+    let bytes = crate::proof_value::decode(proof_value)
+        .map_err(|e| malformed(&format!("multibase: {e}")))?;
     if bytes.len() < 3 || bytes[..3] != CBOR_PREFIX_DERIVED {
         return Err(malformed("proofValue is not a bbs-2023 derived proof"));
     }
@@ -616,8 +616,8 @@ fn parse_base_proof_value(proof_value: &str) -> Result<BaseProofValue, DataInteg
     if !proof_value.starts_with('u') {
         return Err(malformed("proofValue must be multibase base64url ('u')"));
     }
-    let (_base, bytes) =
-        multibase::decode(proof_value).map_err(|e| malformed(&format!("multibase: {e}")))?;
+    let bytes = crate::proof_value::decode(proof_value)
+        .map_err(|e| malformed(&format!("multibase: {e}")))?;
     if bytes.len() < 3 || bytes[..3] != CBOR_PREFIX_BASE {
         return Err(malformed("proofValue is not a bbs-2023 base proof"));
     }
@@ -846,8 +846,8 @@ fn parse_pseudonym_base_proof_value(
     if !proof_value.starts_with('u') {
         return Err(malformed("proofValue must be multibase base64url ('u')"));
     }
-    let (_b, bytes) =
-        multibase::decode(proof_value).map_err(|e| malformed(&format!("multibase: {e}")))?;
+    let bytes = crate::proof_value::decode(proof_value)
+        .map_err(|e| malformed(&format!("multibase: {e}")))?;
     if bytes.len() < 3 || bytes[..3] != CBOR_PREFIX_BASE_PSEUDONYM {
         return Err(malformed(
             "proofValue is not a bbs-2023 pseudonym base proof",
@@ -1094,8 +1094,8 @@ fn parse_pseudonym_derived_proof_value(
     if !proof_value.starts_with('u') {
         return Err(malformed("proofValue must be multibase base64url ('u')"));
     }
-    let (_b, bytes) =
-        multibase::decode(proof_value).map_err(|e| malformed(&format!("multibase: {e}")))?;
+    let bytes = crate::proof_value::decode(proof_value)
+        .map_err(|e| malformed(&format!("multibase: {e}")))?;
     if bytes.len() < 3 || bytes[..3] != CBOR_PREFIX_DERIVED_PSEUDONYM {
         return Err(malformed(
             "proofValue is not a bbs-2023 pseudonym derived proof",

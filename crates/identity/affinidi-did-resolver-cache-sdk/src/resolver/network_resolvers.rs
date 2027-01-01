@@ -246,7 +246,7 @@ impl AsyncResolver for WebvhResolver {
             Some(match resolution {
                 Ok((_, metadata)) if metadata.deactivated => {
                     tracing::warn!("did:webvh {did_str} is deactivated; refusing its document");
-                    Err(ResolverError::ResolutionFailed(
+                    Err(ResolverError::Deactivated(
                         webvh_deactivated(&did_str).to_string(),
                     ))
                 }
@@ -835,6 +835,10 @@ fn scid_error(e: did_scid::errors::DIDSCIDError) -> ResolverError {
             "no source is known for this did:scid; resolve it once with its ?src= DID URL"
                 .to_string(),
         ),
+        deactivated @ (did_scid::errors::DIDSCIDError::Deactivated(_)
+        | did_scid::errors::DIDSCIDError::WebVHError(
+            didwebvh_rs::DIDWebVHError::DeactivatedError(_),
+        )) => ResolverError::Deactivated(deactivated.to_string()),
         other => {
             error!("did:scid resolution error: {other:?}");
             ResolverError::ResolutionFailed(other.to_string())

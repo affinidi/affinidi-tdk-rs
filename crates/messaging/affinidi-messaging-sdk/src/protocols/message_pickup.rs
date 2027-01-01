@@ -15,7 +15,10 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use tracing::{Instrument, Level, debug, span, warn};
 use uuid::Uuid;
 
@@ -101,6 +104,8 @@ enum RejectKind {
     /// of our keys that is not loaded). Left at the mediator, within the
     /// bounds of [`crate::messages::kept`].
     Kept,
+    /// Not read yet: a DID document it needs is being looked up.
+    Waits,
 }
 
 /// A rejected delivery attachment: what went wrong, the raw payload as
@@ -196,11 +201,7 @@ async fn classify_packed(
     // not surfaced.
     match atm
         .inner
-        .unpack_with(
-            &decoded,
-            atm.inner.config.unpack_policy(),
-            Some(&profile.inner.did),
-        )
+        .unpack_queued(&decoded, Some(&profile.inner.did))
         .await
     {
         // The message keeps the id its sender gave it, so a reply threads to
@@ -231,6 +232,14 @@ async fn classify_packed(
         Err(e @ (ATMError::UnexpectedEnvelope(_) | ATMError::AddressingMismatch(_))) => {
             forget();
             reject(RejectKind::PolicyRejected, decoded, e.to_string())
+        }
+        // What it needs is being looked up.
+        Err(e) if matches!(e, ATMError::NotYet(_)) => {
+            let hash = sha256::digest(decoded.as_str());
+            let id = id.unwrap_or(&hash);
+            let kept = &atm.inner.kept;
+            kept.unreadable(&atm.inner.config, &profile.inner.did, id, None, &e);
+            reject(RejectKind::Waits, decoded, e.to_string())
         }
         // As on the live stream: kept for a while when it may still become
         // readable, given up otherwise.
@@ -265,6 +274,11 @@ async fn delete_if_present(atm: &ATM, profile: &Arc<ATMProfile>, id: &Option<Str
 /// and the most a mediator returns for one.
 const DEFAULT_DELIVERY: usize = 10;
 const MAX_DELIVERY: usize = 100;
+
+/// How long one drain waits for the DID documents of senders, all told. What
+/// is not read by then is left for the next.
+/// Longer than one look-up may take, as that may have to wait for a place.
+const DOCUMENTS_WAIT: Duration = Duration::from_secs(25);
 
 /// Bounds on one drain's requests while all it finds are messages to keep.
 const MAX_DELIVERY_ROUNDS: usize = 10;
@@ -456,7 +470,7 @@ impl Reader {
         #[cfg(not(feature = "tsp"))]
         let caller_acks = false;
         let left = match rejected.kind {
-            RejectKind::Kept => return Settled::Left(id),
+            RejectKind::Kept | RejectKind::Waits => return Settled::Left(id),
             RejectKind::Undeliverable => false,
             RejectKind::PolicyRejected => {
                 !caller_acks && !atm.inner.config.purge_policy_rejected_messages()
@@ -480,6 +494,57 @@ impl Reader {
             delete_if_present(atm, profile, &id).await;
         }
         Settled::Rejected(id)
+    }
+}
+
+/// Settle the messages `waiting` for DID documents, each a place in `settled`
+/// and the message, once those are there. The ones that still wait at
+/// `wait_until`, or when no look-up is under way, stay left. Returns how many the caller can take.
+async fn settle_waiting(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    reader: Reader,
+    mut waiting: Vec<(usize, String)>,
+    wait_until: Instant,
+    settled: &mut [Settled],
+) -> usize {
+    let documents = &atm.inner.kept.documents;
+    let mut changed = documents.subscribe();
+    let mut taken = 0;
+    loop {
+        let mut still = Vec::new();
+        for (place, raw) in waiting {
+            let id = settled[place].id().map(str::to_string);
+            let hash = || sha256::digest(raw.as_str());
+            if !documents.due(&id.clone().unwrap_or_else(hash)) {
+                still.push((place, raw));
+                continue;
+            }
+            match classify_packed(atm, profile, id.as_deref(), raw).await {
+                Classified::Rejected(Rejected {
+                    kind: RejectKind::Waits,
+                    raw,
+                    ..
+                }) => still.push((place, raw)),
+                classified => {
+                    let one = reader.settle(atm, profile, id, classified).await;
+                    taken += usize::from(one.is_taken());
+                    settled[place] = one;
+                }
+            }
+        }
+        waiting = still;
+        let is_coming = |(place, raw): &(usize, String)| match settled[*place].id() {
+            Some(id) => documents.is_coming(id),
+            None => documents.is_coming(&sha256::digest(raw.as_str())),
+        };
+        if !waiting.iter().any(is_coming) {
+            return taken;
+        }
+        let more = tokio::time::timeout_at(wait_until, changed.changed()).await;
+        if !matches!(more, Ok(Ok(()))) {
+            return taken;
+        }
     }
 }
 
@@ -1326,6 +1391,7 @@ impl MessagePickup {
         let did = &profile.inner.did;
         // Without a websocket nothing else looks.
         atm.inner.look_for_awaited_keys(did).await;
+        let wait_until = Instant::now() + DOCUMENTS_WAIT;
         let mut settled = Vec::new();
         // Each round but the last finds more messages to keep, so the next
         // asks for more, until the most a mediator returns.
@@ -1336,7 +1402,15 @@ impl MessagePickup {
                 return Ok(settled);
             };
             let taken = self
-                .settle(atm, profile, &attachments, limit, reader, &mut settled)
+                .settle(
+                    atm,
+                    profile,
+                    &attachments,
+                    limit,
+                    reader,
+                    wait_until,
+                    &mut settled,
+                )
                 .await;
             if taken > 0 || attachments.len() < ask {
                 kept.set_behind(did, false);
@@ -1347,7 +1421,7 @@ impl MessagePickup {
             }
         }
         if let Err(e) = self
-            .read_past_kept(atm, profile, limit, queue, reader, &mut settled)
+            .read_past_kept(atm, profile, limit, queue, reader, wait_until, &mut settled)
             .await
         {
             if kept.set_behind(did, true) {
@@ -1366,6 +1440,7 @@ impl MessagePickup {
 
     /// Read `profile`'s queue over REST, which can start after a given message,
     /// from behind the kept messages.
+    #[allow(clippy::too_many_arguments)]
     async fn read_past_kept(
         &self,
         atm: &ATM,
@@ -1373,6 +1448,7 @@ impl MessagePickup {
         limit: usize,
         queue: &impl Queue,
         reader: Reader,
+        wait_until: Instant,
         settled: &mut Vec<Settled>,
     ) -> Result<(), ATMError> {
         let kept = &atm.inner.kept;
@@ -1392,13 +1468,25 @@ impl MessagePickup {
                     && !waits
                     && !is_settled(settled, Some(&element.msg_id))
                 {
-                    let classified =
-                        classify_packed(atm, profile, Some(&element.msg_id), frame).await;
-                    let one = reader
-                        .settle(atm, profile, Some(element.msg_id), classified)
-                        .await;
-                    taken += usize::from(one.is_taken());
-                    settled.push(one);
+                    let id = element.msg_id;
+                    let mut waiting = Vec::new();
+                    match classify_packed(atm, profile, Some(&id), frame).await {
+                        Classified::Rejected(Rejected {
+                            kind: RejectKind::Waits,
+                            raw,
+                            ..
+                        }) => {
+                            waiting.push((settled.len(), raw));
+                            settled.push(Settled::Left(Some(id)));
+                        }
+                        classified => {
+                            let one = reader.settle(atm, profile, Some(id), classified).await;
+                            taken += usize::from(one.is_taken());
+                            settled.push(one);
+                        }
+                    }
+                    taken +=
+                        settle_waiting(atm, profile, reader, waiting, wait_until, settled).await;
                 }
                 if taken == 0
                     && let Some(stream_id) = element.receive_id
@@ -1418,6 +1506,7 @@ impl MessagePickup {
 
     /// Settle `attachments` for `reader`, stopping once it has `limit` to take.
     /// Returns how many it has.
+    #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
         atm: &ATM,
@@ -1425,11 +1514,13 @@ impl MessagePickup {
         attachments: &[Attachment],
         limit: usize,
         reader: Reader,
+        wait_until: Instant,
         settled: &mut Vec<Settled>,
     ) -> usize {
         let mut taken = 0;
+        let mut waiting = Vec::new();
         for attachment in attachments {
-            if taken >= limit {
+            if taken + waiting.len() >= limit {
                 break;
             }
             // Without an id it can't be acked individually; leaving it queued
@@ -1443,13 +1534,23 @@ impl MessagePickup {
                 continue;
             }
             let classified = classify_attachment(atm, profile, attachment).await;
+            if let Classified::Rejected(Rejected {
+                kind: RejectKind::Waits,
+                raw,
+                ..
+            }) = classified
+            {
+                waiting.push((settled.len(), raw));
+                settled.push(Settled::Left(attachment.id.clone()));
+                continue;
+            }
             let one = reader
                 .settle(atm, profile, attachment.id.clone(), classified)
                 .await;
             taken += usize::from(one.is_taken());
             settled.push(one);
         }
-        taken
+        taken + settle_waiting(atm, profile, reader, waiting, wait_until, settled).await
     }
 
     /// Send a Message-Pickup 3.0 delivery-request and return the mediator's
@@ -1580,8 +1681,16 @@ impl MessagePickup {
     ) -> Vec<Settled> {
         let mut settled = Vec::new();
         let attachments = message.attachments.as_deref().unwrap_or_default();
-        self.settle(atm, profile, attachments, usize::MAX, reader, &mut settled)
-            .await;
+        self.settle(
+            atm,
+            profile,
+            attachments,
+            usize::MAX,
+            reader,
+            Instant::now() + DOCUMENTS_WAIT,
+            &mut settled,
+        )
+        .await;
         settled
     }
 
@@ -3511,5 +3620,54 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A drain from an empty document cache reads what a slow host's document
+    /// is needed for, in order, and waits no longer than that can help.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_waits_a_while_for_the_documents_of_senders() {
+        use crate::messages::sender_documents::tests::{Answer, Hosts, Sender, receiver};
+        let second = Duration::from_secs(1);
+        let hosts = Hosts::default();
+        let to = receiver(&hosts).await;
+        let slow = Sender::new("did:web:slow.example");
+        let quick = Sender::new("did:web:quick.org");
+        let absent = Sender::new("did:web:absent.net");
+        let failing = Sender::new("did:web:failing.net");
+        hosts.publish(&slow, 12 * second);
+        hosts.publish(&quick, second);
+        hosts.answer(&failing.did, second, Answer::Failure);
+        let drain = async |frames: Vec<String>| {
+            let began = Instant::now();
+            let queue = FakeQueue::new(frames, true);
+            let settled = MessagePickup {}
+                .drain(&to.atm, &to.profile, Some(10), &queue, Reader::Messages)
+                .await
+                .unwrap();
+            let read = messages_of(settled).into_iter().map(|(m, _)| m.id);
+            (read.collect::<Vec<_>>(), began.elapsed())
+        };
+        let frames = vec![
+            slow.didcomm(&to, "1"),
+            quick.didcomm(&to, "2"),
+            slow.didcomm(&to, "3"),
+        ];
+        let (read, took) = drain(frames).await;
+        assert_eq!(read, ["1", "2", "3"]);
+        assert!(took < 13 * second, "{took:?}");
+
+        let frames = vec![absent.didcomm(&to, "4"), quick.didcomm(&to, "5")];
+        let (read, took) = drain(frames).await;
+        assert_eq!(read, ["5"]);
+        assert!(took <= DOCUMENTS_WAIT, "{took:?}");
+
+        // Nothing is under way for this one after its look-up failed.
+        let frames = vec![failing.didcomm(&to, "6")];
+        let (read, took) = drain(frames).await;
+        assert!(read.is_empty() && took < 3 * second, "{took:?}");
+        // Nor for the next, as it is not looked up again so soon.
+        let frames = vec![failing.didcomm(&to, "7")];
+        let (read, took) = drain(frames).await;
+        assert!(read.is_empty() && took < second, "{took:?}");
     }
 }

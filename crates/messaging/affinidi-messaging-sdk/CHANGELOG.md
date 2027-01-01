@@ -1,5 +1,56 @@
 # Changelog
 
+## [0.63.0] - 2026-12-31
+
+The DID documents of senders are looked up in the background
+
+**Breaking (R3.6): when a queued message is read, and which failures are final, changes.** No signature
+does.
+
+- **Changed: a DID document that lists more than 64 keys in one verification relationship, or more
+  than 8 of over 200 characters, is refused** (affinidi-did-common 0.6.12).
+- **Changed (receive behaviour): a message that is still queued at the mediator does not wait for the
+  DID document of its sender or signer.** When the document is not held, the message stays queued, the
+  document is looked up in the background, and the message is offered again as soon as it is there.
+  Other messages are read meanwhile. This holds for DIDComm and TSP on the live stream and in the
+  delivery adapter.
+  - DIDComm messages that need the same document are read in the order they came, and so are TSP
+    messages; there is no order between the two protocols. A TSP message is not
+    refused for want of a relationship while an earlier message of its sender is not read yet.
+  - Look-ups end after 20 seconds, and are limited in number, in all and for one domain. Up to half
+    of them go to senders verified before whose documents come quickly; everybody else takes turns.
+    While the documents of 200 other domains do not come, a new sender is read after about 5 minutes,
+    and later when its own domain is one of those. A community whose domain nobody else uses is not
+    affected by the latter.
+    The documents of active senders are renewed before they expire.
+  - Waiting for a look-up is no failed attempt to read the message. A look-up that failed is.
+- **Changed: a pickup drain waits up to 25 seconds in all** for the documents its messages need, and
+  only while a look-up is under way. A message not read by then stays queued for the next drain.
+- **Changed: what a host answers in place of a document is not final.** A message is kept, and tried
+  again within the known limits (three attempts and one hour), whatever the reason its sender's
+  document could not be read. Final are only an unsupported DID method and a DID that is malformed or
+  derives its document from itself. A TSP message whose sender's document lists no usable key is
+  refused after a second look at least five minutes later.
+- **Changed:** a cached document stays while a later version of it is fetched, also for TSP. That of a
+  sender found to be deactivated is dropped.
+- **Added:** `ATMError::NotYet`, transient: something the message needs is not there yet.
+- **Added:** `TspOps::unpack_queued_message` and `TspOps::record_queued_control`, for an application that
+  handles the TSP frames of the live stream itself. `unpack_message` and `record_incoming_control` wait
+  for the outcome, as before.
+- **Added:** `ATM::hand_back_frame`, for a frame that was not looked at because an earlier copy of it is
+  still being handled.
+- **Changed: repeated redeliveries of the inbox are limited.** A connection asks the mediator for up to 5
+  in a row, as often as every 5 seconds as before, and then for one a minute, and one more for every 10
+  messages deleted. A message the mediator could not push is then offered within a minute. If its
+  sender's document has to be looked up while 64 other messages wait here, it is read at the next
+  redelivery, after about 2 minutes. A document that was found is kept for 3 minutes for that.
+- **Dependency:** affinidi-messaging-delivery 0.4.1, which bounds the length of ids, thread ids, senders
+  and recipients in received messages.
+- **At least once:** a drain over REST beside a live connection can hand on a message that the other has
+  read already, a little more often than before.
+- With `with_inbox_resync(false)` or `skip_toggle_live_delivery`, waiting messages past the 64 that are
+  held here come with the next connection or drain.
+
 ## [0.62.0] - 2026-12-30
 
 trust-tasks-rs 0.49 and trust-tasks-proof 0.51.1

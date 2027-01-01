@@ -407,11 +407,15 @@ mod resolver_impl {
 
     /// The [`ResolverError`] for a failed did:webs resolution: a failed fetch
     /// (with its URL, status and `Retry-After` when the host answered) is
-    /// [`ResolverError::NetworkFetch`], everything else
+    /// [`ResolverError::NetworkFetch`], a deactivated identifier
+    /// [`ResolverError::Deactivated`], everything else
     /// [`ResolverError::ResolutionFailed`].
     pub(crate) fn resolver_error(err: DidWebsError) -> ResolverError {
         match err.network_error() {
             Some(network) => ResolverError::from(network),
+            None if matches!(err, DidWebsError::Deactivated(_)) => {
+                ResolverError::Deactivated(err.to_string())
+            }
             None => ResolverError::ResolutionFailed(err.to_string()),
         }
     }
@@ -458,6 +462,19 @@ mod resolver_impl {
                         .map_err(resolver_error),
                 )
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_deactivated_identifier_is_told_from_other_failures() {
+            let error = resolver_error(DidWebsError::Deactivated("did:webs:x".into()));
+            assert!(matches!(error, ResolverError::Deactivated(_)), "{error:?}");
+            let error = resolver_error(DidWebsError::DocumentMismatch("x".into()));
+            assert!(!matches!(error, ResolverError::Deactivated(_)));
         }
     }
 }

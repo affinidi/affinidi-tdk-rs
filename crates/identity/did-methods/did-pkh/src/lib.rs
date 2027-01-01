@@ -429,9 +429,7 @@ fn bip122(did: &str, address: &str, reference: &str) -> Result<Document, DidPkhE
 /// Solana accounts. The address *is* the Ed25519 public key, so unlike the
 /// other namespaces the document can carry real key material.
 fn solana(did: &str, address: &str, reference: &str) -> Result<Document, DidPkhError> {
-    let key_bytes = bs58::decode(address)
-        .into_vec()
-        .ok()
+    let key_bytes = decode_base58(address, 32)
         .filter(|bytes| bytes.len() == 32)
         .ok_or_else(|| DidPkhError::InvalidAddress {
             namespace: "solana",
@@ -511,13 +509,23 @@ fn aleo(did: &str, address: &str, reference: &str) -> Result<Document, DidPkhErr
     )
 }
 
+/// Decode base58 text of `expected_len` bytes, or `None` when it is too long for
+/// that many. The caller checks the length of what is returned.
+fn decode_base58(text: &str, expected_len: usize) -> Option<Vec<u8>> {
+    // log(256) / log(58) is 1.3657...
+    if text.len() > expected_len * 1366 / 1000 + 1 {
+        return None;
+    }
+    bs58::decode(text).into_vec().ok()
+}
+
 /// Verify a base58check string of `expected_len` decoded bytes and return its
 /// payload (without the checksum).
 ///
 /// Base58check is `payload || sha256(sha256(payload))[..4]`; upstream checked
 /// only the address prefix, so a mistyped address resolved happily.
 fn require_base58check(address: &str, expected_len: usize) -> Option<Vec<u8>> {
-    let mut decoded = bs58::decode(address).into_vec().ok()?;
+    let mut decoded = decode_base58(address, expected_len)?;
     if decoded.len() != expected_len {
         return None;
     }
@@ -604,6 +612,19 @@ pub use resolver_impl::PkhResolver;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_too_long_for_its_bytes_is_not_decoded() {
+        for len in [25, 32] {
+            let longest = bs58::encode(vec![0xff; len]).into_string();
+            assert_eq!(decode_base58(&longest, len), Some(vec![0xff; len]));
+        }
+        let began = std::time::Instant::now();
+        for len in [45, 1024 * 1024] {
+            assert_eq!(decode_base58(&"z".repeat(len), 32), None);
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    }
 
     #[test]
     fn resolve_did_reads_the_parsed_method() {

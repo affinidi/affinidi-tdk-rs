@@ -40,6 +40,12 @@ pub enum ResolverError {
     #[error("Invalid document: {0}")]
     InvalidDocument(String),
 
+    /// The DID is deactivated, as its verified history says, so it has no
+    /// document whose keys may be used. Not for a host that merely serves no
+    /// document.
+    #[error("{0}")]
+    Deactivated(String),
+
     /// Wraps an arbitrary error source.
     #[error("{message}")]
     Other {

@@ -57,6 +57,16 @@
 //!   records: a consumed record is only a dedup anchor, holds no payload
 //!   ([`InboxStore::mark_consumed`] drops it), and is evicted oldest-first to
 //!   make room;
+//! - **a bound on what the records hold beside their payloads**: ids, sender,
+//!   recipient. It is reached before the number of records only when these are
+//!   long, and makes room in the same way. The service takes no message whose
+//!   id or thread id is longer than 1,024 bytes, or whose sender or recipient
+//!   is longer than 8,192;
+//! - **half of both for unknown senders together**: past it the oldest consumed
+//!   record of an unknown sender makes room, so however many identities one
+//!   actor uses, the other half still remembers what known senders sent. Where
+//!   [`InboxAdmission::unknown_max_pending`] is more than half of
+//!   [`InboxLimits::max_records`], it is the bound on their number instead;
 //! - **retention** ([`InboxRetention`]), applied by [`InboxStore::reap`], which
 //!   the service runs on its own every [`INBOX_REAP_INTERVAL`].
 //!
@@ -490,6 +500,13 @@ pub trait InboxStore: Send + Sync {
 }
 
 /// The bounds of an [`InMemoryInboxStore`].
+///
+/// What records hold beside their payloads, mostly copies of the sender's DID,
+/// is bounded as well: 256 MiB, and an eighth of that for one sender. With DIDs
+/// of 100 bytes the default numbers below are reached first. With DIDs of 6,000
+/// bytes, as post-quantum `did:peer` ones can have, about 5,400 records fit, and
+/// about 680 from one sender. Past it, room is made and records are refused as
+/// for the numbers of records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboxLimits {
     /// Records of every state, all senders. Past it the oldest consumed record
@@ -555,10 +572,32 @@ impl Default for InboxAdmission {
     }
 }
 
+/// What the records of an [`InMemoryInboxStore`] may hold in memory beside
+/// their payloads. One sender may use an eighth of it. With DIDs of 100 bytes
+/// and UUIDs as ids, [`InboxLimits::max_records`] is reached first.
+const MAX_NAME_BYTES: usize = 256 * 1024 * 1024;
+const NAME_BYTES_SENDERS: usize = 8;
+
+/// What `record` holds in memory beside its payload, with every copy the
+/// store's maps keep of its key once it is consumed.
+fn name_bytes(record: &InboxRecord) -> usize {
+    // The record and its map key, `ids`, the three orders and `consumed_seq`.
+    // Not counted is one more copy of each sender, in `senders`.
+    const KEY_COPIES: usize = 7;
+    KEY_COPIES * (size_of::<InboxKey>() + record.key.sender.len() + record.key.id.len())
+        + size_of::<InboxRecord>()
+        + record.message_id.len()
+        + record.recipient.len()
+        + record.thread_id.as_ref().map_or(0, String::len)
+        + record.delivery_id.as_ref().map_or(0, String::len)
+        + record.ack.len()
+}
+
 #[derive(Debug, Default)]
 struct SenderUsage {
     pending: usize,
     pending_bytes: usize,
+    name_bytes: usize,
     /// This sender's consumed records, oldest first, by consumption sequence.
     consumed: BTreeMap<u64, InboxKey>,
 }
@@ -574,11 +613,15 @@ struct StoreState {
     records: HashMap<InboxKey, InboxRecord>,
     /// Every consumed record, oldest first, by consumption sequence.
     consumed_order: BTreeMap<u64, InboxKey>,
+    /// Those of them from unknown senders.
+    unknown_consumed: BTreeMap<u64, InboxKey>,
     consumed_seq: HashMap<InboxKey, u64>,
     senders: HashMap<String, SenderUsage>,
     /// Records per (sender, id), to notice an id reused for other content.
     ids: HashMap<(String, String), usize>,
     pending_bytes: usize,
+    name_bytes: usize,
+    unknown_name_bytes: usize,
     /// Pending records, and their payload bytes, from unknown senders.
     unknown_pending: usize,
     unknown_pending_bytes: usize,
@@ -588,6 +631,11 @@ struct StoreState {
 impl StoreState {
     fn remove(&mut self, key: &InboxKey) -> Option<InboxRecord> {
         let record = self.records.remove(key)?;
+        let names = name_bytes(&record);
+        self.name_bytes -= names;
+        if record.sender_class == SenderClass::Unknown {
+            self.unknown_name_bytes -= names;
+        }
         let id = (key.sender.clone(), key.id.clone());
         if let Some(n) = self.ids.get_mut(&id) {
             *n -= 1;
@@ -596,6 +644,7 @@ impl StoreState {
             }
         }
         if let Some(usage) = self.senders.get_mut(&key.sender) {
+            usage.name_bytes -= names;
             match record.state {
                 InboxState::Pending => {
                     usage.pending -= 1;
@@ -610,6 +659,7 @@ impl StoreState {
                     if let Some(seq) = self.consumed_seq.remove(key) {
                         usage.consumed.remove(&seq);
                         self.consumed_order.remove(&seq);
+                        self.unknown_consumed.remove(&seq);
                     }
                 }
             }
@@ -622,6 +672,13 @@ impl StoreState {
 
     fn evict_oldest_consumed(&mut self) -> bool {
         let Some(key) = self.consumed_order.values().next().cloned() else {
+            return false;
+        };
+        self.remove(&key).is_some()
+    }
+
+    fn evict_oldest_consumed_unknown(&mut self) -> bool {
+        let Some(key) = self.unknown_consumed.values().next().cloned() else {
             return false;
         };
         self.remove(&key).is_some()
@@ -649,6 +706,7 @@ impl StoreState {
 pub struct InMemoryInboxStore {
     limits: InboxLimits,
     admission: InboxAdmission,
+    max_name_bytes: usize,
     state: Mutex<StoreState>,
 }
 
@@ -669,6 +727,7 @@ impl InMemoryInboxStore {
         Self {
             limits,
             admission: InboxAdmission::default(),
+            max_name_bytes: MAX_NAME_BYTES,
             state: Mutex::new(StoreState::default()),
         }
     }
@@ -751,14 +810,32 @@ impl InboxStore for InMemoryInboxStore {
         }
         // Consumed records are only dedup anchors: make room by evicting the
         // oldest, the sender's own first.
-        while state.senders.get(&sender).map_or(0, SenderUsage::records)
-            >= limits.max_records_per_sender
-        {
+        let names = name_bytes(&record);
+        while state.senders.get(&sender).is_some_and(|usage| {
+            usage.records() >= limits.max_records_per_sender
+                || usage.name_bytes + names > self.max_name_bytes / NAME_BYTES_SENDERS
+        }) {
             if !state.evict_oldest_consumed_of(&sender) {
                 return Ok(Recorded::Refused(InboxRefusal::SenderQuota));
             }
         }
-        while state.records.len() >= limits.max_records {
+        // The records of unknown senders make room for each other, so a flood
+        // of them does not push out what known senders sent.
+        let max_unknown = limits
+            .max_records
+            .div_ceil(2)
+            .max(admission.unknown_max_pending);
+        while unknown
+            && (state.unknown_pending + state.unknown_consumed.len() >= max_unknown
+                || state.unknown_name_bytes + names > self.max_name_bytes / 2)
+        {
+            if !state.evict_oldest_consumed_unknown() {
+                return Ok(Recorded::Refused(InboxRefusal::UnknownSenders));
+            }
+        }
+        while state.records.len() >= limits.max_records
+            || state.name_bytes + names > self.max_name_bytes
+        {
             if !state.evict_oldest_consumed() {
                 return Ok(Recorded::Refused(InboxRefusal::StoreFull));
             }
@@ -770,8 +847,11 @@ impl InboxStore for InMemoryInboxStore {
         let usage = state.senders.entry(sender).or_default();
         usage.pending += 1;
         usage.pending_bytes += len;
+        usage.name_bytes += names;
         state.pending_bytes += len;
+        state.name_bytes += names;
         if unknown {
+            state.unknown_name_bytes += names;
             state.unknown_pending += 1;
             state.unknown_pending_bytes += len;
         }
@@ -817,6 +897,9 @@ impl InboxStore for InMemoryInboxStore {
         let seq = state.next_seq;
         state.next_seq += 1;
         state.consumed_order.insert(seq, key.clone());
+        if unknown {
+            state.unknown_consumed.insert(seq, key.clone());
+        }
         state.consumed_seq.insert(key.clone(), seq);
         if let Some(usage) = state.senders.get_mut(&key.sender) {
             usage.pending -= 1;
@@ -1449,5 +1532,114 @@ mod tests {
         assert_eq!(back.thread_id.as_deref(), Some("t"));
         assert_eq!(back.delivery_id.as_deref(), Some("d"));
         assert_eq!(back.ack.0, "ack");
+    }
+
+    /// What records hold beside their payloads is bounded, all together and
+    /// for one sender: the oldest consumed records make room, pending ones
+    /// never. The count is back at nothing when they are gone.
+    #[tokio::test]
+    async fn long_names_make_room_before_the_number_of_records_is_reached() {
+        let party = |n: usize| format!("did:example:{n:08}{}", "a".repeat(8000));
+        let of = |sender: usize, id: usize, at: u64| {
+            conformance::record_of(&party(sender), &format!("m{id}"), b"payload", at)
+        };
+        let size = name_bytes(&of(0, 0, 0));
+        assert!(size > 7 * 8000);
+        let mut store = InMemoryInboxStore::new();
+        // Room for 16 records, two of them for one sender.
+        store.max_name_bytes = 16 * size + size / 2;
+
+        // One sender: its own oldest consumed record goes, another's stays.
+        let other = of(1, 0, 1);
+        store.record(other.clone()).await.unwrap();
+        store.mark_consumed(&other.key, 1).await.unwrap();
+        for id in 0..2 {
+            let r = of(0, id, 2);
+            assert!(matches!(
+                store.record(r).await.unwrap(),
+                Recorded::New { .. }
+            ));
+        }
+        assert_eq!(
+            store.record(of(0, 2, 3)).await.unwrap(),
+            Recorded::Refused(InboxRefusal::SenderQuota),
+            "both are pending"
+        );
+        store.mark_consumed(&of(0, 0, 2).key, 4).await.unwrap();
+        assert!(matches!(
+            store.record(of(0, 2, 5)).await.unwrap(),
+            Recorded::New { .. }
+        ));
+        assert!(store.get(&of(0, 0, 2).key).await.unwrap().is_none());
+        assert!(store.get(&other.key).await.unwrap().is_some());
+
+        // Many senders: the total holds, and the oldest consumed one goes.
+        for sender in 2..15 {
+            store.record(of(sender, 0, 6)).await.unwrap();
+        }
+        assert_eq!(store.len(), 16);
+        store.record(of(15, 0, 7)).await.unwrap();
+        assert_eq!(store.len(), 16);
+        assert!(store.get(&other.key).await.unwrap().is_none());
+        assert_eq!(
+            store.record(of(16, 0, 8)).await.unwrap(),
+            Recorded::Refused(InboxRefusal::StoreFull),
+            "all are pending"
+        );
+
+        let everything = InboxRetention {
+            pending_max_age: Duration::ZERO,
+            ..InboxRetention::default()
+        };
+        store.reap(1_000, &everything).await.unwrap();
+        assert!(store.is_empty());
+        assert_eq!(store.lock().unwrap().name_bytes, 0);
+    }
+
+    /// Unknown senders, however many, push out each other's consumed records
+    /// and not those of known senders, whether it is the number or the names
+    /// that reaches its bound.
+    #[tokio::test]
+    async fn unknown_senders_do_not_push_out_what_known_ones_sent() {
+        let limits = InboxLimits {
+            max_records: 40,
+            ..InboxLimits::default()
+        };
+        let admission = InboxAdmission {
+            unknown_max_pending: 5,
+            ..InboxAdmission::default()
+        };
+        for tail in [0, 8000] {
+            let of = |who: &str, n: usize| {
+                let sender = format!("did:example:{who}{n:08}{}", "a".repeat(tail));
+                conformance::record_of(&sender, "m", b"payload", 1)
+            };
+            let mut store = InMemoryInboxStore::with_limits(limits).with_admission(admission);
+            if tail > 0 {
+                store.limits.max_records = 1_000;
+                store.max_name_bytes = 40 * name_bytes(&of("known", 0)) + 1_000;
+            }
+            for n in 0..20 {
+                let r = of("known", n);
+                store.record(r.clone()).await.unwrap();
+                store.mark_consumed(&r.key, 1).await.unwrap();
+            }
+            for n in 0..200 {
+                let r = of("other", n).with_sender_class(SenderClass::Unknown);
+                assert!(matches!(
+                    store.record(r.clone()).await.unwrap(),
+                    Recorded::New { .. }
+                ));
+                store.mark_consumed(&r.key, 2).await.unwrap();
+            }
+            for n in 0..20 {
+                assert_eq!(
+                    store.record(of("known", n)).await.unwrap(),
+                    Recorded::Duplicate(InboxState::Consumed),
+                    "known sender {n}, names of {tail} more bytes"
+                );
+            }
+            assert_eq!(store.len(), 40);
+        }
     }
 }

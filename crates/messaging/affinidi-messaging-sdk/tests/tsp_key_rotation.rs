@@ -1139,3 +1139,51 @@ async fn an_older_log_does_not_bring_a_withdrawn_key_back() {
         .await
         .expect("still the new one");
 }
+
+/// Whatever a host answers in place of the document may be gone a moment later,
+/// so a message from a sender not seen before is not refused for it.
+#[tokio::test]
+async fn a_document_cut_short_or_replaced_by_a_page_is_not_final() {
+    let half = |log: &str| log[..log.len() - 40].to_string();
+    let page = |_: &str| "<html>Back soon</html>".to_string();
+    for wrong in [&half as &dyn Fn(&str) -> String, &page] {
+        let sender = party(PLAIN).await;
+        let receiver = party(PLAIN).await;
+        let wire = tsp(&sender, "key-ed", &receiver);
+        let jwe = authcrypt(&sender, "key-x", "key-x", &receiver);
+        let good = sender.body.lock().unwrap().clone();
+        *sender.body.lock().unwrap() = wrong(&good);
+        let e = receiver.open(&wire).await.unwrap_err();
+        assert!(e.is_transient_unpack_failure(), "{e}");
+        let e = receiver.atm.unpack(&jwe).await.unwrap_err();
+        assert!(e.is_transient_unpack_failure(), "{e}");
+        *sender.body.lock().unwrap() = good;
+        receiver.open(&wire).await.expect("a moment later");
+        receiver.atm.unpack(&jwe).await.expect("and over DIDComm");
+    }
+}
+
+/// Once a sender's DID is known to be deactivated, its last document is not used
+/// any more.
+#[tokio::test]
+async fn nothing_is_accepted_from_a_deactivated_sender() {
+    let mut sender = party(PLAIN).await;
+    let receiver = party(PLAIN).await;
+    receiver
+        .open(&tsp(&sender, "key-ed", &receiver))
+        .await
+        .expect("active");
+    sender.state.deactivate(&sender.update_key).await.unwrap();
+    *sender.body.lock().unwrap() = jsonl(&sender.state);
+    let resolver = receiver.atm.get_tdk().did_resolver().clone();
+    resolver
+        .refresh(&sender.did)
+        .await
+        .expect_err("deactivated");
+    for _ in 0..2 {
+        let e = receiver.open(&tsp(&sender, "key-ed", &receiver)).await;
+        assert!(e.unwrap_err().is_transient_unpack_failure());
+        let jwe = authcrypt(&sender, "key-x", "key-x", &receiver);
+        receiver.atm.unpack(&jwe).await.expect_err("deactivated");
+    }
+}
