@@ -124,7 +124,7 @@ pub(crate) async fn add_admin(atm: &ATM, profile: &Arc<ATMProfile>, theme: &Colo
     }
 
     if Confirm::with_theme(theme)
-        .with_prompt(format!("Do you want to add DID ({})?", &input))
+        .with_prompt(format!("Do you want to add DID ({input})?"))
         .interact()
         .unwrap_or_exit()
     {
@@ -142,7 +142,7 @@ pub(crate) async fn add_admin(atm: &ATM, profile: &Arc<ATMProfile>, theme: &Colo
             Ok(_account) => {
                 println!(
                     "{}",
-                    style(format!("DID ({}) is now an administrator", &input)).green()
+                    style(format!("DID ({input}) is now an administrator")).green()
                 );
                 println!(
                     "  {}{}",
