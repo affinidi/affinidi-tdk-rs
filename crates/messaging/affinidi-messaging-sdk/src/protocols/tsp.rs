@@ -42,6 +42,7 @@ use tokio::sync::RwLock;
 
 use crate::ATM;
 use crate::errors::ATMError;
+use crate::messages::waiting;
 use crate::profiles::ATMProfile;
 use crate::protocols::discover_features::{
     DiscoverFeaturesDisclosure, DiscoverFeaturesQuery, FeatureType, Query,
@@ -3158,10 +3159,7 @@ impl TspOps<'_> {
                 // D8: the alarm the original incident lacked — a peer arriving
                 // with a relationship this endpoint has lost.
                 self.atm.inner.config.record_relationship_drop();
-                return Err(ATMError::MsgReceiveError(format!(
-                    "TSP message from {} discarded: no relationship with {profile_did}",
-                    unpacked.sender
-                )));
+                return Err(no_relationship(&unpacked.sender, profile_did));
             }
         }
 
@@ -3242,10 +3240,7 @@ impl TspOps<'_> {
                 .await?;
             if !state.admits_application_message() {
                 self.atm.inner.config.record_relationship_drop(); // D8
-                return Err(ATMError::MsgReceiveError(format!(
-                    "TSP message from {} discarded: no relationship with {profile_did}",
-                    unpacked.sender
-                )));
+                return Err(no_relationship(&unpacked.sender, profile_did));
             }
         }
 
@@ -3510,10 +3505,74 @@ impl TspOps<'_> {
     /// than the cached document.
     ///
     /// Rev 3 §7.4.2 makes the cached value precisely what may have gone stale,
-    /// so the cache entry is evicted before resolving.
+    /// so the cache entry is evicted before resolving. It is put back for a
+    /// while when the host could not be reached, and never taken for a new one.
     async fn refresh_vid(&self, did: &str) -> Result<affinidi_tsp::ResolvedVid, ATMError> {
-        self.atm.inner.tdk_common.did_resolver().remove(did).await;
-        self.resolve_vid(did).await
+        let inner = &self.atm.inner;
+        let document = inner
+            .refetches
+            .fetch(inner.tdk_common.did_resolver(), did)
+            .await
+            .map_err(|e| ATMError::DIDError(format!("couldn't resolve TSP VID {did}: {e}")))?;
+        self.vid_of(did, document).await
+    }
+
+    /// The key state of `did` for a received message, `later` than the one
+    /// held here if asked. A receive loop that must not wait for a look-up
+    /// reads within a [`waiting::Reading`], which this follows.
+    async fn received_vid(
+        &self,
+        did: &str,
+        later: bool,
+    ) -> Result<affinidi_tsp::ResolvedVid, ATMError> {
+        if !waiting::is_reading() {
+            return if later {
+                self.refresh_vid(did).await
+            } else {
+                self.resolve_vid(did).await
+            };
+        }
+        let resolver = self.atm.inner.tdk_common.did_resolver();
+        let document = if later {
+            waiting::later_document(resolver, &self.atm.inner.refetches, did).await
+        } else {
+            waiting::document(resolver, did).await
+        };
+        match document {
+            Ok(document) => self.vid_of(did, document).await,
+            Err(e) => Err(ATMError::DIDError(format!(
+                "couldn't resolve TSP VID {did}: {e}"
+            ))),
+        }
+    }
+
+    /// The key state in `document`, by a resolver that holds nothing else.
+    async fn vid_of(
+        &self,
+        did: &str,
+        document: affinidi_did_common::Document,
+    ) -> Result<affinidi_tsp::ResolvedVid, ATMError> {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+
+        let failed = |e: String| ATMError::DIDError(format!("couldn't resolve TSP VID {did}: {e}"));
+        let mut reader = self.atm.inner.vid_reader.lock().await;
+        let client = match reader.as_mut() {
+            Some(client) => client,
+            None => {
+                let config = DIDCacheConfigBuilder::default()
+                    .with_max_did_parts(usize::MAX)
+                    .with_max_did_size_in_bytes(usize::MAX)
+                    .build();
+                let client = DIDCacheClient::new(config)
+                    .await
+                    .map_err(|e| failed(e.to_string()))?;
+                reader.insert(client)
+            }
+        };
+        client.add_did_document(did, document).await;
+        let vid = DidVidResolver::new(client.clone()).resolve_did(did).await;
+        client.remove(did).await;
+        vid.map_err(|e| failed(e.to_string()))
     }
 
     /// Open `qb2`, addressed to `profile_did`, through the TSP receive path
@@ -3542,6 +3601,17 @@ impl TspOps<'_> {
     ) -> Result<affinidi_tsp::receive::Verified, ATMError> {
         let (_signing_key, decryption_key) = self.profile_tsp_keys(profile_did).await?;
         let policy = self.atm.inner.config.tsp_key_state_policy();
+        let meta = MetaEnvelope::parse(qb2);
+        if let Ok(meta) = &meta
+            && waiting::just_fetched(&meta.sender)
+        {
+            // An earlier attempt at this message left the look-up to the
+            // receive loop, which counted as a failed refresh.
+            self.atm
+                .inner
+                .tsp_key_state
+                .record_confirmed_after_failed_refresh(&meta.sender);
+        }
         let receive_policy = self.atm.inner.config.tsp_receive_policy();
         let sources = ReceiveSources {
             ops: self,
@@ -3566,7 +3636,12 @@ impl TspOps<'_> {
             Ok(verified) => Ok(verified),
             // A resolver or store failure is reported as the SDK error it was,
             // not as an unpack failure.
-            Err(e) => Err(sources.take_failure().unwrap_or_else(|| receive_error(e))),
+            Err(e) => {
+                if let (true, Ok(meta)) = (e.is_transient(), &meta) {
+                    waiting::wait_for_later(&self.atm.inner.refetches, &meta.sender);
+                }
+                Err(sources.take_failure().unwrap_or_else(|| receive_error(e)))
+            }
         }
     }
 
@@ -3629,6 +3704,20 @@ impl TspOps<'_> {
     }
 }
 
+fn no_relationship(sender: &str, profile_did: &str) -> ATMError {
+    ATMError::MsgReceiveError(format!(
+        "TSP message from {sender}{NO_RELATIONSHIP}{profile_did}"
+    ))
+}
+
+const NO_RELATIONSHIP: &str = " discarded: no relationship with ";
+
+/// Whether a message was refused only for want of a relationship with its
+/// sender, which it was verified to be from.
+pub(crate) fn is_no_relationship(e: &ATMError) -> bool {
+    matches!(e, ATMError::MsgReceiveError(reason) if reason.contains(NO_RELATIONSHIP))
+}
+
 /// The [`ATMError`] for a failure of the shared TSP receive path that was not
 /// a resolver or store failure.
 ///
@@ -3688,7 +3777,10 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
         &self,
         vid: &str,
     ) -> Result<affinidi_tsp::ResolvedVid, affinidi_tsp::TspError> {
-        self.ops.resolve_vid(vid).await.map_err(|e| self.keep(e))
+        self.ops
+            .received_vid(vid, false)
+            .await
+            .map_err(|e| self.keep(e))
     }
 
     async fn refresh(
@@ -3696,7 +3788,7 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
         vid: &str,
     ) -> Result<affinidi_tsp::ResolvedVid, affinidi_tsp::TspError> {
         self.ops
-            .refresh_vid(vid)
+            .received_vid(vid, true)
             .await
             .map_err(|e| affinidi_tsp::TspError::DidResolution(e.to_string()))
     }
@@ -3736,9 +3828,9 @@ fn control_error(peer_did: &str, e: affinidi_tsp::TspError) -> ATMError {
 /// The SDK's resolver and relationship store, as the shared control core
 /// ([`affinidi_tsp::inbound_control`]) reads and writes them.
 ///
-/// A store failure is kept as the [`ATMError`] it was and reported as that.
-/// A resolution failure (of a §7.2.5 referral's introduced VID) is not: the
-/// core turns it into the refusal of the referral.
+/// A store failure is kept as the [`ATMError`] it was and reported as that, and
+/// so is a resolution failure (of a §7.2.5 referral's introduced VID) that may
+/// clear. The core turns any other into the refusal of the referral.
 struct ControlSources<'a, 'b> {
     ops: &'a TspOps<'b>,
     store: &'a Arc<dyn RelationshipStore>,
@@ -3771,20 +3863,30 @@ impl affinidi_tsp::receive::AsyncVidResolver for ControlSources<'_, '_> {
         &self,
         vid: &str,
     ) -> Result<affinidi_tsp::ResolvedVid, affinidi_tsp::TspError> {
-        self.ops
-            .resolve_vid(vid)
-            .await
-            .map_err(|e| affinidi_tsp::TspError::DidResolution(e.to_string()))
+        let refused = |e: String| affinidi_tsp::TspError::DidResolution(e);
+        let resolver = self.ops.atm.inner.tdk_common.did_resolver();
+        match waiting::document(resolver, vid).await {
+            Ok(document) => {
+                let vid = self.ops.vid_of(vid, document).await;
+                vid.map_err(|e| refused(e.to_string()))
+            }
+            Err(e) => {
+                let message = format!("couldn't resolve TSP VID {vid}: {e}");
+                Err(if waiting::may_recover(vid, &e) {
+                    self.keep(ATMError::DIDError(message))
+                } else {
+                    refused(message)
+                })
+            }
+        }
     }
 
+    /// The control core never asks for a refresh.
     async fn refresh(
         &self,
         vid: &str,
     ) -> Result<affinidi_tsp::ResolvedVid, affinidi_tsp::TspError> {
-        self.ops
-            .refresh_vid(vid)
-            .await
-            .map_err(|e| affinidi_tsp::TspError::DidResolution(e.to_string()))
+        self.resolve(vid).await
     }
 }
 

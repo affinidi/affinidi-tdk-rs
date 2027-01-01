@@ -8,8 +8,6 @@ use affinidi_messaging_sdk::protocols::message_pickup::InboundFrame;
 use affinidi_messaging_sdk::{ATM, profiles::ATMProfile};
 use affinidi_secrets_resolver::SecretsResolver;
 use affinidi_tdk_common::TDKSharedState;
-#[cfg(feature = "tsp")]
-use tokio::sync::oneshot;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -24,9 +22,11 @@ use crate::service::inflight::Claim;
 use crate::service::inflight::InFlight;
 use crate::service::mediator::OfflineSync;
 use crate::service::poison::{Disposition, HandlerGuard, report_dead_letter};
-use crate::transport;
 #[cfg(feature = "tsp")]
-use crate::utils::new_message_id;
+use crate::service::tsp_inbound::{Admitted, HandlerTurns, TspInbound};
+#[cfg(feature = "tsp")]
+use crate::service::unpack_queue::UnpackQueue;
+use crate::transport;
 use crate::utils::{get_parent_thread_id, get_thread_id};
 
 /// Convert SDK compat UnpackMetadata to didcomm crate UnpackMetadata
@@ -64,7 +64,7 @@ pub(crate) struct Listener {
     /// TSP frames off the shared socket are routed here. `None` → TSP frames are
     /// dropped with a warning.
     ///
-    /// Only read by `process_next_frame`, which is `#[cfg(feature = "tsp")]`.
+    /// Only read by `tsp_inbound`, which is `#[cfg(feature = "tsp")]`.
     /// In a default (non-`tsp`) build the field is still set by `new()` but
     /// never read, so silence the dead-code lint there — otherwise the
     /// default-feature publish-verify build fails under `-D warnings`.
@@ -77,10 +77,10 @@ pub(crate) struct Listener {
     pub(crate) connection_tx: watch::Sender<Option<ConnectionHandle>>,
     /// Broadcast sender for lifecycle events.
     pub(crate) events_tx: broadcast::Sender<ListenerEvent>,
-    /// Keeps each peer's inbound TSP frames in arrival order through unpack.
-    /// Only touched by `process_next_frame`, on the listener loop.
+    /// Bounds the TSP frames being unpacked and keeps each peer's in arrival
+    /// order; shared with the offline drain.
     #[cfg(feature = "tsp")]
-    tsp_order: std::sync::Mutex<SenderOrder>,
+    unpack_queue: Arc<UnpackQueue>,
     /// Queue ids being handled, shared by the live stream and the offline
     /// drain so a message is dispatched by one of them only (R1.7).
     in_flight: Arc<InFlight>,
@@ -116,7 +116,7 @@ impl Listener {
             connection_tx,
             events_tx,
             #[cfg(feature = "tsp")]
-            tsp_order: std::sync::Mutex::new(SenderOrder::default()),
+            unpack_queue: Arc::new(UnpackQueue::default()),
             in_flight: Arc::new(InFlight::default()),
             handler_permits,
             guard,
@@ -277,7 +277,8 @@ impl Listener {
             atm: atm.clone(),
             profile: profile.clone(),
             handler: self.handler.clone(),
-            tsp_handler: self.tsp_handler.clone(),
+            #[cfg(feature = "tsp")]
+            tsp: self.tsp_drain(atm, profile),
             in_flight: self.in_flight.clone(),
             permits: self.handler_permits.clone(),
             auto_delete: self.config.auto_delete,
@@ -434,7 +435,10 @@ impl Listener {
         let wait_duration = Duration::from_secs(self.config.message_wait_duration_secs);
         let atm = self.atm()?;
         let profile = self.profile()?;
-        let permit = self.acquire_permit().await?;
+        // With every handler busy, stop pulling until one is done; the mediator
+        // keeps the rest queued. The permit is not held while waiting for a
+        // frame: a TSP frame that has been unpacked may need it.
+        drop(self.acquire_permit().await?);
 
         let next = atm
             .message_pickup()
@@ -443,7 +447,7 @@ impl Listener {
             .map_err(DIDCommServiceError::ATM)?;
 
         if let Some(frame) = next {
-            self.route_frame(frame, permit, tasks).await?;
+            self.route_frame(frame, tasks).await?;
         }
         Ok(())
     }
@@ -457,11 +461,14 @@ impl Listener {
     /// (R1.7). A frame no handler here will ever take is acked at once, as the
     /// offline drain does; a handled frame is acked after its handler, and only
     /// with `auto_delete`.
+    ///
+    /// A DIDComm frame comes unpacked and takes its handler permit here. A TSP
+    /// frame is still to be unpacked, which waits for its sender's DID host, so
+    /// it takes one only once that is done (see [`TspInbound`]).
     #[cfg(feature = "tsp")]
     async fn route_frame(
         &self,
         frame: InboundFrame,
-        permit: OwnedSemaphorePermit,
         tasks: &mut JoinSet<()>,
     ) -> Result<(), DIDCommServiceError> {
         let atm = self.atm()?;
@@ -482,6 +489,7 @@ impl Listener {
                 Self::drop_frame(atm, profile, claim).await;
             }
             InboundFrame::DidComm(message, meta) => {
+                let permit = self.acquire_permit().await?;
                 let meta = convert_meta(*meta);
                 let listener_id = self.config.id.clone();
                 let atm = atm.clone();
@@ -502,7 +510,7 @@ impl Listener {
                 });
             }
             InboundFrame::Tsp(packed) => {
-                let Some(tsp_handler) = self.tsp_handler.clone() else {
+                let Some(tsp) = self.tsp_inbound(atm, profile) else {
                     warn!(
                         profile = %profile.inner.alias,
                         "received TSP frame but no TspHandler configured — dropping (acked)"
@@ -510,79 +518,15 @@ impl Listener {
                     Self::drop_frame(atm, profile, claim).await;
                     return Ok(());
                 };
-                // `decode` is base64url plus a check of the TSP magic bytes: a
-                // pure function of the bytes the mediator holds, with no I/O,
-                // so a failure is permanent — a retry would read the same
-                // bytes and fail the same way. The frame is acked so it stops
-                // being redelivered, and reported on the unprocessable-message
-                // channel with its raw body, so the loss is observable and the
-                // frame recoverable rather than only a log line.
-                let qb2 = match atm.tsp().decode(&packed) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        warn!(
-                            profile = %profile.inner.alias,
-                            error = %e,
-                            "Failed to decode TSP frame; dropping (acked) and reporting it as \
-                             unprocessable"
-                        );
-                        atm.report_unprocessable(
-                            Some(claim.id().to_string()),
-                            (*packed).clone(),
-                            format!("TSP frame could not be decoded: {e}"),
-                        );
-                        Self::drop_frame(atm, profile, claim).await;
-                        return Ok(());
+                match tsp.admit(claim, *packed) {
+                    Admitted::Work(work) => {
+                        tasks.spawn(async move {
+                            work.await;
+                        });
                     }
-                };
-                // Each frame is handled on its own task, but one peer's
-                // frames must be unpacked in the order they arrived: an
-                // invite admits the payload sent right behind it only once
-                // it is recorded, and a payload unpacked first is discarded
-                // by the relationship gate. So a frame waits for the
-                // previous frame *from the same sender* to be unpacked
-                // (and, for a control message, recorded) — not for its
-                // handler to run. Frames from different peers never wait on
-                // each other.
-                //
-                // The key is the envelope's cleartext sender, read before
-                // any key is used, so it can be forged. Ordering only ever
-                // makes a frame wait; it never admits one. A frame that lies
-                // about its sender queues behind that VID's unpack, which is
-                // cheap, and is refused at unpack anyway. What forged
-                // senders could cost is memory and head-of-line delay, so
-                // `SenderOrder` bounds both: past its limits a frame is
-                // handled unordered, as it was before ordering existed.
-                let slot = affinidi_tsp::MetaEnvelope::parse(&qb2)
-                    .ok()
-                    .and_then(|meta| {
-                        self.tsp_order
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .enqueue(&meta.sender)
-                    });
-                let listener_id = self.config.id.clone();
-                let atm = atm.clone();
-                let profile = profile.clone();
-                Self::spawn_then_ack(tasks, permit, claim, ack_on.clone(), async move {
-                    let (prev, done) = match slot {
-                        Some((prev, done)) => (prev, Some(done)),
-                        None => (None, None),
-                    };
-                    if let Some(prev) = prev
-                        && tokio::time::timeout(TSP_ORDER_WAIT, prev).await.is_err()
-                    {
-                        warn!(
-                            profile = %profile.inner.alias,
-                            wait_secs = TSP_ORDER_WAIT.as_secs(),
-                            "The previous TSP frame from this sender is still being unpacked; \
-                             handling this one without waiting further, so it may be \
-                             unpacked out of order"
-                        );
-                    }
-                    Self::dispatch_tsp_bytes(&listener_id, &atm, &profile, &tsp_handler, &qb2, done)
-                        .await
-                });
+                    Admitted::Undecodable(claim) => Self::drop_frame(atm, profile, claim).await,
+                    Admitted::Left => {}
+                }
             }
             // `InboundFrame` is `#[non_exhaustive]`; tolerate a future frame
             // kind this build doesn't yet route.
@@ -596,6 +540,34 @@ impl Listener {
         }
 
         Ok(())
+    }
+
+    /// The path for TSP frames on this connection; `None` without a handler.
+    #[cfg(feature = "tsp")]
+    fn tsp_inbound(&self, atm: &ATM, profile: &Arc<ATMProfile>) -> Option<TspInbound> {
+        Some(TspInbound {
+            listener_id: self.config.id.clone(),
+            handler: self.tsp_handler.clone()?,
+            conn: self.ack_conn(atm, profile),
+            queue: self.unpack_queue.clone(),
+            permits: self.handler_permits.clone(),
+            in_turn: None,
+        })
+    }
+
+    /// The path for the offline drain, which handles one sender's frames one at
+    /// a time.
+    #[cfg(feature = "tsp")]
+    fn tsp_drain(&self, atm: &ATM, profile: &Arc<ATMProfile>) -> Option<TspInbound> {
+        let mut inbound = self.tsp_inbound(atm, profile)?;
+        inbound.in_turn = Some(HandlerTurns::default());
+        Some(inbound)
+    }
+
+    /// TSP frames that have a place to be unpacked in.
+    #[cfg(all(test, feature = "tsp"))]
+    fn unpacking(&self) -> usize {
+        self.unpack_queue.frames()
     }
 
     /// What `spawn_then_ack` needs to settle a frame on this connection.
@@ -636,24 +608,31 @@ impl Listener {
         tasks.spawn(async move {
             let _permit = permit;
             let disposition = conn.guard.run(claim.id(), work).await;
-            let acked = match disposition {
-                Disposition::Ack if conn.auto_delete => {
-                    Self::ack(&conn.atm, &conn.profile, claim.id()).await
-                }
-                Disposition::Ack | Disposition::Leave => false,
-                Disposition::DeadLetter { attempts, why } => {
-                    report_dead_letter(
-                        &conn.atm,
-                        &conn.profile.inner.alias,
-                        claim.id(),
-                        attempts,
-                        why,
-                    );
-                    Self::ack(&conn.atm, &conn.profile, claim.id()).await
-                }
-            };
-            claim.finish(acked);
+            Self::settle(&conn, claim, disposition).await;
         });
+    }
+
+    /// Ack, dead-letter or leave a frame as its handler's outcome asks, and
+    /// release its claim. Returns whether it was acked.
+    pub(crate) async fn settle(conn: &AckConn, claim: Claim, disposition: Disposition) -> bool {
+        let acked = match disposition {
+            Disposition::Ack if conn.auto_delete => {
+                Self::ack(&conn.atm, &conn.profile, claim.id()).await
+            }
+            Disposition::Ack | Disposition::Leave => false,
+            Disposition::DeadLetter { attempts, why } => {
+                report_dead_letter(
+                    &conn.atm,
+                    &conn.profile.inner.alias,
+                    claim.id(),
+                    attempts,
+                    why,
+                );
+                Self::ack(&conn.atm, &conn.profile, claim.id()).await
+            }
+        };
+        claim.finish(acked);
+        acked
     }
 
     /// Ack a frame no handler here will take, so the mediator stops
@@ -676,243 +655,6 @@ impl Listener {
         }
     }
 
-    /// Unpack a TSP frame (yielding cleartext payload + authenticated sender VID)
-    /// and hand it to the configured [`TspHandler`].
-    ///
-    /// `message_id` is the frame's mediator id. A frame that does not decode
-    /// can never decode (see `route_frame`), so it is acked — and reported
-    /// on the unprocessable-message channel under that id with its raw body,
-    /// as on the live path, rather than only logged.
-    #[cfg(feature = "tsp")]
-    pub(crate) async fn dispatch_tsp(
-        listener_id: &str,
-        atm: &ATM,
-        profile: &Arc<ATMProfile>,
-        handler: &Arc<dyn TspHandler>,
-        message_id: &str,
-        packed: String,
-    ) -> bool {
-        // The pickup socket surfaces the frame as the **qb64** stored string
-        // (`base64url(qb2)`, i.e. `-E…` text) — NOT raw qb2. Use `unpack`, which
-        // decodes the base64url first; `unpack_bytes(packed.as_bytes())` would
-        // feed the ASCII `'-','E',…` bytes straight into the CESR parser and
-        // fail with "missing -E envelope wrapper". (The raw-TSP `connect_websocket`
-        // path yields already-decoded qb2 and correctly uses `unpack_bytes`; this
-        // DIDComm-multiplexed path does not.)
-        // A control message and an application message are indistinguishable
-        // until opened — the kind lives in the encrypted payload, not the
-        // envelope — so unpack once and branch on what comes back.
-        let qb2 = match atm.tsp().decode(&packed) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                warn!(
-                    profile = %profile.inner.alias,
-                    error = %e,
-                    "Failed to decode TSP frame; dropping (acked) and reporting it as unprocessable"
-                );
-                atm.report_unprocessable(
-                    Some(message_id.to_string()),
-                    packed,
-                    format!("TSP frame could not be decoded: {e}"),
-                );
-                return true;
-            }
-        };
-        Self::dispatch_tsp_bytes(listener_id, atm, profile, handler, &qb2, None).await
-    }
-
-    /// [`dispatch_tsp`](Self::dispatch_tsp) on an already-decoded frame.
-    ///
-    /// Returns whether the frame may be acked (deleted at the mediator): `true`
-    /// once it was handled or refused for good, `false` when unpacking failed
-    /// for a reason that may clear
-    /// ([`ATMError::is_transient_unpack_failure`](affinidi_messaging_sdk::errors::ATMError::is_transient_unpack_failure)),
-    /// so it stays queued for a later sync.
-    ///
-    /// `order` is this frame's place in its sender's queue (see
-    /// [`SenderOrder`]). It is released — dropped — as soon as the frame is
-    /// unpacked and, for a control message, recorded: that is the point after
-    /// which the sender's next frame sees this one's effect on the relationship
-    /// gate. The handler then runs without holding up the next frame.
-    #[cfg(feature = "tsp")]
-    async fn dispatch_tsp_bytes(
-        listener_id: &str,
-        atm: &ATM,
-        profile: &Arc<ATMProfile>,
-        handler: &Arc<dyn TspHandler>,
-        qb2: &[u8],
-        order: Option<OrderSlot>,
-    ) -> bool {
-        let inbound = match atm.tsp().unpack_message(profile, qb2).await {
-            Ok(v) => v,
-            // A failure that may clear — the sender's DID did not resolve, or
-            // its key state is not confirmed after a silence (Rev 3 §7.4.2)
-            // because a refresh failed. The frame may well be valid, so it is
-            // not acked: it stays queued at the mediator and the next offline
-            // sync offers it again.
-            Err(e) if e.is_transient_unpack_failure() => {
-                warn!(
-                    profile = %profile.inner.alias,
-                    error = %e,
-                    "Could not unpack an inbound TSP frame yet; left queued for a later retry"
-                );
-                return false;
-            }
-            Err(e) => {
-                // Includes an application message the relationship gate
-                // discarded (§7.2.2) — the one case where a peer's data is lost.
-                warn!(
-                    profile = %profile.inner.alias,
-                    error = %e,
-                    "Dropped an inbound TSP frame: it could not be unpacked"
-                );
-                return true;
-            }
-        };
-
-        let (payload, sender_vid) = match inbound {
-            affinidi_messaging_sdk::protocols::tsp::InboundTsp::Application { payload, sender } => {
-                (payload, sender)
-            }
-            // §9.4: "The receiver SHOULD silently discard padding messages."
-            // Logged at debug and dropped — it is normal traffic whose whole
-            // purpose is to carry nothing, so anything louder would turn the
-            // countermeasure into noise in the operator's log.
-            affinidi_messaging_sdk::protocols::tsp::InboundTsp::Padding { sender } => {
-                debug!(
-                    profile = %profile.inner.alias,
-                    from = %sender,
-                    "Discarded a TSP padding message"
-                );
-                return true;
-            }
-            // Carried like an application message but labelled as control for
-            // the layer above. This service has no upper layer of its own to
-            // hand it to, so it is dropped rather than passed off as user data
-            // — which is what would happen if the label were ignored.
-            affinidi_messaging_sdk::protocols::tsp::InboundTsp::UpperLayerControl {
-                sender,
-                ..
-            } => {
-                debug!(
-                    profile = %profile.inner.alias,
-                    from = %sender,
-                    "Ignored an upper-layer TSP control message (XCTL); this service has no \
-                     upper layer to route it to"
-                );
-                return true;
-            }
-            affinidi_messaging_sdk::protocols::tsp::InboundTsp::Control {
-                control,
-                sender,
-                thread_digest,
-            } => {
-                // Record it, and stop. Recording an invite is what admits the
-                // application messages that follow it (§7.2.2 with §3.6), so a
-                // service that did not would gate itself into silence.
-                //
-                // It is recorded but not answered. Whether to accept a
-                // relationship an invite proposes is the application's
-                // decision, not the framework's — so the invite is surfaced to
-                // the handler, which may call `accept_relationship` with the
-                // digest carried here.
-                let recorded = atm
-                    .tsp()
-                    .record_incoming_control(profile, &sender, &control)
-                    .await;
-                // Recorded (or refused): the sender's next frame may go ahead.
-                drop(order);
-                match recorded {
-                    Ok(incoming) => {
-                        debug!(
-                            profile = %profile.inner.alias,
-                            sender = %sender,
-                            state = ?incoming.state,
-                            reply_expected = incoming.reply_expected,
-                            "Recorded inbound TSP control message"
-                        );
-                        handler
-                            .handle_control(
-                                HandlerContext {
-                                    listener_id: listener_id.to_string(),
-                                    atm: atm.clone(),
-                                    profile: profile.clone(),
-                                    sender_did: Some(sender.clone()),
-                                    // A TSP control message carries no DIDComm
-                                    // ids; its thread digest is the stable one.
-                                    message_id: control_message_id(&thread_digest),
-                                    thread_id: control_message_id(&thread_digest),
-                                    parent_thread_id: None,
-                                },
-                                *control,
-                                sender,
-                                thread_digest,
-                            )
-                            .await;
-                    }
-                    Err(e) => {
-                        // Discarded by a protocol rule — a cancellation for a
-                        // relationship we do not hold, the losing side of an
-                        // invite race, or a copy of an invite already acted
-                        // on. Not an error to answer.
-                        debug!(
-                            profile = %profile.inner.alias,
-                            sender = %sender,
-                            error = %e,
-                            "Inbound TSP control message not recorded (a cancellation for a relationship \
-                             we do not hold, the losing side of an invite race, or a copy of an \
-                             invite already acted on)"
-                        );
-                    }
-                }
-                return true;
-            }
-            // `InboundTsp` is `#[non_exhaustive]`: a kind added later must not
-            // fall through to the application-message path, which is what an
-            // exhaustive match would have forced on the next person to add one.
-            // Dropped and named, so it shows up as unhandled rather than as
-            // user data.
-            other => {
-                warn!(
-                    profile = %profile.inner.alias,
-                    kind = ?std::mem::discriminant(&other),
-                    "Dropped a TSP message of a kind this service does not handle"
-                );
-                return true;
-            }
-        };
-
-        // Unpacked and admitted: the sender's next frame may go ahead while the
-        // handler runs.
-        drop(order);
-
-        let ctx = HandlerContext {
-            listener_id: listener_id.to_string(),
-            atm: atm.clone(),
-            profile: profile.clone(),
-            sender_did: Some(sender_vid.clone()),
-            // A TSP frame carries no DIDComm thread/message id; synthesize one so
-            // handlers and logs have a stable id.
-            message_id: new_message_id(),
-            thread_id: String::new(),
-            parent_thread_id: None,
-        };
-
-        let profile_alias = profile.inner.alias.clone();
-        match handler.handle(ctx, payload, sender_vid.clone()).await {
-            Ok(Some(response)) => {
-                if let Err(e) = Self::send_tsp_reply(atm, profile, &sender_vid, &response).await {
-                    warn!(profile = %profile_alias, error = %e, "Failed to send TSP reply");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!(profile = %profile_alias, error = %e, "Unhandled TSP handler error");
-            }
-        }
-        true
-    }
-
     /// Seal a [`TspHandler`] reply to the authenticated sender and route it back
     /// over the same shared mediator websocket — the TSP analogue of
     /// [`send_response`](Self::send_response).
@@ -926,7 +668,7 @@ impl Listener {
     /// can return `Ok(None)` and drive [`AffinidiMessageService::send_tsp_routed`]
     /// itself with an explicit route.
     #[cfg(feature = "tsp")]
-    async fn send_tsp_reply(
+    pub(crate) async fn send_tsp_reply(
         atm: &ATM,
         profile: &Arc<ATMProfile>,
         sender_vid: &str,
@@ -1028,10 +770,10 @@ impl Listener {
 /// The connection a handled frame is settled on, and how.
 #[derive(Clone)]
 pub(crate) struct AckConn {
-    atm: ATM,
-    profile: Arc<ATMProfile>,
-    auto_delete: bool,
-    guard: Arc<HandlerGuard>,
+    pub(crate) atm: ATM,
+    pub(crate) profile: Arc<ATMProfile>,
+    pub(crate) auto_delete: bool,
+    pub(crate) guard: Arc<HandlerGuard>,
 }
 
 /// The next connection-state transition, or `None` once the transport has gone
@@ -1087,229 +829,6 @@ pub(crate) fn apply_conn_state(
 fn reply_allowed(inbound_type: &str, response: &DIDCommResponse) -> bool {
     !(transport::is_problem_report_type(inbound_type)
         && transport::is_problem_report_type(&response.type_))
-}
-
-/// How long a TSP frame waits for the previous frame from the same sender to
-/// be unpacked before it goes ahead anyway. That step is one unpack and one
-/// relationship-store write, so reaching this means the store is stuck; waiting
-/// forever would stall that peer for good.
-///
-/// Going ahead is safe: ordering never admits a frame, it only delays it. A
-/// payload that overtakes its invite this way meets the relationship gate
-/// unrecorded and is refused and logged — the loss this ordering exists to
-/// avoid, confined to a store that has stopped answering for 30 seconds.
-#[cfg(feature = "tsp")]
-const TSP_ORDER_WAIT: Duration = Duration::from_secs(30);
-
-/// Per-sender ordering for inbound TSP frames.
-///
-/// Holds, for each sender VID, the completion signal of the latest frame taken
-/// from it. A new frame is handed that signal to wait on and a fresh one to
-/// release, so one sender's frames form a chain while different senders' frames
-/// run side by side. A signal is released when its sender half is dropped,
-/// which also happens if the task holding it panics or is cancelled, so a
-/// failed frame never wedges the chain.
-///
-/// The sender VID is read from the cleartext envelope before anything is
-/// verified, so the map is sized against forged senders: a VID longer than
-/// [`MAX_SENDER_LEN`](Self::MAX_SENDER_LEN), a sender with
-/// [`MAX_DEPTH`](Self::MAX_DEPTH) frames already queued, or a new sender once
-/// [`MAX_SENDERS`](Self::MAX_SENDERS) have frames in flight, gets no place and
-/// is handled unordered. Capping one sender's depth also caps how long a flood
-/// under a victim's VID can hold the victim's own frames back.
-///
-/// Entries with no frame in flight are pruned once the map has doubled since
-/// the last prune, so it stays bounded by the senders with frames in flight at
-/// amortised O(1) per frame.
-#[cfg(feature = "tsp")]
-#[derive(Default)]
-pub(crate) struct SenderOrder {
-    tails: std::collections::HashMap<String, SenderTail>,
-    prune_at: usize,
-}
-
-/// A sender's latest frame, and a count of its frames in flight: every
-/// [`OrderSlot`] holds a clone of `in_flight`.
-#[cfg(feature = "tsp")]
-struct SenderTail {
-    done: oneshot::Receiver<()>,
-    in_flight: Arc<()>,
-}
-
-/// A frame's place in its sender's queue. Dropping it lets the sender's next
-/// frame go ahead.
-#[cfg(feature = "tsp")]
-pub(crate) struct OrderSlot {
-    _done: oneshot::Sender<()>,
-    _in_flight: Arc<()>,
-}
-
-#[cfg(feature = "tsp")]
-impl SenderOrder {
-    const MIN_PRUNE_AT: usize = 64;
-    /// Senders with frames in flight that get ordering; the rest go unordered.
-    const MAX_SENDERS: usize = 4096;
-    /// Frames one sender may have queued before the next goes unordered.
-    const MAX_DEPTH: usize = 64;
-    /// Longest sender VID that is tracked.
-    const MAX_SENDER_LEN: usize = 2048;
-
-    /// Take the next place in `sender`'s queue: the signal to wait on (none if
-    /// nothing from `sender` is in flight) and the slot to drop when done.
-    /// `None` when a limit is reached and the frame should go unordered.
-    pub(crate) fn enqueue(
-        &mut self,
-        sender: &str,
-    ) -> Option<(Option<oneshot::Receiver<()>>, OrderSlot)> {
-        if sender.len() > Self::MAX_SENDER_LEN {
-            return None;
-        }
-        if !self.tails.contains_key(sender) {
-            if self.tails.len() >= self.prune_at.max(Self::MIN_PRUNE_AT)
-                || self.tails.len() >= Self::MAX_SENDERS
-            {
-                self.tails
-                    .retain(|_, t| Arc::strong_count(&t.in_flight) > 1);
-                self.prune_at = self.tails.len() * 2;
-            }
-            if self.tails.len() >= Self::MAX_SENDERS {
-                return None;
-            }
-        }
-        let (done_tx, done_rx) = oneshot::channel();
-        let (prev, in_flight) = match self.tails.get_mut(sender) {
-            Some(tail) => {
-                if Arc::strong_count(&tail.in_flight) > Self::MAX_DEPTH {
-                    return None;
-                }
-                (
-                    Some(std::mem::replace(&mut tail.done, done_rx)),
-                    tail.in_flight.clone(),
-                )
-            }
-            None => {
-                let in_flight = Arc::new(());
-                self.tails.insert(
-                    sender.to_string(),
-                    SenderTail {
-                        done: done_rx,
-                        in_flight: in_flight.clone(),
-                    },
-                );
-                (None, in_flight)
-            }
-        };
-        Some((
-            prev,
-            OrderSlot {
-                _done: done_tx,
-                _in_flight: in_flight,
-            },
-        ))
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.tails.len()
-    }
-}
-
-/// A stable id for a TSP control message, derived from its thread digest.
-///
-/// A control message carries no DIDComm message or thread id, so handlers and
-/// logs get one built from the digest that identifies the exchange.
-#[cfg(feature = "tsp")]
-fn control_message_id(digest: &[u8; 32]) -> String {
-    use std::fmt::Write as _;
-    digest
-        .iter()
-        .fold(String::from("tsp-control-"), |mut acc, b| {
-            let _ = write!(acc, "{b:02x}");
-            acc
-        })
-}
-
-#[cfg(all(test, feature = "tsp"))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn one_senders_frames_chain_and_another_senders_do_not_wait() {
-        let mut order = SenderOrder::default();
-        let (first, a1) = order.enqueue("did:a").unwrap();
-        assert!(first.is_none(), "nothing from did:a in flight yet");
-        let (after_a1, a2) = order.enqueue("did:a").unwrap();
-        let (other, _b1) = order.enqueue("did:b").unwrap();
-        assert!(other.is_none(), "did:b does not wait on did:a");
-
-        let mut after_a1 = after_a1.expect("did:a's second frame waits on its first");
-        assert!(
-            after_a1.try_recv().is_err(),
-            "still waiting while the first is in flight"
-        );
-        drop(a1);
-        assert!(
-            matches!(
-                after_a1.try_recv(),
-                Err(oneshot::error::TryRecvError::Closed)
-            ),
-            "released once the first is done"
-        );
-        drop(a2);
-    }
-
-    #[tokio::test]
-    async fn finished_senders_are_pruned() {
-        let mut order = SenderOrder::default();
-        for i in 0..10_000 {
-            let (_prev, done) = order.enqueue(&format!("did:{i}")).unwrap();
-            drop(done);
-        }
-        assert!(
-            order.len() <= 2 * SenderOrder::MIN_PRUNE_AT,
-            "len {}",
-            order.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn forged_senders_cannot_grow_the_map_past_its_cap() {
-        let mut order = SenderOrder::default();
-        let mut held = Vec::new();
-        for i in 0..SenderOrder::MAX_SENDERS {
-            held.push(order.enqueue(&format!("did:{i}")).unwrap());
-        }
-        assert!(order.enqueue("did:one-too-many").is_none());
-        assert_eq!(order.len(), SenderOrder::MAX_SENDERS);
-        assert!(
-            order.enqueue("did:0").is_some(),
-            "a sender already tracked keeps its ordering"
-        );
-        held.clear();
-        assert!(
-            order.enqueue("did:after-drain").is_some(),
-            "room again once frames finish"
-        );
-    }
-
-    #[tokio::test]
-    async fn one_sender_cannot_queue_past_the_depth_cap() {
-        let mut order = SenderOrder::default();
-        let held: Vec<_> = (0..SenderOrder::MAX_DEPTH)
-            .map(|_| order.enqueue("did:victim").unwrap())
-            .collect();
-        assert!(order.enqueue("did:victim").is_none());
-        drop(held);
-        assert!(order.enqueue("did:victim").is_some());
-    }
-
-    #[tokio::test]
-    async fn an_oversized_sender_is_not_tracked() {
-        let mut order = SenderOrder::default();
-        let long = "x".repeat(SenderOrder::MAX_SENDER_LEN + 1);
-        assert!(order.enqueue(&long).is_none());
-        assert_eq!(order.len(), 0);
-    }
 }
 
 #[cfg(test)]
@@ -1459,6 +978,7 @@ mod multiplexed_path_tests {
     use super::*;
     use crate::config::Protocols;
     use crate::handler::TspResponse;
+    use crate::service::mediator::{HandlerSet, TspTasks};
     use affinidi_messaging_didcomm::{Message, UnpackMetadata};
     use affinidi_messaging_sdk::messages::compat::UnpackMetadata as SdkMeta;
     use affinidi_messaging_sdk::protocols::message_pickup::DeliveryOutcome;
@@ -1656,14 +1176,15 @@ mod multiplexed_path_tests {
         .await;
         let sync = offline_sync(&l);
         for attempt in 1..=2 {
-            let (set, handled, dropped) = sync
-                .route_frames(vec![(
+            let (set, dropped, tsp) = route(
+                &sync,
+                vec![(
                     DeliveryOutcome::Frame(didcomm_frame("h-off")),
                     "h-off".to_string(),
-                )])
-                .await
-                .unwrap();
-            assert!(handled.is_empty() && dropped.is_empty());
+                )],
+            )
+            .await;
+            assert!(tsp.is_empty() && dropped.is_empty());
             let (handled, dead) = sync.join_all(set).await;
             assert!(handled.is_empty(), "attempt {attempt}: not handled");
             if attempt == 1 {
@@ -1689,8 +1210,7 @@ mod multiplexed_path_tests {
         let frame = InboundFrame::Tsp(Box::new(packed.clone()));
         let id = frame.ack_id();
         let mut tasks = JoinSet::new();
-        let permit = l.acquire_permit().await.unwrap();
-        l.route_frame(frame, permit, &mut tasks).await.unwrap();
+        l.route_frame(frame, &mut tasks).await.unwrap();
         join(&mut tasks).await;
         assert!(l.in_flight.is_recent(&id), "acked");
         let report = reports.try_recv().expect("reported");
@@ -1707,18 +1227,17 @@ mod multiplexed_path_tests {
         let (l, mut reports) = reporting_listener(|_| {}).await;
         let sync = offline_sync(&l);
         let packed = "not base64url at all!".to_string();
-        let (set, handled, dropped) = sync
-            .route_frames(vec![(
+        let (set, dropped, tsp) = route(
+            &sync,
+            vec![(
                 DeliveryOutcome::Frame(InboundFrame::Tsp(Box::new(packed.clone()))),
                 "t-off".to_string(),
-            )])
-            .await
-            .unwrap();
-        assert!(dropped.is_empty());
-        let (joined, dead) = sync.join_all(set).await;
-        let acked: Vec<&str> = handled.iter().chain(&joined).map(|c| c.id()).collect();
+            )],
+        )
+        .await;
+        assert!(set.is_empty() && tsp.is_empty());
+        let acked: Vec<&str> = dropped.iter().map(|c| c.id()).collect();
         assert_eq!(acked, ["t-off"], "acked: it can never decode");
-        assert!(dead.is_empty());
         let report = reports.try_recv().expect("reported");
         assert_eq!(report.attachment_id.as_deref(), Some("t-off"));
         assert_eq!(report.raw, packed);
@@ -1731,13 +1250,57 @@ mod multiplexed_path_tests {
             atm: l.atm.clone().unwrap(),
             profile: l.profile.clone().unwrap(),
             handler: l.handler.clone(),
-            tsp_handler: l.tsp_handler.clone(),
+            tsp: l.tsp_drain(l.atm.as_ref().unwrap(), l.profile.as_ref().unwrap()),
             in_flight: l.in_flight.clone(),
             permits: l.handler_permits.clone(),
             auto_delete: l.config.auto_delete,
             protocols: l.config.protocols,
             guard: l.guard.clone(),
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_drain_runs_a_senders_handlers_in_turn() {
+        let l = listener(Arc::new(Gate::default()), Duration::from_secs(1)).await;
+        let (atm, profile) = (l.atm.as_ref().unwrap(), l.profile.as_ref().unwrap());
+        assert!(l.tsp_drain(atm, profile).unwrap().in_turn.is_some());
+        assert!(l.tsp_inbound(atm, profile).unwrap().in_turn.is_none());
+    }
+
+    /// The drain offers a frame that was left queued from its copy, unless it is
+    /// being handled, and the copy goes once the frame is done with.
+    #[tokio::test]
+    async fn the_drain_offers_copies_again() {
+        let l = listener(Arc::new(Gate::default()), Duration::from_secs(1)).await;
+        let sync = offline_sync(&l);
+        let frame: Arc<[u8]> = vec![1, 2, 3].into();
+        for id in ["waits", "in hand"] {
+            l.unpack_queue.keep("did:web:a.example", id, &frame);
+        }
+        let _claim = l.in_flight.claim("in hand").unwrap();
+        let mut tsp = TspTasks::new();
+        assert_eq!(sync.offer_copies(&mut tsp).len(), 2);
+        assert_eq!(tsp.len(), 1, "the one in hand is skipped");
+        // It does not parse, so it is refused for good.
+        settled(&sync, &mut tsp).await;
+        let left: Vec<_> = l.unpack_queue.copies().into_iter().map(|c| c.0).collect();
+        assert_eq!(left, ["in hand"]);
+    }
+
+    /// `route_frames` for one fetch: the DIDComm handlers, the frames to ack,
+    /// and the TSP frames on their way.
+    async fn route(
+        sync: &OfflineSync,
+        frames: Vec<(DeliveryOutcome, String)>,
+    ) -> (HandlerSet, Vec<Claim>, TspTasks) {
+        let mut tsp = TspTasks::new();
+        let routed = sync.route_frames(frames, &mut tsp).await.unwrap();
+        (routed.set, routed.dropped, tsp)
+    }
+
+    async fn settled(sync: &OfflineSync, tsp: &mut TspTasks) -> usize {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        sync.join_tsp(tsp, deadline).await
     }
 
     /// A stored-form TSP frame (`base64url(qb2)`, leading magic byte) that
@@ -1782,8 +1345,7 @@ mod multiplexed_path_tests {
         let l = listener(gate.clone(), Duration::from_secs(5)).await;
         let mut tasks = JoinSet::new();
 
-        let permit = l.acquire_permit().await.unwrap();
-        l.route_frame(didcomm_frame("h-dc"), permit, &mut tasks)
+        l.route_frame(didcomm_frame("h-dc"), &mut tasks)
             .await
             .unwrap();
         gate.entered.notified().await;
@@ -1874,39 +1436,36 @@ mod multiplexed_path_tests {
             .in_flight
             .claim(&InboundFrame::Tsp(Box::new(packed.clone())).ack_id())
             .expect("live claim");
-        let (set, handled, dropped) = sync
-            .route_frames(vec![(
+        let (set, dropped, tsp) = route(
+            &sync,
+            vec![(
                 DeliveryOutcome::Frame(InboundFrame::Tsp(Box::new(packed.clone()))),
                 id.clone(),
-            )])
-            .await
-            .unwrap();
-        assert!(set.is_empty() && handled.is_empty() && dropped.is_empty());
+            )],
+        )
+        .await;
+        assert!(set.is_empty() && tsp.is_empty() && dropped.is_empty());
         drop(held);
 
         // Through the live router: claimed, handled (it does not unpack, so the
         // handler is never reached), acked and recorded.
         let mut tasks = JoinSet::new();
-        let permit = l.acquire_permit().await.unwrap();
-        l.route_frame(
-            InboundFrame::Tsp(Box::new(packed.clone())),
-            permit,
-            &mut tasks,
-        )
-        .await
-        .unwrap();
+        l.route_frame(InboundFrame::Tsp(Box::new(packed.clone())), &mut tasks)
+            .await
+            .unwrap();
         join(&mut tasks).await;
         assert!(l.in_flight.is_recent(&id), "acked by the live path");
 
-        let (set, handled, dropped) = sync
-            .route_frames(vec![(
+        let (set, dropped, tsp) = route(
+            &sync,
+            vec![(
                 DeliveryOutcome::Frame(InboundFrame::Tsp(Box::new(packed))),
                 id,
-            )])
-            .await
-            .unwrap();
+            )],
+        )
+        .await;
         assert!(
-            set.is_empty() && handled.is_empty() && dropped.is_empty(),
+            set.is_empty() && tsp.is_empty() && dropped.is_empty(),
             "a copy fetched before the live ack landed is not dispatched again"
         );
     }
@@ -1920,14 +1479,15 @@ mod multiplexed_path_tests {
         let l = listener(Arc::new(Gate::default()), Duration::from_secs(5)).await;
         let sync = offline_sync(&l);
 
-        let (set, handled, dropped) = sync
-            .route_frames(vec![
+        let (set, dropped, tsp) = route(
+            &sync,
+            vec![
                 (DeliveryOutcome::Retry, "transient".to_string()),
                 (DeliveryOutcome::Reject, "permanent".to_string()),
-            ])
-            .await
-            .unwrap();
-        assert!(set.is_empty() && handled.is_empty());
+            ],
+        )
+        .await;
+        assert!(set.is_empty() && tsp.is_empty());
         let dropped_ids: Vec<&str> = dropped.iter().map(|c| c.id()).collect();
         assert_eq!(
             dropped_ids,
@@ -1942,16 +1502,17 @@ mod multiplexed_path_tests {
 
         // Next tick: the same message comes back and now unpacks.
         let packed = tsp_frame(&l, 5);
-        let (set, handled, dropped) = sync
-            .route_frames(vec![(
+        let (set, dropped, mut tsp) = route(
+            &sync,
+            vec![(
                 DeliveryOutcome::Frame(InboundFrame::Tsp(Box::new(packed))),
                 "transient".to_string(),
-            )])
-            .await
-            .unwrap();
+            )],
+        )
+        .await;
         assert!(set.is_empty() && dropped.is_empty());
-        let handled_ids: Vec<&str> = handled.iter().map(|c| c.id()).collect();
-        assert_eq!(handled_ids, ["transient"], "redelivered and handled");
+        assert_eq!(settled(&sync, &mut tsp).await, 1, "redelivered and acked");
+        assert!(l.in_flight.is_recent("transient"));
     }
 
     /// A frame pulled just as the socket drops is not lost: nothing acked it on
@@ -1974,8 +1535,7 @@ mod multiplexed_path_tests {
 
         // Pulled (a DIDComm frame and a TSP frame), handlers still running.
         let mut tasks = JoinSet::new();
-        let permit = l.acquire_permit().await.unwrap();
-        l.route_frame(didcomm_frame("h-drop"), permit, &mut tasks)
+        l.route_frame(didcomm_frame("h-drop"), &mut tasks)
             .await
             .unwrap();
         gate.entered.notified().await;
@@ -2009,5 +1569,182 @@ mod multiplexed_path_tests {
                 "{id}: released unacked, so its redelivered copy is dispatched"
             );
         }
+    }
+
+    /// A listener whose own DID is at a host that takes `answers_after` to hang
+    /// up, so unpacking a TSP frame takes that long and then fails for a reason
+    /// that may clear. One handler permit.
+    async fn slow_listener(
+        gate: Arc<Gate>,
+        answers_after: Duration,
+        configure: impl FnOnce(&mut ListenerConfig),
+    ) -> Listener {
+        use affinidi_did_resolver_cache_sdk::{
+            DIDCacheClient, config::DIDCacheConfigBuilder, network_resolvers::HostPolicy,
+        };
+        use affinidi_messaging_sdk::config::ATMConfig;
+        use affinidi_tdk_common::config::TDKConfig;
+        let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let did = format!("did:web:localhost%3A{}", host.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = host.accept().await {
+                tokio::spawn(async move {
+                    tokio::time::sleep(answers_after).await;
+                    drop(socket);
+                });
+            }
+        });
+        let mut resolver = DIDCacheClient::new(
+            DIDCacheConfigBuilder::default()
+                .with_host_policy(HostPolicy::AllowPrivate)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let mediator = "did:example:mediator";
+        let document = json!({
+            "id": mediator,
+            "service": [{
+                "id": format!("{mediator}#service"),
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": [{"uri": "http://127.0.0.1:9", "accept": ["didcomm/v2"], "routingKeys": []}],
+            }],
+        });
+        resolver
+            .add_did_document(mediator, serde_json::from_value(document).unwrap())
+            .await;
+        let tdk = TDKConfig::builder()
+            .with_did_resolver(resolver)
+            .build()
+            .unwrap();
+        let atm = ATM::new(
+            ATMConfig::builder().build().unwrap(),
+            Arc::new(TDKSharedState::new(tdk).await.unwrap()),
+        )
+        .await
+        .unwrap();
+        let profile = ATMProfile::new(&atm, None, did, Some(mediator.into()))
+            .await
+            .unwrap();
+        let mut l = listener(gate, Duration::from_secs(5)).await;
+        l.handler_permits = Arc::new(Semaphore::new(1));
+        configure(&mut l.config);
+        l.guard = Arc::new(HandlerGuard::new(
+            l.config.handler_timeout,
+            l.config.max_handler_failures,
+        ));
+        l.atm = Some(atm);
+        l.profile = Some(Arc::new(profile));
+        l
+    }
+
+    /// A well-formed frame from `sender` to the listener.
+    fn frame_from(l: &Listener, sender: &str, text: &str) -> InboundFrame {
+        let to = &l.profile.as_ref().unwrap().inner.did;
+        let packed = affinidi_tsp::message::direct::pack_signed_only(
+            text.as_bytes(),
+            affinidi_tsp::MessageType::Direct,
+            sender,
+            to,
+            &[7; 32],
+        )
+        .unwrap();
+        InboundFrame::Tsp(Box::new(
+            l.atm.as_ref().unwrap().tsp().encode(&packed.bytes),
+        ))
+    }
+
+    /// TSP frames whose unpacking waits hold no handler permit: a DIDComm
+    /// message taken off the socket behind them is handled at once, on a
+    /// listener with a single permit.
+    #[tokio::test]
+    async fn a_slow_unpack_holds_no_handler_permit() {
+        let gate = Arc::new(Gate::default());
+        let l = slow_listener(gate.clone(), Duration::from_secs(600), |_| {}).await;
+        let mut tasks = JoinSet::new();
+        for n in 0..5 {
+            let frame = frame_from(&l, &format!("did:web:h{n}.example"), "slow");
+            l.route_frame(frame, &mut tasks).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            l.route_frame(didcomm_frame("h-good"), &mut tasks)
+                .await
+                .unwrap();
+            while !l.in_flight.is_recent("h-good") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("handled while the TSP frames are still being unpacked");
+        assert_eq!(l.unpacking(), 5);
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(l.unpacking(), 0, "a stopped listener keeps no place");
+    }
+
+    /// The same in the offline drain: a slow frame holds up neither the
+    /// messages fetched with it nor their acks.
+    #[tokio::test]
+    async fn a_slow_unpack_does_not_hold_up_its_batch() {
+        let gate = Arc::new(Gate::default());
+        let l = slow_listener(gate.clone(), Duration::from_secs(600), |_| {}).await;
+        let sync = offline_sync(&l);
+        gate.release.notify_one();
+        let slow = frame_from(&l, "did:web:h.example", "slow");
+        let slow_id = slow.ack_id();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (set, _, mut tsp) = route(
+                &sync,
+                vec![
+                    (DeliveryOutcome::Frame(slow), slow_id.clone()),
+                    (
+                        DeliveryOutcome::Frame(didcomm_frame("h-good")),
+                        "h-good".to_string(),
+                    ),
+                ],
+            )
+            .await;
+            let (handled, dead) = sync.join_all(set).await;
+            assert_eq!(handled.len(), 1);
+            assert!(dead.is_empty());
+            let soon = tokio::time::Instant::now() + Duration::from_millis(100);
+            assert_eq!(sync.join_tsp(&mut tsp, soon).await, 0);
+            assert_eq!(tsp.len(), 1, "still on its way");
+            assert!(l.in_flight.is_active(&slow_id), "and still claimed");
+        })
+        .await
+        .expect("the batch does not wait for its slowest sender");
+    }
+
+    /// The handler timeout covers the handler only: a frame whose unpacking
+    /// takes longer, and then fails for a reason that may clear, is left queued
+    /// and is no failure of a handler. The sender's next frame, which waited
+    /// behind it, is left queued with it.
+    #[tokio::test]
+    async fn a_slow_unpack_is_not_a_handler_failure() {
+        let l = slow_listener(Arc::new(Gate::default()), Duration::from_millis(300), |c| {
+            c.handler_timeout = Duration::from_millis(20);
+            c.max_handler_failures = 1;
+        })
+        .await;
+        let mut tasks = JoinSet::new();
+        let mut ids = Vec::new();
+        for text in ["first", "second"] {
+            let frame = frame_from(&l, "did:web:h.example", text);
+            ids.push(frame.ack_id());
+            l.route_frame(frame, &mut tasks).await.unwrap();
+        }
+        join(&mut tasks).await;
+        for id in &ids {
+            assert!(!l.in_flight.is_recent(id), "not acked, not dead-lettered");
+            assert!(!l.in_flight.is_active(id), "claim released");
+        }
+
+        // Until they are offered again, a later one must not overtake them.
+        let third = frame_from(&l, "did:web:h.example", "third");
+        l.route_frame(third, &mut tasks).await.unwrap();
+        assert!(tasks.is_empty(), "left queued behind the first two");
     }
 }

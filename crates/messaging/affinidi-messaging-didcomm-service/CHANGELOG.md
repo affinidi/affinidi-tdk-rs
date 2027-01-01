@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.39.1] - 2026-12-31
+
+A TSP frame takes a handler permit only once it is unpacked
+
+- Unpacking a TSP frame resolves its sender's DID, which waits for the host the
+  DID names. The frame now waits in a queue of its own and takes a handler
+  permit when it is unpacked and, for a control message, recorded. Messages
+  from other senders are handled meanwhile. DIDComm messages are handled as
+  before.
+- The queue is bounded in all, for one domain and for one sender, and keeps room
+  for senders heard from under a relationship before. A frame that finds no room
+  is not acked; the next offline sync offers it again.
+- The offline sync takes TSP frames the same way, so a slow one holds up
+  neither the messages fetched with it nor their acks. It waits up to five
+  seconds for the TSP frames of a batch; a later one is acked when it is done.
+  It still runs the handlers of one sender's TSP frames one at a time, in order;
+  those of different senders now run side by side.
+- One sender's frames keep their order also when one of them stays queued: the
+  later ones stay queued until it was offered again, by the offline sync or on
+  the live stream. Before, a frame went ahead after waiting 30 seconds, and a
+  payload that overtook its invite was discarded. For a sender heard from under
+  a relationship before, only a frame with a copy (see below) holds up the later
+  ones, so such a sender's frames can be handled out of order. When the service
+  cancelled the relationship and that sender invites it again, a payload can
+  overtake the new invite and is discarded, as before.
+- The service keeps a copy of the TSP frames it left queued, up to 256 and
+  32 MiB, with room of their own for senders heard from under a relationship
+  before, and each offline sync offers them again. The mediator hands out 100
+  messages at a time, so a frame could stay behind others that cannot be read.
+  Frames are acked once handled, as before. The copies are in memory only; when
+  the service connects again, the mediator hands out the queue anew. A copy goes
+  when a sync finds its frame gone from the mediator, and after 7 days at the
+  latest, which is how long a mediator keeps messages by default. So a frame that
+  can never be read is not tried for ever.
+- The room for copies is limited, also the part kept for known senders. Frames
+  that find no room are not lost: they stay at the mediator, and are read when it
+  hands them out again. A first-time sender may have to wait for that, and its
+  frame stays only as long as the mediator keeps messages.
+- A domain is the last two labels of a host name. Everything under `co.uk`, or
+  under one shared hosting domain, shares the room of one domain: 64 copies, and
+  16 more for known senders.
+- A copy can be handled after its frame is gone from the mediator, because
+  another instance with the same DID handled it or because it expired. An invite
+  that the relationship store has seen is refused as a repeat. Other TSP
+  messages are not checked for repeats, so the handlers of two instances can
+  both get one.
+- A frame stays queued when the relationship store fails, and an invite when the
+  DID it introduces cannot be looked up now. Both were acked, and so deleted.
+  Recording a control message is given up only when a rule refuses it.
+- `handler_timeout` covers the handler only. Unpacking has a limit of its own,
+  60 seconds, after which the frame stays queued; that is not counted as a
+  handler failure.
+
 ## [0.39.0] - 2026-11-24
 
 affinidi-messaging-sdk 0.51 (trust-tasks-rs 0.41)

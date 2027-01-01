@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-did-pkh"
-version = "0.2.0"
+version = "0.2.1"
 description = "Minimal did:pkh DID method resolver for the Affinidi TDK"
 repository.workspace = true
 edition.workspace = true

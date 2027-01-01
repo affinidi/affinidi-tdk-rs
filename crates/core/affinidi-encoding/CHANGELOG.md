@@ -1,5 +1,104 @@
 # Affinidi Encoding Changelog
 
+## [0.2.6] - 2026-12-31
+
+A maximum length for base58btc strings
+
+- **Changed: `decode_base58btc` and `validate_base58btc` accept at most
+  `MAX_BASE58BTC_LEN` (16,384) bytes**, and refuse a longer string with
+  `EncodingError::Base58TooLong`. The Multikey decoders keep their lower limit,
+  `MAX_MULTIKEY_LEN`.
+- **Added: `MAX_BASE58BTC_LEN` and `EncodingError::Base58TooLong`** (the enum is
+  `#[non_exhaustive]`).
+- **Changed: strings of more than 200 characters are decoded by code of this
+  crate**, which works on 64 bits at a time where bs58 works on 8. The results are
+  the same.
+
+## [0.2.5] - 2026-12-20
+
+Added the ML-KEM-512 public-key multicodec constant
+
+- **Added: `ML_KEM_512_PUB` (`mlkem-512-pub`, 0x120b) and `ML_KEM_512_PUB_LEN`
+  (800 bytes, FIPS 203)**, beside the ML-KEM-768 and ML-KEM-1024 constants. Like
+  them it is a plain constant, not a `Codec` variant, so it decodes as
+  `Codec::Unknown(0x120b)`; no existing behaviour changes.
+
+## [0.2.4] - 2026-12-14
+
+did:key per-key-type header and `#vm` fragment (w3c-ccg/did-key-spec#78)
+
+The did:key spec now fixes, per key type, the multibase header and the
+verification-method fragment: classical keys keep `did:key:z…#z…`; ML-DSA-44/65/87
+and SLH-DSA-SHA2-128s are `did:key:u…#vm`, so a multi-kilobyte key is not
+repeated in the fragment.
+
+- **Added: `did_key::vm_id`, `did_key::vm_fragment`, `did_key::uses_vm_fragment`,
+  `did_key::VM_FRAGMENT` and `did_key::decode_vm`.** `decode_vm` checks a
+  verification-method id's fragment against the key type; it can accept the
+  pre-#78 `#<multibase>` fragment of an ML-DSA/SLH-DSA key as a deprecated alias.
+- **Changed: `did_key::encode` uses the key type's header** (`u` for ML-DSA and
+  SLH-DSA). It produced `z` before.
+- **Changed (behaviour): `did_key::decode` and `did_key::decode_expecting` refuse
+  a base58btc (`z`) ML-DSA or SLH-DSA did:key** with `NonCanonicalMultibase`, as
+  the spec requires `invalidDid`. Classical did:keys are unaffected.
+- **Changed: `canonical_multikey_prefix` returns `u` for SLH-DSA-SHA2-128s**, so
+  `encode_multikey_canonical` and `decode_multikey_canonical` treat it as they
+  treat ML-DSA. `decode_multikey_checked` still accepts both encodings.
+
+## [0.2.3] - 2026-12-13
+
+Multicodec constants for ML-KEM-1024 keys
+
+- **Added: `ML_KEM_1024_PUB` (`0x120d`), `ML_KEM_1024_PRIV` (`0x1315`) and
+  `ML_KEM_1024_PUB_LEN` (1568)**, the registry's `mlkem-1024-pub` and
+  `mlkem-1024-priv` (draft) code points. As for ML-KEM-768, `Codec` gains no
+  variant and the private code is the expanded FIPS 203 decapsulation key.
+
+## [0.2.2] - 2026-12-13
+
+Base64url (`u`) Multikeys for ML-DSA public keys
+
+The W3C Quantum-Resistant Cryptosuites draft requires an ML-DSA public key
+Multikey to be base64url with the `u` header (`ukC...` for ML-DSA-44,
+`ukS...` for ML-DSA-65), not base58btc. did:webvh v1.1 adopts that encoding.
+
+- **Added: `encode_multikey_canonical`**, which encodes ML-DSA-44/65/87 public
+  keys base64url (`u`) and every other codec base58btc (`z`), and
+  **`canonical_multikey_prefix`**, which says which one a codec uses. ML-DSA-87
+  is not in the W3C draft; it follows the rest of the family.
+- **Added: `encode_base64url`, `decode_base64url` and `BASE64URL_PREFIX`.**
+  Padding is refused.
+- **Changed: `decode_multikey`, `decode_multikey_with_codec`,
+  `decode_multikey_checked`, `decode_multikey_expecting` (and so
+  `did_key::decode`) accept a base64url ML-DSA public key** as well as the
+  base58btc form, which keeps decoding. A base64url Multikey for any other
+  codec is refused with the new `EncodingError::NonCanonicalMultibase`, so a
+  classical key still has a single Multikey string.
+- **Added: `EncodingError::InvalidBase64Url` and
+  `EncodingError::NonCanonicalMultibase`** (the enum is `#[non_exhaustive]`).
+  The `InvalidMultibasePrefix` message now names both accepted prefixes.
+- `encode_multikey` is unchanged: it still encodes base58btc for every codec.
+- **Added: `decode_multikey_canonical`**, which accepts only a codec's
+  canonical string and refuses the legacy base58btc form of an ML-DSA key, so
+  a Multikey string used as an identifier or hashed has one accepted form.
+  The other decoders still accept both forms; compare keys by their decoded
+  bytes or by `encode_multikey_canonical`.
+- **Changed: the Multikey decoders refuse a string longer than
+  `MAX_MULTIKEY_LEN` (8,192 bytes)** with the new
+  `EncodingError::MultikeyTooLong`, before any base58 or base64url decoding.
+  base58 decoding takes time quadratic in its input, and the longest real
+  Multikey (ML-DSA-87) is about 3,540 characters.
+
+## [0.2.1] - 2026-12-07
+
+Multicodec constants for ML-KEM-768 keys
+
+- **Added: `ML_KEM_768_PUB` (`0x120c`), `ML_KEM_768_PRIV` (`0x1314`) and
+  `ML_KEM_768_PUB_LEN` (1184)**, the registry's `mlkem-768-pub` and
+  `mlkem-768-priv` (draft) code points, for the opt-in hybrid post-quantum
+  DIDComm envelope. They are constants only: `Codec` gains no variant, so
+  `Codec::from_u64(0x120c)` is still `Codec::Unknown(0x120c)`.
+
 ## [0.2.0] - 2026-11-17
 
 `MultiEncoded` loses its no-op `Zeroize` / `ZeroizeOnDrop` impls (#1143)

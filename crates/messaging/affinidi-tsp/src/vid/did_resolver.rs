@@ -22,8 +22,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
+use affinidi_did_common::Document;
+use affinidi_did_common::key_limits::DocumentKeys;
 use affinidi_did_common::verification_method::VerificationRelationship;
-use affinidi_did_common::{Document, DocumentExt};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_encoding::{ED25519_PUB, X25519_PUB};
 use url::Url;
@@ -158,15 +159,21 @@ impl VidResolver for DidVidResolver {
 /// mediator DIDs (`mediators`). Decoding is delegated to
 /// `VerificationMethod::decode_public_key`, which handles both
 /// `publicKeyMultibase` and `publicKeyJwk` uniformly across DID methods.
+///
+/// A document that lists more keys than
+/// [`key_limits`](affinidi_did_common::key_limits) allows is an error.
 fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
-    let signing_key = first_public_key(doc, &doc.authentication, ED25519_PUB).ok_or_else(|| {
-        TspError::DidResolution(format!(
-            "{did}: no Ed25519 authentication key in DID document"
-        ))
-    })?;
+    let keys =
+        DocumentKeys::new(doc).map_err(|e| TspError::DidResolution(format!("{did}: {e}")))?;
+    let signing_key =
+        first_public_key(&keys, &doc.authentication, ED25519_PUB).ok_or_else(|| {
+            TspError::DidResolution(format!(
+                "{did}: no Ed25519 authentication key in DID document"
+            ))
+        })?;
 
     let encryption_key =
-        first_public_key(doc, &doc.key_agreement, X25519_PUB).ok_or_else(|| {
+        first_public_key(&keys, &doc.key_agreement, X25519_PUB).ok_or_else(|| {
             TspError::DidResolution(format!("{did}: no X25519 keyAgreement key in DID document"))
         })?;
 
@@ -181,27 +188,14 @@ fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
 }
 
 /// First key in `relationships` that decodes to the given multicodec, as 32 raw bytes.
-fn first_public_key(
-    doc: &Document,
-    relationships: &[VerificationRelationship],
+fn first_public_key<'a>(
+    keys: &DocumentKeys<'a>,
+    relationships: &'a [VerificationRelationship],
     codec: u64,
 ) -> Option<[u8; 32]> {
-    relationships
-        .iter()
-        .filter_map(|rel| verification_key(doc, rel))
-        .find(|(c, _)| *c == codec)
-        .and_then(|(_, bytes)| <[u8; 32]>::try_from(bytes).ok())
-}
-
-/// Resolve a verification relationship (embedded or by reference) to its
-/// `(multicodec, key_bytes)`.
-fn verification_key(doc: &Document, rel: &VerificationRelationship) -> Option<(u64, Vec<u8>)> {
-    let vm = match rel {
-        VerificationRelationship::VerificationMethod(vm) => vm.as_ref(),
-        VerificationRelationship::Reference(id) => doc.get_verification_method(id)?,
-        _ => return None,
-    };
-    vm.decode_public_key().ok()
+    keys.listed(relationships)
+        .find(|(_, key)| key.0 == codec)
+        .and_then(|(_, key)| <[u8; 32]>::try_from(key.1.as_slice()).ok())
 }
 
 /// Every `TSPTransport` `serviceEndpoint` in the document, split by what it
@@ -294,6 +288,76 @@ mod tests {
               {service}
             }}"#
         )
+    }
+
+    /// About 1 MiB, with one long key listed as often as fits, or as many
+    /// different long keys as fit.
+    #[test]
+    fn a_document_that_lists_too_many_keys_is_refused_at_once() {
+        let did = "did:web:many.example";
+        let key = "z".to_string() + &"2".repeat(affinidi_encoding::MAX_MULTIKEY_LEN - 1);
+        for (methods, times) in [(1, 10_000), (125, 1)] {
+            let vm = |i| {
+                serde_json::json!({"id": format!("{did}#k{i}"), "type": "Multikey",
+                                   "controller": did, "publicKeyMultibase": key})
+            };
+            let list: Vec<_> = (0..methods * times)
+                .map(|i| format!("{did}#k{}", i % methods))
+                .collect();
+            let doc: Document = serde_json::from_value(serde_json::json!({
+                "id": did,
+                "verificationMethod": (0..methods).map(vm).collect::<Vec<_>>(),
+                "authentication": list, "keyAgreement": list, "assertionMethod": list,
+            }))
+            .unwrap();
+            let start = std::time::Instant::now();
+            let refused = |e: TspError| assert!(e.to_string().contains("limit of"), "{e}");
+            refused(extract_vid(did, &doc).unwrap_err());
+            let took = start.elapsed();
+            assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        }
+    }
+
+    /// The most work a document within the limits asks for: 8 keys as long as
+    /// the decoder takes and 56 others in each list, all different, and none
+    /// that ends the search.
+    #[test]
+    fn the_largest_document_allowed_is_read_fast() {
+        let did = "did:web:large.example";
+        let mut methods = Vec::new();
+        let mut lists = Vec::new();
+        for list in 0..3u8 {
+            let mut entries = Vec::new();
+            for i in 0..64u8 {
+                let key = if i < 8 {
+                    "z".to_string() + &"z".repeat(affinidi_encoding::MAX_MULTIKEY_LEN - 1)
+                } else {
+                    encode_multikey(affinidi_encoding::P521_PUB, &[i; 67])
+                };
+                let id = format!("{did}#{list}-{i}");
+                methods.push(serde_json::json!({"id": id, "type": "Multikey",
+                    "controller": did, "publicKeyMultibase": key}));
+                entries.push(id);
+            }
+            lists.push(entries);
+        }
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "id": did, "verificationMethod": methods, "authentication": lists[0],
+            "assertionMethod": lists[1], "keyAgreement": lists[2],
+        }))
+        .unwrap();
+        let time = |name: &str, read: &dyn Fn()| {
+            let began = std::time::Instant::now();
+            read();
+            let took = began.elapsed();
+            println!("allowed: {name} {took:?}");
+            assert!(
+                took < std::time::Duration::from_secs(10),
+                "{name}: {took:?}"
+            );
+        };
+        time("check", &|| doc.check_key_limits().unwrap());
+        time("extract_vid", &|| assert!(extract_vid(did, &doc).is_err()));
     }
 
     #[test]

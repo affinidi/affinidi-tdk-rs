@@ -97,17 +97,17 @@ pub struct ListenerConfig {
     /// Most handler invocations this listener runs at once, across the live
     /// stream and the offline drain. When all are busy the listener stops
     /// pulling from the mediator until one finishes (the mediator keeps the
-    /// rest queued). Must be at least 1. Default
-    /// [`DEFAULT_MAX_CONCURRENT_HANDLERS`].
+    /// rest queued). A TSP frame counts once it is unpacked. Must be at least
+    /// 1. Default [`DEFAULT_MAX_CONCURRENT_HANDLERS`].
     pub max_concurrent_handlers: usize,
     /// How long a stopping listener (shutdown, `remove_listener`, or a lost
     /// transport) waits for running handlers before aborting them. An aborted
     /// handler's message was not acked, so the mediator redelivers it. Default
     /// [`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`].
     pub shutdown_drain_timeout: Duration,
-    /// How long one handler invocation may run. A handler past it is aborted
-    /// and counts as a failure for its message, like a panic. Must be
-    /// non-zero. Default [`DEFAULT_HANDLER_TIMEOUT`].
+    /// How long one handler invocation may run, without the time a TSP frame
+    /// takes to be unpacked. A handler past it is aborted and counts as a
+    /// failure for its message, like a panic. Must be non-zero. Default [`DEFAULT_HANDLER_TIMEOUT`].
     pub handler_timeout: Duration,
     /// How many times a message's handler may fail (panic or time out) before
     /// the message is dead-lettered: acked, so the mediator stops redelivering

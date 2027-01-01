@@ -34,6 +34,30 @@ pub(crate) enum Disposition {
     DeadLetter { attempts: u32, why: &'static str },
 }
 
+/// Why work run by [`isolate`] gave no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Interrupted {
+    Panicked,
+    Cancelled,
+    TimedOut,
+}
+
+/// Run `work` on its own task, for at most `limit`, with its panic caught.
+/// Dropping the returned future aborts the task.
+pub(crate) async fn isolate<F>(limit: Duration, work: F) -> Result<F::Output, Interrupted>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut task = AbortOnDrop(tokio::spawn(work));
+    match tokio::time::timeout(limit, &mut task.0).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) if e.is_panic() => Err(Interrupted::Panicked),
+        Ok(Err(_)) => Err(Interrupted::Cancelled),
+        Err(_) => Err(Interrupted::TimedOut),
+    }
+}
+
 /// Runs handlers under a timeout with their panics caught, and counts failures
 /// per mediator message id. Shared by a listener's live stream and its offline
 /// drain, so a frame's failures add up whichever path delivers it.
@@ -76,18 +100,21 @@ impl HandlerGuard {
     where
         F: Future<Output = bool> + Send + 'static,
     {
-        let mut task = AbortOnDrop(tokio::spawn(work));
-        let why = match tokio::time::timeout(self.timeout, &mut task.0).await {
-            Ok(Ok(true)) => {
+        let why = match isolate(self.timeout, work).await {
+            Ok(true) => {
                 self.clear(id);
                 return Disposition::Ack;
             }
-            Ok(Ok(false)) => return Disposition::Leave,
-            Ok(Err(e)) if e.is_panic() => "the handler panicked",
-            Ok(Err(_)) => "the handler task was cancelled",
-            Err(_) => "the handler did not finish within the handler timeout",
+            Ok(false) => return Disposition::Leave,
+            Err(Interrupted::Panicked) => "the handler panicked",
+            Err(Interrupted::Cancelled) => "the handler task was cancelled",
+            Err(Interrupted::TimedOut) => "the handler did not finish within the handler timeout",
         };
-        drop(task);
+        self.failed(id, why)
+    }
+
+    /// Count a failure of the frame `id` and judge what becomes of it.
+    pub(crate) fn failed(&self, id: &str, why: &'static str) -> Disposition {
         let attempts = self.record(id);
         if attempts >= self.max_failures {
             self.clear(id);

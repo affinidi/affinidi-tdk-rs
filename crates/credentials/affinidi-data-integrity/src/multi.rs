@@ -173,6 +173,10 @@ impl DataIntegrityProof {
 /// [`MultiVerifyResult`] lists per-proof outcomes plus the policy
 /// decision. [`VerifyPolicy::RequireThreshold`] counts distinct resolved
 /// public keys, not proofs (see the [module docs](self)).
+///
+/// The number of proofs is not limited here. Read those of a document that
+/// someone else sent with [`document_proofs`](crate::document_proofs), which
+/// limits it.
 pub async fn verify_multi<'a, S, R>(
     proofs: &'a [DataIntegrityProof],
     data_doc: &S,

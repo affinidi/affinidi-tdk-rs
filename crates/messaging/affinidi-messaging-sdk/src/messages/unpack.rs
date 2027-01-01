@@ -5,6 +5,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE};
 use tracing::{Instrument, Level, debug, span, warn};
 
 use crate::config::UnpackPolicy;
+use crate::messages::waiting;
 use crate::messages::wrapping::{CryptoLayer, EncLayerKind, MessageWrappingType};
 
 impl ATM {
@@ -101,9 +102,9 @@ fn charge_resolution(budget: &mut usize) -> Result<(), ATMError> {
 /// unsupported-curve co-signer poison-loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyResolutionError {
-    /// The signer's DID did not resolve (network, registry, cache). **May**
-    /// succeed later — safe to retry.
-    Unresolvable,
+    /// The signer's DID did not resolve. `later`: it may another time
+    /// (network, registry, cache), so it is safe to retry.
+    Unresolvable { later: bool },
     /// The DID resolved, but no verification key usable by this build could be
     /// derived from it — no matching verification method, undecodable key
     /// material, or a curve this build cannot verify (e.g. P-384/P-521). Fails
@@ -362,7 +363,7 @@ impl SharedState {
             ATMError::DidcommError("Couldn't unpack incoming message".into(), e.to_string())
         })?;
         let sender_public = match &skid {
-            Some(skid) => self.resolve_sender_key_agreement(skid, budget).await,
+            Some(skid) => self.resolve_sender_key_agreement(skid, budget).await?,
             None => None,
         };
         let sender = skid
@@ -404,14 +405,19 @@ impl SharedState {
     /// `skid` must be a DID URL naming a key listed in the sender DID
     /// document's `keyAgreement`; there is no fallback to another key, so the
     /// key returned is always the one `skid` identifies.
+    ///
+    /// An error says that the document could not be had this time, which proves
+    /// nothing about the message.
     async fn resolve_sender_key_agreement(
         &self,
         skid: &str,
         budget: &mut usize,
-    ) -> Option<affinidi_crypto::jose::key_agreement::PublicKeyAgreement> {
-        let (sender_did, fragment) = skid.split_once('#')?;
+    ) -> Result<Option<affinidi_crypto::jose::key_agreement::PublicKeyAgreement>, ATMError> {
+        let Some((sender_did, fragment)) = skid.split_once('#') else {
+            return Ok(None);
+        };
         if sender_did.is_empty() || fragment.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         // Charge the per-message resolution budget before the (networked for
@@ -419,43 +425,47 @@ impl SharedState {
         // key": the authcrypt decrypt below then fails cleanly, without issuing
         // the outbound fetch.
         if *budget == 0 {
-            return None;
+            return Ok(None);
         }
         *budget -= 1;
 
-        let sender_doc = self
-            .tdk_common
-            .did_resolver()
-            .resolve(sender_did)
-            .await
-            .ok()?;
+        match waiting::document(self.tdk_common.did_resolver(), sender_did).await {
+            Ok(document) => Ok(Self::key_agreement_of(&document, skid, fragment)),
+            Err(e) if waiting::may_recover(sender_did, &e) => Err(ATMError::DIDError(format!(
+                "couldn't resolve the sender's DID {sender_did}: {e}"
+            ))),
+            Err(_) => Ok(None),
+        }
+    }
 
+    /// The key-agreement key that `skid`, with this `fragment`, names in
+    /// `sender_doc`.
+    fn key_agreement_of(
+        sender_doc: &affinidi_did_common::Document,
+        skid: &str,
+        fragment: &str,
+    ) -> Option<affinidi_crypto::jose::key_agreement::PublicKeyAgreement> {
         use affinidi_did_common::{
             document::DocumentExt, scid::same_reference,
             verification_method::VerificationRelationship,
         };
 
         let relative = format!("#{fragment}");
-        let vm = sender_doc
-            .doc
-            .key_agreement
-            .iter()
-            .find_map(|ka| match ka {
-                VerificationRelationship::VerificationMethod(vm)
-                    if same_reference(vm.id.as_str(), skid) || vm.id.as_str() == relative =>
-                {
-                    Some(vm.as_ref())
-                }
-                VerificationRelationship::Reference(id)
-                    if same_reference(id.as_str(), skid) || id.as_str() == relative =>
-                {
-                    sender_doc
-                        .doc
-                        .get_verification_method(skid)
-                        .or_else(|| sender_doc.doc.get_verification_method(&relative))
-                }
-                _ => None,
-            })?;
+        let vm = sender_doc.key_agreement.iter().find_map(|ka| match ka {
+            VerificationRelationship::VerificationMethod(vm)
+                if same_reference(vm.id.as_str(), skid) || vm.id.as_str() == relative =>
+            {
+                Some(vm.as_ref())
+            }
+            VerificationRelationship::Reference(id)
+                if same_reference(id.as_str(), skid) || id.as_str() == relative =>
+            {
+                sender_doc
+                    .get_verification_method(skid)
+                    .or_else(|| sender_doc.get_verification_method(&relative))
+            }
+            _ => None,
+        })?;
 
         // Single source of truth for verification-material parsing lives
         // in `affinidi-did-common` (`decode_public_key`); map its
@@ -645,10 +655,17 @@ impl SharedState {
                     }
                     return match why {
                         // The DID may resolve later — keep this retryable.
-                        KeyResolutionError::Unresolvable => Err(ATMError::DidcommError(
-                            "Couldn't verify JWS".into(),
-                            format!("could not resolve the signer DID for '{kid}'"),
-                        )),
+                        KeyResolutionError::Unresolvable { later: true } => {
+                            Err(ATMError::DIDError(format!(
+                                "couldn't resolve the signer's DID for '{kid}'"
+                            )))
+                        }
+                        KeyResolutionError::Unresolvable { later: false } => {
+                            Err(ATMError::DidcommError(
+                                "Couldn't verify JWS".into(),
+                                format!("could not resolve the signer DID for '{kid}'"),
+                            ))
+                        }
                         // Resolved, but no key this build can verify with. This
                         // fails identically forever, so classify it as
                         // deterministic or the pickup drain will re-queue it
@@ -715,12 +732,11 @@ impl SharedState {
         let did = kid.split('#').next().unwrap_or(kid);
         // The DID itself did not resolve — network / registry / cache. Retrying
         // later may succeed, so this is the *transient* arm.
-        let doc = self
-            .tdk_common
-            .did_resolver()
-            .resolve(did)
+        let doc = waiting::document(self.tdk_common.did_resolver(), did)
             .await
-            .map_err(|_| KeyResolutionError::Unresolvable)?;
+            .map_err(|e| KeyResolutionError::Unresolvable {
+                later: waiting::may_recover(did, &e),
+            })?;
 
         // Fragment-qualified kid → that exact key; bare DID → first
         // authentication key.
@@ -728,7 +744,7 @@ impl SharedState {
         let lookup_kid: &str = if kid.contains('#') {
             kid
         } else {
-            let auth = doc.doc.find_authentication(None);
+            let auth = doc.find_authentication(None);
             lookup_owned = auth
                 .first()
                 .ok_or(KeyResolutionError::Unusable)?
@@ -740,7 +756,6 @@ impl SharedState {
         // property of *this* document and this build, so it fails identically on
         // every retry — the deterministic arm.
         let vm = doc
-            .doc
             .authentication
             .iter()
             .filter_map(|a| match a {
@@ -752,7 +767,7 @@ impl SharedState {
                 _ => None,
             })
             .next()
-            .or_else(|| doc.doc.get_verification_method(lookup_kid))
+            .or_else(|| doc.get_verification_method(lookup_kid))
             .ok_or(KeyResolutionError::Unusable)?;
 
         let (codec, bytes) = vm

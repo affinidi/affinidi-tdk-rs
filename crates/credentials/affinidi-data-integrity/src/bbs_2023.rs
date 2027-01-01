@@ -535,8 +535,7 @@ fn mb_encode(bytes: &[u8]) -> String {
 }
 
 fn mb_decode(s: &str) -> Result<Vec<u8>, DataIntegrityError> {
-    multibase::decode(s)
-        .map(|(_, b)| b)
+    crate::proof_value::decode(s)
         .map_err(|e| DataIntegrityError::MalformedProof(format!("multibase decode: {e}")))
 }
 

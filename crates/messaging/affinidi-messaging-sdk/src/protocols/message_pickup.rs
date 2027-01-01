@@ -95,8 +95,10 @@ enum RejectKind {
     /// Refused by the configured unpack policy (`UnexpectedEnvelope`,
     /// `AddressingMismatch`).
     PolicyRejected,
-    /// Failed for a reason that may clear later (e.g. an unresolvable signer).
+    /// Failed for a reason that may clear later (e.g. a key not loaded yet).
     Transient,
+    /// A DID document it needs could not be had this time.
+    Unresolved,
 }
 
 /// A rejected delivery attachment: what went wrong, the raw payload as
@@ -197,8 +199,38 @@ async fn classify_attachment(atm: &ATM, attachment: &Attachment) -> Classified {
         Err(e @ (ATMError::UnexpectedEnvelope(_) | ATMError::AddressingMismatch(_))) => {
             reject(RejectKind::PolicyRejected, decoded, e.to_string())
         }
+        Err(e @ ATMError::DIDError(_)) => reject(RejectKind::Unresolved, decoded, e.to_string()),
         Err(e) => reject(RejectKind::Transient, decoded, e.to_string()),
     }
+}
+
+/// How long the messages of one delivery may take to unpack.
+const DELIVERY_UNPACK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// [`classify_attachment`] for all of `attachments`, side by side, so that one
+/// whose sender's DID document takes long does not hold up the others. In the
+/// order they came. One that takes longer than [`DELIVERY_UNPACK_TIMEOUT`]
+/// failed for a reason that may clear.
+async fn classify_attachments<'a>(
+    atm: &ATM,
+    attachments: &'a [Attachment],
+) -> Vec<(&'a Attachment, Classified)> {
+    futures_util::future::join_all(attachments.iter().map(|attachment| async move {
+        let classified = tokio::time::timeout(
+            DELIVERY_UNPACK_TIMEOUT,
+            classify_attachment(atm, attachment),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Classified::Rejected(Rejected {
+                kind: RejectKind::Unresolved,
+                raw: String::new(),
+                reason: format!("unpacking did not complete within {DELIVERY_UNPACK_TIMEOUT:?}"),
+            })
+        });
+        (attachment, classified)
+    }))
+    .await
 }
 
 /// Best-effort delete of an unprocessable message by its id (== the delivery
@@ -899,7 +931,10 @@ impl MessagePickup {
     /// attachment id needed to acknowledge/delete it — so an offline-sync
     /// consumer can route TSP frames to a TSP handler instead of DIDComm-
     /// unpacking (and looping on) them. Undeliverable attachments yield
-    /// `(None, id)` so the caller still acks them. Requires the `tsp` feature.
+    /// `(None, id)` so the caller still acks them. One whose sender's or signer's
+    /// DID document could not be had this time is not returned, and stays
+    /// queued: it counts towards `limit` again next time, so ask for enough to
+    /// see what is behind it. Requires the `tsp` feature.
     #[cfg(feature = "tsp")]
     pub async fn send_delivery_request_frames(
         &self,
@@ -1037,12 +1072,12 @@ impl MessagePickup {
         let Some(attachments) = &message.attachments else {
             return out;
         };
-        for attachment in attachments {
+        for (attachment, classified) in classify_attachments(atm, attachments).await {
             let Some(id) = attachment.id.clone() else {
                 warn!("Delivery attachment has no id; cannot ack — skipping");
                 continue;
             };
-            let outcome = match classify_attachment(atm, attachment).await {
+            let outcome = match classified {
                 Classified::DidComm(m, u) => DeliveryOutcome::Frame(InboundFrame::DidComm(m, u)),
                 Classified::Tsp(frame) => {
                     DeliveryOutcome::Frame(InboundFrame::Tsp(Box::new(frame)))
@@ -1070,7 +1105,7 @@ impl MessagePickup {
                             DeliveryOutcome::Retry
                         }
                     }
-                    RejectKind::Transient => {
+                    RejectKind::Transient | RejectKind::Unresolved => {
                         warn!(
                             "Error unpacking message ({}); left queued for retry. id({id})",
                             rejected.reason
@@ -1092,7 +1127,8 @@ impl MessagePickup {
     /// [`classify_attachment`]; they differ only in what they do with the
     /// result (#1148). This one deletes nothing itself: an attachment no
     /// consumer can take — bad base64/utf8, an unsupported type, or a non-TSP
-    /// frame that fails DIDComm unpack for any reason — is reported on the
+    /// frame that fails DIDComm unpack for any reason but a DID document that
+    /// could not be had this time — is reported on the
     /// unprocessable channel and yielded as `(None, id)` so the caller acks it
     /// and the mediator stops redelivering it. Unlike [`_handle_delivery`], a
     /// TSP frame is surfaced (`InboundFrame::Tsp`) rather than purged. An
@@ -1109,16 +1145,24 @@ impl MessagePickup {
             return Ok(out);
         };
 
-        for attachment in attachments {
+        for (attachment, classified) in classify_attachments(atm, attachments).await {
             // No id => we can't ack/delete it individually; skip (leaving it
             // queued is preferable to acking the wrong message).
             let Some(id) = attachment.id.clone() else {
                 warn!("Delivery attachment has no id; cannot ack — skipping");
                 continue;
             };
-            match classify_attachment(atm, attachment).await {
+            match classified {
                 Classified::DidComm(m, u) => out.push((Some(InboundFrame::DidComm(m, u)), id)),
                 Classified::Tsp(frame) => out.push((Some(InboundFrame::Tsp(Box::new(frame))), id)),
+                // May clear on a later pickup: not yielded, as the caller
+                // would ack it.
+                Classified::Rejected(rejected) if rejected.kind == RejectKind::Unresolved => {
+                    warn!(
+                        "Error unpacking message ({}); left queued for retry. id({id})",
+                        rejected.reason
+                    );
+                }
                 Classified::Rejected(rejected) => {
                     warn!(
                         "Unprocessable delivery attachment ({}); yielded for the caller to ack. \
@@ -1177,9 +1221,9 @@ impl MessagePickup {
             return Ok(response);
         };
 
-        for attachment in attachments {
+        for (attachment, classified) in classify_attachments(atm, attachments).await {
             let id = &attachment.id;
-            let rejected = match classify_attachment(atm, attachment).await {
+            let rejected = match classified {
                 Classified::DidComm(m, u) => {
                     response.push((*m, *u));
                     continue;
@@ -1240,7 +1284,7 @@ impl MessagePickup {
                     }
                 }
                 // May clear on a later pickup: left queued, not reported.
-                RejectKind::Transient => {
+                RejectKind::Transient | RejectKind::Unresolved => {
                     warn!(
                         "Error unpacking message ({}); left queued for retry. id({id:?})",
                         rejected.reason
@@ -2414,7 +2458,7 @@ mod tests {
             "a retry is not reported"
         );
 
-        // The frames drain is unchanged: every failure is `(None, id)`.
+        // The frames drain yields each of these failures as `(None, id)`.
         let frames = MessagePickup {}
             ._handle_delivery_frames(&atm, &delivery)
             .await

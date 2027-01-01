@@ -1,5 +1,12 @@
 # Affinidi DID Resolver Cache SDK
 
+## [0.9.1] - 2026-12-31
+
+- **Changed:** A DID document that lists more than 64 keys in one verification relationship, or more
+  than 8 of over 200 characters, is refused (`affinidi_did_common::key_limits`). The error names the
+  limit. Only the document a DID resolves to counts, not the earlier ones in
+  its history. `add_did_document` does not add such a document.
+
 ## [0.9.0] - 2026-11-17
 
 did:webs registers under `MethodName::Webs` (#1166); new generation of DID crates

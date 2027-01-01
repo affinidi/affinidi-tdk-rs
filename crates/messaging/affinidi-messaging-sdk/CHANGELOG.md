@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.51.1] - 2026-12-31
+
+DID documents of senders are looked up beside the receive loop
+
+No public API change. When a message is read, and when it is deleted unread, changes.
+
+- **Changed:** a DID document that lists more than 64 keys in one verification relationship, or more than
+  8 of over 200 characters, is refused (affinidi-did-common 0.5.1).
+
+- **Changed: receiving does not wait for the DID document of a sender or signer.** A DIDComm message on
+  the websocket, or a TSP message in `DidCommTransport::inbound`, that needs a document not held here is
+  set aside. Other messages are read meanwhile. It is read once the document is there, before later
+  messages that need the same one, and before later TSP messages of its sender. Messages of different
+  senders can therefore arrive in another order than they were sent. So can DIDComm messages of
+  one sender that waited at the mediator, for example after an outage, where the application handles
+  several at the same time, as affinidi-messaging-didcomm-service does.
+- **Changed: a look-up that fails is repeated for 10 minutes**, after 5 seconds first and at most every
+  minute. Fetching a later version of a document held here is tried once for each message. The TSP
+  adapter no longer tries such a message three times in a row.
+- **Limits:** 256 messages and 32 MiB set aside for each connection, 64 and 8 MiB of them for one
+  domain. Beside that, 64 and 8 MiB for senders whose messages checked out before (16 and 2 MiB for one
+  domain), and as much for the mediator's own. At once, 16 look-ups for new senders (4 to one domain)
+  and 8 for those whose messages checked out before (2 to one domain). A message beyond the limits, or
+  after the 10 minutes, stays at the mediator, which offers it again on a later connection.
+- **Changed: a TSP message is not deleted for want of a relationship while an earlier one of its sender
+  was left at the mediator.** It stays there too. So does an invite that introduces another VID, while
+  that VID cannot be looked up, and a control message that the relationship store cannot record.
+- **Changed: receive loops of one `ATM` share the fetch** of a sender's document. `record_incoming_control`
+  returns `ATMError::DIDError` when an introduced VID cannot be looked up now.
+- **Fixed: a DIDComm message is not deleted because the document of its sender or signer could not be
+  had.** `unpack` reports that as `ATMError::DIDError`, for which `is_transient_unpack_failure` is true.
+  It was `ATMError::DidcommError`. A DID of a method that no resolver knows is still a final failure.
+- **Fixed: `send_delivery_request_frames` does not yield such a message**, as its caller would
+  acknowledge it. It stays queued, and is delivered again by the next request.
+- **Changed: the messages of one delivery are unpacked side by side**, each for 20 seconds at most.
+- **Fixed: fetching a TSP sender's document again does not lose the one held here** when the host cannot
+  be reached. It is kept for 10 minutes after the first such failure. A fetch that fails after that drops it.
+- Requires affinidi-messaging-delivery 0.3.6. affinidi-did-resolver-cache-sdk is no longer an optional
+  dependency; it always came with affinidi-tdk-common.
+
 ## [0.51.0] - 2026-11-24
 
 trust-tasks-rs and trust-tasks-proof 0.41

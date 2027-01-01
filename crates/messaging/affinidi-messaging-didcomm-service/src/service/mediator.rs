@@ -1,3 +1,5 @@
+#[cfg(feature = "tsp")]
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +16,11 @@ use tracing::{debug, error, info, warn};
 use super::inflight::{Claim, InFlight};
 use super::listener::Listener;
 use super::poison::{Disposition, HandlerGuard, report_dead_letter};
+#[cfg(feature = "tsp")]
+use super::tsp_inbound::{Admitted, TspInbound};
 use crate::config::Protocols;
 use crate::error::{DIDCommServiceError, StartupError};
-use crate::handler::{DIDCommHandler, TspHandler};
+use crate::handler::DIDCommHandler;
 #[cfg(feature = "tsp")]
 use affinidi_messaging_sdk::protocols::message_pickup::{DeliveryOutcome, InboundFrame};
 
@@ -82,9 +86,9 @@ pub(crate) struct OfflineSync {
     pub atm: ATM,
     pub profile: Arc<ATMProfile>,
     pub handler: Arc<dyn DIDCommHandler>,
-    // Read only by the TSP-feature drain.
-    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
-    pub tsp_handler: Option<Arc<dyn TspHandler>>,
+    /// The listener's path for TSP frames; `None` without a TSP handler.
+    #[cfg(feature = "tsp")]
+    pub tsp: Option<TspInbound>,
     pub in_flight: Arc<InFlight>,
     pub permits: Arc<Semaphore>,
     pub auto_delete: bool,
@@ -99,19 +103,44 @@ pub(crate) struct OfflineSync {
 /// do with it.
 pub(crate) type HandlerSet = JoinSet<(Claim, Disposition)>;
 
+/// TSP frames of the drain on their way through [`TspInbound`], which settles
+/// each by itself; a task yields whether its frame was acked. Kept across
+/// batches, so a batch does not wait for its slowest sender.
+pub(crate) type TspTasks = JoinSet<bool>;
+
+/// How long a batch waits for its TSP frames before the drain goes on. A frame
+/// that takes longer keeps its claim and is settled when it is done.
+#[cfg(feature = "tsp")]
+const TSP_BATCH_WAIT: Duration = Duration::from_secs(5);
+
+/// Where the frames of one batch went.
+#[cfg(feature = "tsp")]
+pub(crate) struct Routed {
+    /// The DIDComm handlers.
+    pub set: HandlerSet,
+    /// Undeliverable frames, to be acked.
+    pub dropped: Vec<Claim>,
+    /// See [`BatchOutcome::left`].
+    pub left: usize,
+}
+
 /// What one batch did, to decide whether to fetch another straight away.
 struct BatchOutcome {
     fetched: usize,
     acked: usize,
+    /// TSP frames that got no place to be unpacked in. There may be room by
+    /// the time the batch is done.
+    left: usize,
 }
 
 impl OfflineSync {
     pub(crate) async fn run(&self, shutdown: &CancellationToken) {
         let profile_alias = self.profile.inner.alias.clone();
+        let mut tsp = TspTasks::new();
         loop {
             // Drain the offline/queued backlog at the TOP of the loop, so it runs
             // immediately on connect rather than only after the first interval.
-            let next_delay_secs = match self.sync(shutdown).await {
+            let next_delay_secs = match self.sync(shutdown, &mut tsp).await {
                 Ok(()) => OFFLINE_SYNC_INTERVAL_SECS,
                 Err(e) => {
                     // A websocket reconnect (e.g. when the mediator closes the
@@ -142,19 +171,28 @@ impl OfflineSync {
                 _ = tokio::time::sleep(Duration::from_secs(next_delay_secs)) => {}
             }
         }
+        // Like the listener's own tasks: let them finish. The listener aborts
+        // this task, and them with it, at its drain timeout.
+        while tsp.join_next().await.is_some() {}
     }
 
     /// Drain the queue: fetch batches back to back while each one comes back
-    /// full and makes progress (some of it was acked), up to
+    /// full, or left TSP frames for want of room, and makes progress (some of it
+    /// was acked), up to
     /// [`MAX_BATCHES_PER_SYNC`]. With `auto_delete` off nothing is acked, so a
     /// second fetch would return the same messages and only one batch is taken.
-    async fn sync(&self, shutdown: &CancellationToken) -> Result<(), SyncError> {
-        for _ in 0..MAX_BATCHES_PER_SYNC {
+    async fn sync(
+        &self,
+        shutdown: &CancellationToken,
+        tsp: &mut TspTasks,
+    ) -> Result<(), SyncError> {
+        for batch in 0..MAX_BATCHES_PER_SYNC {
             if shutdown.is_cancelled() {
                 break;
             }
-            let outcome = self.sync_batch().await?;
-            if outcome.fetched < OFFLINE_BATCH_LIMIT || outcome.acked == 0 {
+            let outcome = self.sync_batch(tsp, batch == 0).await?;
+            let more = outcome.fetched >= OFFLINE_BATCH_LIMIT || outcome.left > 0;
+            if !more || outcome.acked == 0 {
                 break;
             }
         }
@@ -300,48 +338,119 @@ impl OfflineSync {
     /// goes to the TSP handler (like the live loop) instead of being
     /// DIDComm-unpacked and left to poison-loop.
     #[cfg(feature = "tsp")]
-    async fn sync_batch(&self) -> Result<BatchOutcome, SyncError> {
-        if self.queued_count().await? == 0 {
+    async fn sync_batch(&self, tsp: &mut TspTasks, first: bool) -> Result<BatchOutcome, SyncError> {
+        let fetch = self.tsp.as_ref().map(|t| t.queue.fetch_begins());
+        let queued = self.queued_count().await?;
+        if queued == 0 {
+            if let (Some(t), Some(fetch)) = (&self.tsp, fetch) {
+                t.queue.saw_all(fetch, &HashSet::new());
+            }
             return Ok(BatchOutcome {
                 fetched: 0,
                 acked: 0,
+                left: 0,
             });
         }
 
-        let frames = self
+        let mut frames = self
             .atm
             .message_pickup()
             .send_delivery_request_classified(&self.profile, Some(OFFLINE_BATCH_LIMIT), true)
             .await?;
         let fetched = frames.len();
         debug!(profile = %self.profile.inner.alias, count = fetched, "Retrieved offline frames");
+        // A delivery can hold less than the queue, for its number of messages
+        // or for their size.
+        if let (Some(t), Some(fetch)) = (&self.tsp, fetch)
+            && fetched >= queued
+        {
+            let ids = frames.iter().map(|(_, id)| id.clone()).collect();
+            t.queue.saw_all(fetch, &ids);
+        }
 
-        let (set, mut handled, mut dropped) = self.route_frames(frames).await?;
-        let (more_handled, dead) = self.join_all(set).await;
-        handled.extend(more_handled);
+        // Once for each sync, and ahead of what was fetched: a frame that has a
+        // copy came before.
+        if first {
+            let offered = self.offer_copies(tsp);
+            frames.retain(|(_, id)| !offered.contains(id));
+        }
+
+        let Routed {
+            set,
+            mut dropped,
+            left,
+        } = self.route_frames(frames, tsp).await?;
+        let deadline = tokio::time::Instant::now() + TSP_BATCH_WAIT;
+        let (handled, dead) = self.join_all(set).await;
         // Dead letters are acked like undeliverable frames: always.
         dropped.extend(dead);
-        let acked = self.ack(handled, dropped).await?;
-        Ok(BatchOutcome { fetched, acked })
+        let acked = self.ack(handled, dropped).await? + self.join_tsp(tsp, deadline).await;
+        Ok(BatchOutcome {
+            fetched,
+            acked,
+            left,
+        })
+    }
+
+    /// Offer the frames that were left queued again, from their copies. Returns
+    /// their ids. The mediator may not offer them itself, when it holds many
+    /// others that cannot be read either.
+    #[cfg(feature = "tsp")]
+    pub(crate) fn offer_copies(&self, tsp: &mut TspTasks) -> HashSet<String> {
+        let mut offered = HashSet::new();
+        let Some(inbound) = &self.tsp else {
+            return offered;
+        };
+        for (id, qb2) in inbound.queue.copies() {
+            // Being handled, or handled a moment ago.
+            if let Some(claim) = self.in_flight.claim(&id)
+                && let Admitted::Work(work) = inbound.offer(claim, qb2)
+            {
+                tsp.spawn(work);
+            }
+            offered.insert(id);
+        }
+        offered
+    }
+
+    /// Wait for the drain's TSP frames until `deadline`. Returns how many were
+    /// acked.
+    #[cfg(feature = "tsp")]
+    pub(crate) async fn join_tsp(
+        &self,
+        tsp: &mut TspTasks,
+        deadline: tokio::time::Instant,
+    ) -> usize {
+        let mut acked = 0;
+        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, tsp.join_next()).await {
+            match result {
+                Ok(done) => acked += usize::from(done),
+                // Its claim was dropped: the message stays queued.
+                Err(e) => {
+                    error!(profile = %self.profile.inner.alias, error = %e, "Offline TSP task failed")
+                }
+            }
+        }
+        acked
     }
 
     /// Claim and dispatch one fetched batch, keyed by each frame's attachment
     /// id (the mediator's id for it, equal to `InboundFrame::ack_id` on the
-    /// live path). Returns the spawned DIDComm handlers, the claims handled,
-    /// and the claims dropped as undeliverable; a frame the live stream holds,
-    /// or acked a moment ago, is in neither (R1.7). Nor is a message that
-    /// failed for a reason that may clear (`DeliveryOutcome::Retry`, e.g. a
-    /// signer DID that did not resolve this time): it is left queued and
-    /// retried on a later sync rather than acked and lost.
+    /// live path). TSP frames go to `tsp`, in the order fetched. A frame the live stream holds, or acked a
+    /// moment ago, is skipped (R1.7). A message that failed for a reason that
+    /// may clear (`DeliveryOutcome::Retry`, e.g. a signer DID that did not
+    /// resolve this time) is left queued and retried on a later sync rather
+    /// than acked and lost.
     #[cfg(feature = "tsp")]
     pub(crate) async fn route_frames(
         &self,
         frames: Vec<(DeliveryOutcome, String)>,
-    ) -> Result<(HandlerSet, Vec<Claim>, Vec<Claim>), SyncError> {
+        tsp: &mut TspTasks,
+    ) -> Result<Routed, SyncError> {
         let alias = &self.profile.inner.alias;
         let mut set = JoinSet::new();
-        let mut handled = Vec::new();
         let mut dropped = Vec::new();
+        let mut left = 0;
         for (outcome, id) in frames {
             let frame = match outcome {
                 DeliveryOutcome::Frame(frame) => Some(frame),
@@ -376,48 +485,23 @@ impl OfflineSync {
                     debug!(profile = %alias, "Offline DIDComm frame on a listener with DIDComm disabled; dropped (acked)");
                     dropped.push(claim);
                 }
-                Some(InboundFrame::Tsp(packed)) => {
-                    match (&self.tsp_handler, self.protocols.tsp()) {
-                        (Some(h), true) => {
-                            // TSP frames are handled in order, one at a time: a
-                            // peer's invite must be recorded before its payload.
-                            let _permit = self.acquire().await?;
-                            let (listener_id, atm, profile, h, message_id) = (
-                                self.listener_id.clone(),
-                                self.atm.clone(),
-                                self.profile.clone(),
-                                h.clone(),
-                                claim.id().to_string(),
-                            );
-                            // `false` from the dispatch is a failure that may
-                            // clear (an unresolvable sender, unconfirmed key
-                            // state): `Leave`, released unacked for a later sync.
-                            let disposition = self
-                                .guard
-                                .run(claim.id(), async move {
-                                    Listener::dispatch_tsp(
-                                        &listener_id,
-                                        &atm,
-                                        &profile,
-                                        &h,
-                                        &message_id,
-                                        *packed,
-                                    )
-                                    .await
-                                })
-                                .await;
-                            self.settle(claim, disposition, &mut handled, &mut dropped);
+                Some(InboundFrame::Tsp(packed)) => match (&self.tsp, self.protocols.tsp()) {
+                    (Some(inbound), true) => match inbound.admit(claim, *packed) {
+                        Admitted::Work(work) => {
+                            tsp.spawn(work);
                         }
-                        (_, false) => {
-                            debug!(profile = %alias, "Offline TSP frame on a listener with TSP disabled; dropped (acked)");
-                            dropped.push(claim);
-                        }
-                        (None, true) => {
-                            warn!(profile = %alias, "Offline TSP frame but no TSP handler configured — dropping (acked)");
-                            dropped.push(claim);
-                        }
+                        Admitted::Undecodable(claim) => dropped.push(claim),
+                        Admitted::Left => left += 1,
+                    },
+                    (_, false) => {
+                        debug!(profile = %alias, "Offline TSP frame on a listener with TSP disabled; dropped (acked)");
+                        dropped.push(claim);
                     }
-                }
+                    (None, true) => {
+                        warn!(profile = %alias, "Offline TSP frame but no TSP handler configured — dropping (acked)");
+                        dropped.push(claim);
+                    }
+                },
                 // `InboundFrame` is `#[non_exhaustive]`.
                 Some(_) => {
                     warn!(profile = %alias, "Unrecognised offline frame kind — dropping (acked)");
@@ -430,17 +514,22 @@ impl OfflineSync {
             }
         }
 
-        Ok((set, handled, dropped))
+        Ok(Routed { set, dropped, left })
     }
 
     #[cfg(not(feature = "tsp"))]
-    async fn sync_batch(&self) -> Result<BatchOutcome, SyncError> {
+    async fn sync_batch(
+        &self,
+        _tsp: &mut TspTasks,
+        _first: bool,
+    ) -> Result<BatchOutcome, SyncError> {
         // Without the `tsp` feature a listener cannot enable TSP (refused at
         // start), so DIDComm is always on here.
         if self.queued_count().await? == 0 {
             return Ok(BatchOutcome {
                 fetched: 0,
                 acked: 0,
+                left: 0,
             });
         }
 
@@ -469,6 +558,10 @@ impl OfflineSync {
 
         let (handled, dead) = self.join_all(set).await;
         let acked = self.ack(handled, dead).await?;
-        Ok(BatchOutcome { fetched, acked })
+        Ok(BatchOutcome {
+            fetched,
+            acked,
+            left: 0,
+        })
     }
 }

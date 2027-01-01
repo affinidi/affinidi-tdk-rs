@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.3.6] - 2026-12-31
+
+The names in received messages, and what the default inbox keeps of them, are bounded
+
+No public API change. The same as 0.4.1, for users of the 0.3 line. It is built on 0.3.4 and uses
+affinidi-did-common 0.5, privately, as that version does.
+
+- **Changed: a message whose id or thread id is longer than 1,024 bytes, or whose sender or recipient
+  is longer than 8,192, is acked and dropped.** It is not handed to subscribers, not recorded in the
+  inbox, and gets no receipt. One log line a minute at most says so, without the text. This holds for
+  every transport and every `InboxStore`. A Trust Task document id has at most 256 bytes and a
+  delivery id 256 characters. The specifications set no limit for a thread id, so 1,024 bytes is
+  this crate's own: keep the thread ids you choose within it. The reply to a `request` with a longer
+  one is dropped too, so the request times out.
+- **Changed: `InMemoryInboxStore` bounds what its records hold beside their payloads**, at 256 MiB, and
+  an eighth of that for one sender. The oldest consumed records make room, as for `max_records`. With
+  DIDs of 100 bytes and UUIDs as ids, `max_records` is still reached first. With DIDs of 6,000 bytes,
+  as post-quantum `did:peer` ones can have, about 5,400 records fit in place of 100,000, and about 680
+  from one sender in place of 10,000. Copies are then recognised for a shorter time, and a sender with
+  that many messages waiting for a subscriber is refused earlier; what is refused stays at the
+  mediator.
+- **Changed: unknown senders together hold at most half of an `InMemoryInboxStore`** (or
+  `unknown_max_pending` records, where that is more), so what known senders sent is still recognised as
+  a copy however many others write. A service without a `SenderClassifier` counts every sender as
+  known.
+
 ## [0.3.4] - 2026-11-17
 
 moves to affinidi-did-common 0.5

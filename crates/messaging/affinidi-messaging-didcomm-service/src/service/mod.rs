@@ -3,6 +3,10 @@ mod listener;
 mod mediator;
 mod poison;
 mod restart;
+#[cfg(feature = "tsp")]
+mod tsp_inbound;
+#[cfg(feature = "tsp")]
+mod unpack_queue;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

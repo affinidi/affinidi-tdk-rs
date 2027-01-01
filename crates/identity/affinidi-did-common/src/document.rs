@@ -109,6 +109,7 @@ impl DocumentExt for Document {
     }
 
     fn expand_peer_keys(&self) -> Result<Document, DocumentError> {
+        self.check_key_limits()?;
         let mut new_doc = self.clone();
         let mut expanded_vms: Vec<VerificationMethod> = Vec::new();
 

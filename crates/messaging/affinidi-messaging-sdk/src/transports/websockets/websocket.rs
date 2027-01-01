@@ -10,7 +10,12 @@ use super::{
     },
     ws_cache::MessageCache,
 };
-use crate::{ATM, SharedState, errors::ATMError, profiles::ATMProfile};
+use crate::{
+    ATM, SharedState,
+    errors::ATMError,
+    messages::waiting::{Frame, Ready, Waiting},
+    profiles::ATMProfile,
+};
 use affinidi_messaging_core::ConnState;
 use ahash::{HashMap, HashMapExt};
 use futures_util::{SinkExt, StreamExt};
@@ -52,10 +57,10 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the transport task waits for one inbound frame to unpack.
 ///
-/// The unpack runs inline on the transport task and resolves DIDs over the
-/// network. Unbounded, a hung resolver stalled the whole socket — reads, sends,
-/// the watchdog — behind one frame (R1.2). A timed-out unpack is a transient
-/// failure: the frame is left at the mediator for redelivery.
+/// The unpack runs inline on the transport task, so it must end (R1.2). It does
+/// not wait for DID documents: a frame that needs one goes to
+/// [`WebSocketTransport::waiting`]. A timed-out unpack is a transient failure:
+/// the frame is left at the mediator for redelivery.
 const UNPACK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long the transport task waits to pack a receive-leg probe (packing can
@@ -248,6 +253,9 @@ pub(crate) struct WebSocketTransport {
 
     /// When a consumer last took a frame.
     last_take_at: Option<tokio::time::Instant>,
+
+    /// DIDComm frames that wait for the DID document of a sender or signer.
+    waiting: Waiting,
 
     /// Frames that failed to unpack transiently, counted per mediator id.
     unpack_sightings: UnpackSightings,
@@ -443,6 +451,14 @@ impl WebSocketTransport {
             inbound_cache: MessageCache::new(
                 shared.config.fetch_cache_limit_count,
                 shared.config.fetch_cache_limit_bytes,
+            ),
+            waiting: Waiting::new(
+                shared.tdk_common.did_resolver().clone(),
+                shared.refetches.clone(),
+                profile
+                    .dids()
+                    .ok()
+                    .map(|(_, mediator)| mediator.to_string()),
             ),
             profile,
             shared,
@@ -738,6 +754,13 @@ impl WebSocketTransport {
                     // never discard.
                     Some(msg) = WebSocketTransport::conditional_websocket(&mut self.web_socket), if !self.inbound_cache.is_full() && !self.packed_cache_is_full() => {
                         self.handle_inbound_message(&atm, msg).await;
+                    }
+                    // Frames whose document was looked up, before any other
+                    // that needs the same.
+                    Ready { frames, given } = self.waiting.next(), if !self.inbound_cache.is_full() => {
+                        for frame in frames {
+                            self.read_frame(&atm, frame, Some(given.clone())).await;
+                        }
                     }
                     // Frames that went to the caches because the direct channel
                     // was full move to it, oldest first, as it makes room. Without
@@ -1086,17 +1109,47 @@ impl WebSocketTransport {
             return;
         }
 
+        self.read_frame(atm, Frame::new(message), None).await;
+    }
+
+    /// Unpack a DIDComm frame and hand it on. One that needs a DID document not
+    /// held here waits in [`Self::waiting`] instead, and comes back with
+    /// what was looked up (`given`).
+    async fn read_frame(
+        &mut self,
+        atm: &ATM,
+        frame: Frame,
+        given: Option<Arc<crate::messages::waiting::Given>>,
+    ) {
         // What the message counts against the cache's byte limit, should it
         // end up there: its size on the wire, as for the packed cache.
-        let frame_len = message.len() as u64;
-        let unpacked = match tokio::time::timeout(UNPACK_TIMEOUT, atm.unpack(&message)).await {
+        let frame_len = frame.text.len() as u64;
+        let reading = self.waiting.reading(given);
+        let unpack = reading.run(atm.unpack(&frame.text));
+        let unpacked = match tokio::time::timeout(UNPACK_TIMEOUT, unpack).await {
             Ok(result) => result,
             Err(_) => Err(ATMError::TransportError(format!(
                 "unpacking the inbound frame did not complete within {UNPACK_TIMEOUT:?}"
             ))),
         };
+        if let Some(missing) = reading.missing() {
+            let id = frame.id.clone();
+            if !self.waiting.hold(missing, frame) {
+                debug!(
+                    frame = %id,
+                    "no room to hold a message until a DID document is looked up; left at the \
+                     mediator for redelivery"
+                );
+            }
+            return;
+        }
+        let message = frame.text;
         match unpacked {
             Ok((message, metadata)) => {
+                for kid in metadata.encrypted_from_kid.iter().chain(&metadata.signers) {
+                    self.waiting
+                        .verified(kid.split_once('#').map_or(kid, |(did, _)| did));
+                }
                 // The answer to our own receive-leg probe. Already counted as
                 // evidence of delivery when its frame arrived; it is ours, not
                 // the application's, and the mediator does not store it, so

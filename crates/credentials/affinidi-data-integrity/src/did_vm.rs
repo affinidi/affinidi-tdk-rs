@@ -12,7 +12,7 @@
 //! delegates to your preferred DID resolver (e.g.
 //! `affinidi-did-resolver-cache-sdk`) and maps back into this trait.
 
-use affinidi_encoding::{Codec, EncodingError, did_key};
+use affinidi_encoding::{Codec, EncodingError, decode_multikey_checked, did_key};
 use affinidi_secrets_resolver::secrets::KeyType;
 use async_trait::async_trait;
 
@@ -80,15 +80,17 @@ impl VerificationMethodResolver for DidKeyResolver {
 pub fn resolve_did_key(vm: &str) -> Result<ResolvedKey, DataIntegrityError> {
     // The key is read from the DID; the fragment is dropped unchecked.
     let did = vm.split('#').next().unwrap_or(vm);
-    if !did.starts_with(did_key::DID_KEY_PREFIX) {
+    let Some(multikey) = did.strip_prefix(did_key::DID_KEY_PREFIX) else {
         return Err(DataIntegrityError::Resolver(format!(
             "not a did:key URI (expected did:key:..., got {vm})"
         )));
-    }
+    };
 
     // did:key = "did:key:" base58btc(multicodec || public-key bytes). The
-    // codec's key length is enforced by `affinidi_encoding`.
-    let (codec, data) = did_key::decode(did).map_err(|e| match e {
+    // codec's key length is enforced by `affinidi_encoding`. Not by its
+    // `did_key::decode`, which refuses the ML-DSA and SLH-DSA keys this line
+    // writes in base58btc.
+    let (codec, data) = decode_multikey_checked(multikey).map_err(|e| match e {
         EncodingError::InvalidKeyLength {
             codec,
             expected,
@@ -160,6 +162,11 @@ mod tests {
         assert_eq!(resolved.key_type, KeyType::MlDsa44);
         assert_eq!(resolved.public_key_bytes, secret.get_public_bytes());
         assert_eq!(resolved.public_key_bytes.len(), 1312);
+
+        // The same key as affinidi-encoding 0.2.4 and later write its did:key.
+        let did = did_key::encode(affinidi_encoding::ML_DSA_44_PUB, secret.get_public_bytes());
+        assert!(did.starts_with("did:key:u"));
+        assert!(DidKeyResolver.resolve_vm(&did).await.is_ok());
     }
 
     #[cfg(feature = "slh-dsa")]

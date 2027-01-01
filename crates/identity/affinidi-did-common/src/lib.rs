@@ -1,6 +1,6 @@
 /*!
-*   DID Document Definition
-*/
+ *   DID Document Definition
+ */
 
 use std::collections::HashMap;
 
@@ -20,6 +20,7 @@ pub mod builder;
 pub mod did;
 pub mod did_method;
 pub mod document;
+pub mod key_limits;
 #[cfg(feature = "key-agreement")]
 pub mod key_negotiation;
 pub mod network;
@@ -38,6 +39,7 @@ pub use did_method::peer::{
     PeerServiceEndpointShort,
 };
 pub use document::DocumentExt;
+pub use key_limits::DocumentKeys;
 pub use network::NetworkError;
 
 /// This type is `#[non_exhaustive]`: callers must include a wildcard arm when
@@ -56,6 +58,31 @@ pub enum DocumentError {
 
     #[error("Key expansion error: {0}")]
     KeyExpansionError(String),
+
+    /// A list of the document has more entries than [`key_limits`] allows.
+    #[error("DID document refused: {name} has {entries} entries, more than the limit of {max}")]
+    TooManyKeys {
+        /// The list's name in the document.
+        name: &'static str,
+        /// How many entries it has.
+        entries: usize,
+        /// The most it may have.
+        max: usize,
+    },
+
+    /// A list of the document has more long keys than [`key_limits`] allows.
+    #[error(
+        "DID document refused: {name} has {entries} keys of more than {} characters, more than the limit of {max}",
+        key_limits::LONG_KEY_CHARS
+    )]
+    TooManyLongKeys {
+        /// The list's name in the document.
+        name: &'static str,
+        /// How many long keys it has.
+        entries: usize,
+        /// The most it may have.
+        max: usize,
+    },
 }
 
 /// A [DID Document]

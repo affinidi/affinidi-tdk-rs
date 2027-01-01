@@ -279,6 +279,12 @@ pub(crate) struct SharedState {
     /// when each VID was last heard from, and when it was last resolved.
     #[cfg(feature = "tsp")]
     pub(crate) tsp_key_state: affinidi_tsp::keystate::KeyStateTracker,
+    /// Senders' DID documents that were fetched again.
+    pub(crate) refetches: Arc<messages::waiting::Refetches>,
+    /// Reads key state out of a DID document already at hand; see
+    /// `protocols::tsp::TspOps::vid_of`. Made at first use.
+    #[cfg(feature = "tsp")]
+    pub(crate) vid_reader: Mutex<Option<affinidi_did_resolver_cache_sdk::DIDCacheClient>>,
     /// Per mediator: whether it answers `messaging/message/status` over TSP.
     #[cfg(feature = "tsp")]
     pub(crate) status_over_tsp: std::sync::Mutex<protocols::trust_task_versions::StatusOverTsp>,
@@ -380,6 +386,9 @@ impl ATM {
             tsp_key_state: affinidi_tsp::keystate::KeyStateTracker::with_retained_limit(
                 config.tsp_retained_key_state_limit(),
             ),
+            refetches: Default::default(),
+            #[cfg(feature = "tsp")]
+            vid_reader: Mutex::new(None),
             #[cfg(feature = "tsp")]
             status_over_tsp: std::sync::Mutex::new(Default::default()),
         };

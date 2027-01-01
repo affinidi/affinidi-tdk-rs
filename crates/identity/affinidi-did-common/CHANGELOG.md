@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.1] - 2026-12-31
+
+A limit for the number of keys a DID document lists
+
+- **Added: `Document::check_key_limits`, with the limits in `key_limits`.** A
+  verification relationship may have 64 entries, of which 8 may name a key of
+  more than 200 characters. An entry listed twice counts twice.
+  `verificationMethod` may have 320 methods, of which 40 with such a key. The new
+  `DocumentError::TooManyKeys` and `TooManyLongKeys` name the list and its limit.
+- **Changed:** `negotiate_authcrypt` and `select_anoncrypt_key` refuse a document
+  over a limit with `InvalidMaterial`.
+- **Added: `DocumentKeys`**, a reader that decodes each key of a document once.
+- Requires affinidi-encoding 0.2.6.
+
 ## [0.5.0] - 2026-11-17
 
 did:webs parses into `DIDMethod::Webs` (#1166); moves to affinidi-crypto 0.4

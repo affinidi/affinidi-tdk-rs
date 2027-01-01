@@ -37,9 +37,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::{fmt, time::Duration};
 #[cfg(feature = "network")]
 use tokio::sync::{Mutex, mpsc, watch};
-use tracing::debug;
-#[cfg(feature = "network")]
-use tracing::warn;
+use tracing::{debug, warn};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::*;
 
@@ -486,6 +484,13 @@ pub(crate) enum Origin {
     Server,
 }
 
+/// Refuse a document that lists more keys than a reader has to accept
+/// ([`Document::check_key_limits`]).
+fn check_keys(did: &str, doc: &Document) -> Result<(), DIDCacheError> {
+    doc.check_key_limits()
+        .map_err(|e| DIDCacheError::DIDError(format!("{did}: {e}")))
+}
+
 /// Whether a resolved document goes into the cache.
 ///
 /// `DIDExpiry` gives a document whose `id` names an immutable method no
@@ -646,6 +651,16 @@ impl DIDCacheClient {
         &self,
         did: &str,
     ) -> Result<ResolveResponse, DIDCacheError> {
+        let response = self.resolve_held_or_new(did).await?;
+        // A resolved document was checked before it was cached. One the caller
+        // put into the cache, or loaded as an example, was not.
+        if response.cache_hit {
+            check_keys(did, &response.doc)?;
+        }
+        Ok(response)
+    }
+
+    async fn resolve_held_or_new(&self, did: &str) -> Result<ResolveResponse, DIDCacheError> {
         // Size guard before any parsing
         if did.len() > self.config.max_did_size_in_bytes {
             return Err(DIDCacheError::DIDError(format!(
@@ -810,18 +825,19 @@ impl DIDCacheClient {
                 && !self.resolves_locally_in_network_mode(parsed_did)
                 && let Some(doc) = self.network_resolve(did, hash).await?
             {
+                check_keys(did, &doc)?;
                 return Ok((doc, Origin::Server));
             }
-            self.local_resolve(parsed_did)
-                .await
-                .map(|doc| (doc, Origin::Local))
+            let doc = self.local_resolve(parsed_did).await?;
+            check_keys(did, &doc)?;
+            Ok((doc, Origin::Local))
         }
 
         #[cfg(not(feature = "network"))]
         {
-            self.local_resolve(parsed_did)
-                .await
-                .map(|doc| (doc, Origin::Local))
+            let doc = self.local_resolve(parsed_did).await?;
+            check_keys(did, &doc)?;
+            Ok((doc, Origin::Local))
         }
     }
 
@@ -899,7 +915,14 @@ impl DIDCacheClient {
     }
 
     /// Add a DID Document to the cache manually
+    ///
+    /// One that lists more keys than [`affinidi_did_common::key_limits`] allows
+    /// is not added, as none is taken from a resolution.
     pub async fn add_did_document(&mut self, did: &str, doc: Document) {
+        if let Err(e) = check_keys(did, &doc) {
+            warn!("not cached: {e}");
+            return;
+        }
         let hash = DIDCacheClient::cache_key(did);
         debug!("DID manually cached: {}", did);
         self.cache.insert(hash, doc).await;
