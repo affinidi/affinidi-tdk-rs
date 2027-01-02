@@ -1050,6 +1050,18 @@ pub enum Signature {
     MlDsa65(Box<[u8; crate::crypto::ml_dsa::SIG_LEN]>),
 }
 
+impl Signature {
+    fn is_of_scheme(&self, key: &VerifyingKey<'_>) -> bool {
+        match (self, key) {
+            (Signature::Ed25519(_), VerifyingKey::Ed25519(_)) => true,
+            #[cfg(feature = "pq")]
+            (Signature::MlDsa65(_), VerifyingKey::MlDsa65(_)) => true,
+            #[cfg(feature = "pq")]
+            _ => false,
+        }
+    }
+}
+
 /// Decode the signature attachment at `pos`, accepting either scheme.
 ///
 /// Same rejection discipline as [`decode_signature_frame`]: an attachment that
@@ -1167,13 +1179,13 @@ fn decode_signature_frame(data: &[u8], pos: &mut usize) -> Result<[u8; SIG_LEN],
         .ok_or_else(|| TspError::InvalidMessage("missing indexed Ed25519 signature".into()))?;
     expect_single_signature(*pos, sig_group_end, group_end)?;
 
-    // §9.5 allows any index — it selects among a VID's signing keys, and §3
-    // leaves their order to the VID type — but we resolve exactly one key per
-    // VID, so index 0 is the only one we can check a signature against. This is
-    // therefore a limitation of our VID model rather than a rule of the spec,
-    // and it will need revisiting if we ever model multi-key VIDs.
+    // §9.5 allows any index: it selects among a VID's signing keys, and §3
+    // leaves their order to the VID type. No DID method TSP uses states that
+    // order, and every sender known writes 0 whichever key it signs with, so a
+    // receiver tries the keys its sender lists ([`signing_key_index`]) instead
+    // of reading one off the index.
     //
-    // Rejecting rather than ignoring also matters on its own: the index lives
+    // Any other index is rejected rather than ignored: the index lives
     // in the signature attachment, which the message signature does not cover,
     // so ignoring it would let anyone flip those bits and produce a second byte
     // sequence that verifies identically. The mediator keys message storage and
@@ -1181,7 +1193,7 @@ fn decode_signature_frame(data: &[u8], pos: &mut usize) -> Result<[u8; SIG_LEN],
     // bypass.
     if index != SIG_INDEX {
         return Err(TspError::Verification(format!(
-            "signature names key index {index}, but only index {SIG_INDEX} can be verified"
+            "signature names key index {index}, but only index {SIG_INDEX} is accepted"
         )));
     }
 
@@ -1891,6 +1903,42 @@ pub fn signature_scheme(wire_bytes: &[u8]) -> Result<SignatureScheme, TspError> 
     }
 }
 
+/// The bytes that looking for the key of one message may hash: each key tried
+/// hashes the whole message. A message larger than this has one key tried.
+const SEARCH_BYTES: usize = 2 * 1024 * 1024;
+/// The keys tried for a small message: as many as a DID document may list
+/// under `authentication` (`affinidi_did_common::key_limits`).
+const MAX_KEYS_TRIED: usize = 64;
+
+/// How many keys are tried for a signature over `len` bytes.
+pub(crate) fn keys_tried(len: usize) -> usize {
+    (SEARCH_BYTES / len.max(1)).clamp(1, MAX_KEYS_TRIED)
+}
+
+/// The position in `keys` of the key that signed `wire_bytes`, or `None`.
+/// Nothing is decrypted.
+///
+/// For a sender whose VID lists several signing keys, as it does while a key
+/// is being replaced: the message does not say which of them signed it (an
+/// index other than 0 is refused, and 0 is what every sender writes). Pass the
+/// keys the VID lists now and no other. Keys of another scheme than the
+/// signature's are skipped.
+///
+/// Keys are tried in order, as many as the size of the message allows: 64 up to
+/// 32 KiB, 4 at 512 KiB, 2 at 1 MiB, and one above that.
+pub fn signing_key_index(wire_bytes: &[u8], keys: &[VerifyingKey<'_>]) -> Option<usize> {
+    let decoded = Envelope::decode_full(wire_bytes).ok()?;
+    let mut pos = decoded.content_end;
+    let signature = decode_any_signature_frame(wire_bytes, &mut pos).ok()?;
+    let signable = wire_bytes.get(..decoded.content_end)?;
+    keys.iter()
+        .enumerate()
+        .filter(|(_, key)| signature.is_of_scheme(key))
+        .take(keys_tried(signable.len()))
+        .find(|(_, key)| verify_signature(signable, &signature, **key).is_ok())
+        .map(|(index, _)| index)
+}
+
 /// Pack a direct TSP message with keys of any supported type: an Ed25519 or
 /// ML-DSA-65 signature, sealed under HPKE-Base to an X25519 or
 /// `MLKEM768-X25519` key.
@@ -2249,6 +2297,34 @@ pub fn unpack_trying(
     }
 }
 
+/// [`unpack_trying`] for a sender whose VID lists several signing keys of the
+/// scheme the message is signed under, as it does while it replaces one.
+///
+/// **`sender_signing_keys`**: the keys the VID lists now, in its order, and no
+/// other. The first is tried as [`unpack_trying`] would. Only when the signature
+/// does not verify with it are the others searched ([`signing_key_index`]), and
+/// the message is opened with the one that fits. The error is the one for the
+/// first key when none does.
+pub fn unpack_signed_by_any(
+    wire_bytes: &[u8],
+    decryption_keys: &[DecryptionKey<'_>],
+    sender_signing_keys: &[VerifyingKey<'_>],
+    require_pq: bool,
+) -> Result<(UnpackedMessage, OpenedWith), TspError> {
+    let Some((first, others)) = sender_signing_keys.split_first() else {
+        return Err(TspError::Verification(
+            "the sender lists no signing key of the signature's scheme".into(),
+        ));
+    };
+    match unpack_trying(wire_bytes, decryption_keys, *first, require_pq) {
+        Err(e) if e.is_verification() => match signing_key_index(wire_bytes, others) {
+            Some(index) => unpack_trying(wire_bytes, decryption_keys, others[index], require_pq),
+            None => Err(e),
+        },
+        result => result,
+    }
+}
+
 /// Try `keys` in turn; a failure at the AEAD tag moves to the next one, any other
 /// failure is returned. The last tag failure is returned when none opens it.
 fn try_keys<'k, 'a: 'k>(
@@ -2268,6 +2344,26 @@ fn try_keys<'k, 'a: 'k>(
     Err(last.unwrap_or_else(|| {
         TspError::InvalidMessage("no decryption key of the message's KEM was supplied".into())
     }))
+}
+
+fn verify_signature(
+    signable: &[u8],
+    signature: &Signature,
+    key: VerifyingKey<'_>,
+) -> Result<(), TspError> {
+    match (signature, key) {
+        (Signature::Ed25519(sig), VerifyingKey::Ed25519(key)) => {
+            signing::verify(signable, sig, key)
+        }
+        #[cfg(feature = "pq")]
+        (Signature::MlDsa65(sig), VerifyingKey::MlDsa65(key)) => {
+            crate::crypto::ml_dsa::verify(signable, sig, key)
+        }
+        #[cfg(feature = "pq")]
+        _ => Err(TspError::Verification(
+            "signature scheme does not match the sender VID's signing key type".into(),
+        )),
+    }
 }
 
 fn unpack_inner(
@@ -2355,21 +2451,7 @@ fn unpack_inner(
         ));
     }
     let signable = &wire_bytes[..decoded.content_end];
-    match (&signature, sender_signing_key) {
-        (Signature::Ed25519(sig), VerifyingKey::Ed25519(key)) => {
-            signing::verify(signable, sig, key)?
-        }
-        #[cfg(feature = "pq")]
-        (Signature::MlDsa65(sig), VerifyingKey::MlDsa65(key)) => {
-            crate::crypto::ml_dsa::verify(signable, sig, key)?
-        }
-        #[cfg(feature = "pq")]
-        _ => {
-            return Err(TspError::Verification(
-                "signature scheme does not match the sender VID's signing key type".into(),
-            ));
-        }
-    }
+    verify_signature(signable, &signature, sender_signing_key)?;
 
     // 4. Recover the payload frame: open the ciphertext, or take it as it
     //    stands.
@@ -2500,6 +2582,43 @@ pub fn message_digest(packed: &PackedMessage) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_that_signed_is_found_among_as_many_as_the_size_allows() {
+        assert_eq!(keys_tried(0), 64);
+        assert_eq!(keys_tried(32 * 1024), 64);
+        assert_eq!(keys_tried(512 * 1024), 4);
+        assert_eq!(keys_tried(1024 * 1024), 2);
+        assert_eq!(keys_tried(1024 * 1024 + 1), 1);
+        assert_eq!(keys_tried(usize::MAX), 1);
+
+        let signer = crate::vid::PrivateVid::generate("did:example:alice");
+        let bob = crate::vid::PrivateVid::generate("did:example:bob");
+        let found = |payload: usize, before: usize| {
+            let wire = pack(
+                &vec![7; payload],
+                MessageType::Direct,
+                "did:example:alice",
+                "did:example:bob",
+                &signer.signing_key,
+                &bob.encryption_key,
+            )
+            .unwrap()
+            .bytes;
+            let mut keys: Vec<[u8; 32]> = (0..before)
+                .map(|i| signing::public_key_from_private(&[i as u8 + 1; 32]))
+                .collect();
+            keys.push(signer.verifying_key);
+            let keys: Vec<_> = keys.iter().map(VerifyingKey::Ed25519).collect();
+            signing_key_index(&wire, &keys)
+        };
+        assert_eq!(found(100, 0), Some(0));
+        assert_eq!(found(100, 63), Some(63));
+        assert_eq!(found(100, 64), None);
+        assert_eq!(found(600 * 1024, 2), Some(2));
+        assert_eq!(found(600 * 1024, 3), None);
+        assert_eq!(signing_key_index(b"noise", &[]), None);
+    }
     use crate::PrivateVid;
     use ed25519_dalek::SigningKey;
     use x25519_dalek::{PublicKey, StaticSecret};

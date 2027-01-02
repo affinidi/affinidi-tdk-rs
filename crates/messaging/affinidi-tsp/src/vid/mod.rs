@@ -12,7 +12,7 @@ pub use did_resolver::MlDsa65VerifyingKey;
 #[cfg(feature = "did-resolver")]
 pub use did_resolver::{
     DidVidResolver, EncryptionKeyType, MLKEM768_X25519_PUB, PublishedEncryptionKey,
-    TSP_ENCRYPTION_KEY_MEMBER, TSP_RELAY_SERVICE_TYPE, TSP_SERVICE_TYPE, VidKeys,
+    TSP_ENCRYPTION_KEY_MEMBER, TSP_RELAY_SERVICE_TYPE, TSP_SERVICE_TYPE, VidKeys, ed25519_keys,
     encryption_key_types, extract_vid, sender_signing_key, sender_signing_scheme,
     tsp_encryption_key, tsp_relays, vid_keys,
 };
@@ -28,7 +28,8 @@ use crate::error::TspError;
 pub struct ResolvedVid {
     /// The VID string identifier.
     pub id: String,
-    /// Ed25519 public verification key (32 bytes).
+    /// Ed25519 public verification key (32 bytes): the first, where the VID
+    /// lists several ([`VidResolver::ed25519_keys`](resolver::VidResolver::ed25519_keys)).
     pub signing_key: [u8; 32],
     /// X25519 public encryption key (32 bytes).
     pub encryption_key: [u8; 32],

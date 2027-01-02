@@ -57,6 +57,18 @@ pub trait AsyncVidResolver: Send + Sync {
         std::future::ready(None)
     }
 
+    /// Every Ed25519 key `vid` lists for signing, in its order and each once,
+    /// from the key state the last [`resolve`](Self::resolve) or
+    /// [`refresh`](Self::refresh) of it returned.
+    ///
+    /// Asked for only when a message does not verify with
+    /// [`ResolvedVid::signing_key`], the first of them: a VID that is replacing
+    /// a key lists both. Keys the VID no longer lists must not be returned. The
+    /// default returns none, so that only `signing_key` counts.
+    fn ed25519_keys(&self, _vid: &str) -> impl Future<Output = Vec<[u8; 32]>> + Send {
+        std::future::ready(Vec::new())
+    }
+
     /// The ML-DSA-65 verifying key `vid` publishes under `authentication`, from
     /// the key state the last [`resolve`](Self::resolve) or
     /// [`refresh`](Self::refresh) of it returned.
@@ -72,6 +84,18 @@ pub trait AsyncVidResolver: Send + Sync {
         _vid: &str,
     ) -> impl Future<Output = Result<Option<MlDsa65Key>, TspError>> + Send {
         std::future::ready(Ok(None))
+    }
+
+    /// Every ML-DSA-65 key `vid` publishes under `authentication`, in its order
+    /// and each once, from the same key state as
+    /// [`ml_dsa_65_key`](Self::ml_dsa_65_key), which is the default's only
+    /// answer.
+    #[cfg(feature = "pq")]
+    fn ml_dsa_65_keys(
+        &self,
+        vid: &str,
+    ) -> impl Future<Output = Result<Vec<MlDsa65Key>, TspError>> + Send {
+        async move { Ok(self.ml_dsa_65_key(vid).await?.into_iter().collect()) }
     }
 }
 
@@ -104,6 +128,10 @@ impl<R: VidResolver + ?Sized> AsyncVidResolver for SyncVidResolver<'_, R> {
 
     fn completed_refresh(&self, vid: &str) -> impl Future<Output = Option<ResolvedVid>> + Send {
         std::future::ready(self.0.completed_refresh(vid))
+    }
+
+    fn ed25519_keys(&self, vid: &str) -> impl Future<Output = Vec<[u8; 32]>> + Send {
+        std::future::ready(self.0.ed25519_keys(vid))
     }
 }
 
@@ -319,9 +347,10 @@ where
 ///   message sealed to an X25519 key, a sealed box and a signed-only message
 ///   are all refused with [`TspError::PqRequired`].
 ///
-/// The sender's key is the one of the scheme its signature names
-/// ([`direct::signature_scheme`]): Ed25519 from its [`ResolvedVid`], ML-DSA-65
-/// from [`AsyncVidResolver::ml_dsa_65_key`] after the same resolution. Key
+/// The sender's key is one of the scheme its signature names
+/// ([`direct::signature_scheme`]): Ed25519 from its [`ResolvedVid`] and, where
+/// that one does not verify, [`AsyncVidResolver::ed25519_keys`]; ML-DSA-65
+/// from [`AsyncVidResolver::ml_dsa_65_keys`] after the same resolution. Key
 /// state is kept fresh exactly as [`receive_with_policy`] describes, which is
 /// this with one X25519 key and nothing required.
 pub async fn receive_with_keys<R, S>(
@@ -460,32 +489,43 @@ where
     let scheme = direct::signature_scheme(wire).unwrap_or(SignatureScheme::Ed25519);
     match scheme {
         SignatureScheme::Ed25519 => {
-            if let ([DecryptionKey::X25519(key)], false) = (decryption_keys, require_pq) {
-                return direct::unpack(wire, key, &resolved.signing_key);
+            let with = |signing_key: &[u8; 32]| {
+                if let ([DecryptionKey::X25519(key)], false) = (decryption_keys, require_pq) {
+                    return direct::unpack(wire, key, signing_key);
+                }
+                direct::unpack_trying(
+                    wire,
+                    decryption_keys,
+                    VerifyingKey::Ed25519(signing_key),
+                    require_pq,
+                )
+                .map(|(unpacked, _)| unpacked)
+            };
+            let first = match with(&resolved.signing_key) {
+                Err(e) if e.is_verification() => e,
+                result => return result,
+            };
+            let listed = ctx.resolver.ed25519_keys(sender).await;
+            match other_signing_key(&listed, &resolved.signing_key, |others| {
+                let keys: Vec<_> = others.iter().map(|k| VerifyingKey::Ed25519(k)).collect();
+                direct::signing_key_index(wire, &keys)
+            }) {
+                Some(key) => with(&key),
+                None => Err(first),
             }
-            direct::unpack_trying(
-                wire,
-                decryption_keys,
-                VerifyingKey::Ed25519(&resolved.signing_key),
-                require_pq,
-            )
-            .map(|(unpacked, _)| unpacked)
         }
         #[cfg(feature = "pq")]
         SignatureScheme::MlDsa65 => {
-            let key = ctx.resolver.ml_dsa_65_key(sender).await?.ok_or_else(|| {
-                TspError::DidResolution(format!(
+            let keys = ctx.resolver.ml_dsa_65_keys(sender).await?;
+            if keys.is_empty() {
+                return Err(TspError::DidResolution(format!(
                     "message from {sender} is signed with ML-DSA-65, and {sender} publishes no \
                      ML-DSA-65 key under authentication"
-                ))
-            })?;
-            direct::unpack_trying(
-                wire,
-                decryption_keys,
-                VerifyingKey::MlDsa65(&key),
-                require_pq,
-            )
-            .map(|(unpacked, _)| unpacked)
+                )));
+            }
+            let keys: Vec<_> = keys.iter().map(|k| VerifyingKey::MlDsa65(k)).collect();
+            direct::unpack_signed_by_any(wire, decryption_keys, &keys, require_pq)
+                .map(|(unpacked, _)| unpacked)
         }
         #[allow(unreachable_patterns)]
         _ => {
@@ -495,6 +535,24 @@ where
             )))
         }
     }
+}
+
+/// The key of `listed` that `search` finds to have signed, when `first` has
+/// not. `search` gets the other keys and gives a position among them.
+///
+/// Nothing is tried unless `listed` has `first`: then it is the key state
+/// `first` was read from. It is not for a VID registered with a key of its own,
+/// or one whose document changed in between.
+pub(crate) fn other_signing_key(
+    listed: &[[u8; 32]],
+    first: &[u8; 32],
+    search: impl FnOnce(&[&[u8; 32]]) -> Option<usize>,
+) -> Option<[u8; 32]> {
+    if listed.len() < 2 || !listed.contains(first) {
+        return None;
+    }
+    let others: Vec<_> = listed.iter().filter(|key| *key != first).collect();
+    search(&others).map(|index| *others[index])
 }
 
 fn unconfirmed(reason: String) -> TspError {
@@ -1025,6 +1083,54 @@ mod tests {
             let verified = open(&f, &hybrid_message(&f), true, true).await.unwrap();
             assert_eq!(verified.unpacked.payload, b"hello");
             assert_eq!(verified.unpacked.sender, "did:example:alice");
+        }
+
+        /// A sender that is replacing its ML-DSA-65 key lists both.
+        #[tokio::test]
+        async fn a_message_signed_with_the_second_listed_ml_dsa_key_opens() {
+            struct Two(HybridSender, Vec<MlDsa65Key>);
+            impl AsyncVidResolver for Two {
+                async fn resolve(&self, vid: &str) -> Result<ResolvedVid, TspError> {
+                    self.0.resolve(vid).await
+                }
+                async fn refresh(&self, vid: &str) -> Result<ResolvedVid, TspError> {
+                    self.0.resolve(vid).await
+                }
+                async fn ml_dsa_65_keys(&self, _vid: &str) -> Result<Vec<MlDsa65Key>, TspError> {
+                    Ok(self.1.clone())
+                }
+            }
+            let f = fixture();
+            let wire = hybrid_message(&f);
+            let old = ml_dsa::public_key_from_seed(&[8; 32]);
+            let new = f.resolver.ml_dsa.clone();
+            let mut resolver = Two(f.resolver, vec![old.clone(), new]);
+            for both in [true, false] {
+                let store = TspStore::new();
+                let key_state = KeyStateTracker::new();
+                let policy = KeyStatePolicy::default();
+                let ctx = ReceiveContext {
+                    resolver: &resolver,
+                    relationships: &store,
+                    key_state: &key_state,
+                    policy: &policy,
+                    now_ms: 0,
+                };
+                let opened = receive_with_keys(
+                    &ctx,
+                    &ReceivePolicy::default(),
+                    "did:example:bob",
+                    &[DecryptionKey::MlKem768X25519(&f.bob_hybrid_seed)],
+                    true,
+                    &wire,
+                )
+                .await;
+                match opened {
+                    Ok(verified) => assert!(both && verified.unpacked.payload == b"hello"),
+                    Err(e) => assert!(!both && matches!(e, TspError::Verification(_)), "{e}"),
+                }
+                resolver.1 = vec![old.clone()];
+            }
         }
 
         #[tokio::test]

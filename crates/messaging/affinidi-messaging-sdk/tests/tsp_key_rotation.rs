@@ -847,6 +847,46 @@ async fn a_message_from_a_rotated_senders_new_key_is_read() {
     }
 }
 
+/// While a key is replaced, the sender's document lists the old one first and
+/// the new one after it, and the sender signs with the new one. Once the old
+/// one is retired, it no longer counts.
+#[tokio::test]
+async fn a_message_signed_with_the_second_listed_key_is_read() {
+    let mut sender = party(ROTATING).await;
+    let receiver = party(PLAIN).await;
+    receiver
+        .open(&tsp(&sender, "key-ed", &receiver))
+        .await
+        .expect("before");
+
+    sender.publish(&["key-ed", "key-ed2", "key-x"], None).await;
+    let before = fetched(&sender);
+    for key in ["key-ed2", "key-ed2", "key-ed"] {
+        receiver
+            .open(&tsp(&sender, key, &receiver))
+            .await
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+    }
+    assert_eq!(fetched(&sender), before + 1, "fetched once");
+
+    sender.publish(&["key-ed2", "key-x"], None).await;
+    receiver
+        .atm
+        .get_tdk()
+        .did_resolver()
+        .refresh(&sender.did)
+        .await
+        .unwrap();
+    receiver
+        .open(&tsp(&sender, "key-ed", &receiver))
+        .await
+        .expect_err("retired");
+    receiver
+        .open(&tsp(&sender, "key-ed2", &receiver))
+        .await
+        .expect("the key that is left");
+}
+
 /// As above, where the new key took the old one's id.
 #[tokio::test]
 async fn a_key_replaced_under_its_id_is_read_after_a_fresh_fetch() {

@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.63.0"
+version = "0.63.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tsp"
-version = "0.7.8"
+version = "0.7.9"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",

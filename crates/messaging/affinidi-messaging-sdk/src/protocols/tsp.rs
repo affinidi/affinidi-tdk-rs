@@ -2787,6 +2787,7 @@ impl TspOps<'_> {
             asker,
             store,
             failure: std::sync::Mutex::new(None),
+            last_read: LastRead::default(),
         };
         let ctx = ControlContext {
             resolver: &sources,
@@ -3700,6 +3701,7 @@ impl TspOps<'_> {
             failure: std::sync::Mutex::new(None),
             may_be_old: AtomicBool::new(false),
             read: AtomicBool::new(false),
+            last_read: LastRead::default(),
         };
         let ctx = affinidi_tsp::receive::ReceiveContext {
             resolver: &sources,
@@ -4345,6 +4347,52 @@ fn cannot_be_opened(e: &affinidi_tsp::TspError) -> bool {
     }
 }
 
+/// The document a VID was last read from, so that its other signing keys come
+/// from the same one.
+#[derive(Default)]
+struct LastRead(std::sync::Mutex<Option<(String, affinidi_did_common::Document)>>);
+
+impl LastRead {
+    /// The VID that `doc` describes. Keeps `doc`.
+    fn read(
+        &self,
+        vid: &str,
+        doc: affinidi_did_common::Document,
+    ) -> Result<affinidi_tsp::ResolvedVid, affinidi_tsp::TspError> {
+        let resolved = affinidi_tsp::vid::extract_vid(vid, &doc);
+        *self.lock() = Some((vid.to_string(), doc));
+        resolved
+    }
+
+    /// The Ed25519 keys of `vid`: none when another VID was read last.
+    fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        match &*self.lock() {
+            Some((last, doc)) if last == vid => affinidi_tsp::vid::ed25519_keys(doc),
+            _ => Vec::new(),
+        }
+    }
+
+    /// As [`ed25519_keys`](Self::ed25519_keys), for ML-DSA-65.
+    #[cfg(feature = "post-quantum")]
+    fn ml_dsa_65_keys(
+        &self,
+        vid: &str,
+    ) -> Result<Vec<affinidi_tsp::receive::MlDsa65Key>, affinidi_tsp::TspError> {
+        match &*self.lock() {
+            Some((last, doc)) if last == vid => {
+                affinidi_tsp::vid::vid_keys(vid, doc).map(|keys| keys.ml_dsa_65_keys)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(String, affinidi_did_common::Document)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The SDK's resolver and relationship store, as the shared TSP receive path
 /// ([`affinidi_tsp::receive`]) reads them.
 ///
@@ -4363,6 +4411,7 @@ struct ReceiveSources<'a, 'b> {
     may_be_old: AtomicBool,
     /// The sender's document was there to read.
     read: AtomicBool,
+    last_read: LastRead,
 }
 
 impl ReceiveSources<'_, '_> {
@@ -4421,7 +4470,7 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
         let found = self.document(vid).await?;
         self.may_be_old.store(found.may_be_old, Ordering::Relaxed);
         self.read.store(true, Ordering::Relaxed);
-        affinidi_tsp::vid::extract_vid(vid, &found.doc)
+        self.last_read.read(vid, found.doc)
     }
 
     async fn ready_to_refresh(&self, vid: &str) -> Result<(), affinidi_tsp::TspError> {
@@ -4454,22 +4503,24 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
                     .map_err(|e| failed(format!("couldn't resolve TSP VID {vid}: {e}")))?
             }
         };
-        affinidi_tsp::vid::extract_vid(vid, &found.doc)
+        self.last_read.read(vid, found.doc)
     }
 
     async fn completed_refresh(&self, vid: &str) -> Option<affinidi_tsp::ResolvedVid> {
-        affinidi_tsp::vid::extract_vid(vid, &self.later_document(vid).await?.doc).ok()
+        let found = self.later_document(vid).await?;
+        self.last_read.read(vid, found.doc).ok()
+    }
+
+    async fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        self.last_read.ed25519_keys(vid)
     }
 
     #[cfg(feature = "post-quantum")]
-    async fn ml_dsa_65_key(
+    async fn ml_dsa_65_keys(
         &self,
         vid: &str,
-    ) -> Result<Option<affinidi_tsp::receive::MlDsa65Key>, affinidi_tsp::TspError> {
-        // Read through the same DID cache `resolve` and `refresh` fill, so the
-        // key comes from the key state the Ed25519 key would have.
-        let response = self.document(vid).await?;
-        affinidi_tsp::vid::vid_keys(vid, &response.doc).map(|keys| keys.ml_dsa_65)
+    ) -> Result<Vec<affinidi_tsp::receive::MlDsa65Key>, affinidi_tsp::TspError> {
+        self.last_read.ml_dsa_65_keys(vid)
     }
 }
 
@@ -4515,6 +4566,7 @@ struct ControlSources<'a, 'b> {
     asker: Asker<'a>,
     store: &'a Arc<dyn RelationshipStore>,
     failure: std::sync::Mutex<Option<ATMError>>,
+    last_read: LastRead,
 }
 
 impl ControlSources<'_, '_> {
@@ -4557,7 +4609,11 @@ impl affinidi_tsp::receive::AsyncVidResolver for ControlSources<'_, '_> {
                     affinidi_tsp::TspError::DidResolution(message)
                 }
             })?;
-        affinidi_tsp::vid::extract_vid(vid, &found.doc)
+        self.last_read.read(vid, found.doc)
+    }
+
+    async fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        self.last_read.ed25519_keys(vid)
     }
 
     /// The control core never asks for a refresh.
