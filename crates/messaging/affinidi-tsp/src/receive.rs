@@ -517,26 +517,15 @@ where
         #[cfg(feature = "pq")]
         SignatureScheme::MlDsa65 => {
             let keys = ctx.resolver.ml_dsa_65_keys(sender).await?;
-            let key = match keys.as_slice() {
-                [] => {
-                    return Err(TspError::DidResolution(format!(
-                        "message from {sender} is signed with ML-DSA-65, and {sender} publishes \
-                         no ML-DSA-65 key under authentication"
-                    )));
-                }
-                [only] => only,
-                [first, ..] => {
-                    let listed: Vec<_> = keys.iter().map(|k| VerifyingKey::MlDsa65(k)).collect();
-                    direct::signing_key_index(wire, &listed).map_or(first, |index| &keys[index])
-                }
-            };
-            direct::unpack_trying(
-                wire,
-                decryption_keys,
-                VerifyingKey::MlDsa65(key),
-                require_pq,
-            )
-            .map(|(unpacked, _)| unpacked)
+            if keys.is_empty() {
+                return Err(TspError::DidResolution(format!(
+                    "message from {sender} is signed with ML-DSA-65, and {sender} publishes no \
+                     ML-DSA-65 key under authentication"
+                )));
+            }
+            let keys: Vec<_> = keys.iter().map(|k| VerifyingKey::MlDsa65(k)).collect();
+            direct::unpack_signed_by_any(wire, decryption_keys, &keys, require_pq)
+                .map(|(unpacked, _)| unpacked)
         }
         #[allow(unreachable_patterns)]
         _ => {

@@ -1903,18 +1903,16 @@ pub fn signature_scheme(wire_bytes: &[u8]) -> Result<SignatureScheme, TspError> 
     }
 }
 
-/// The bytes hashed, at most, to look for the key that signed one message.
-const MAX_SEARCH_BYTES: usize = 4 * 1024 * 1024;
-/// The keys tried for a message of any size.
-const MIN_KEYS_TRIED: usize = 8;
+/// The bytes that looking for the key of one message may hash: each key tried
+/// hashes the whole message. A message larger than this has one key tried.
+const SEARCH_BYTES: usize = 2 * 1024 * 1024;
 /// The keys tried for a small message: as many as a DID document may list
 /// under `authentication` (`affinidi_did_common::key_limits`).
 const MAX_KEYS_TRIED: usize = 64;
 
-/// How many keys are tried for a signature over `len` bytes. Each try hashes
-/// all of them, so a large message gets fewer.
+/// How many keys are tried for a signature over `len` bytes.
 pub(crate) fn keys_tried(len: usize) -> usize {
-    (MAX_SEARCH_BYTES / len.max(1)).clamp(MIN_KEYS_TRIED, MAX_KEYS_TRIED)
+    (SEARCH_BYTES / len.max(1)).clamp(1, MAX_KEYS_TRIED)
 }
 
 /// The position in `keys` of the key that signed `wire_bytes`, or `None`.
@@ -1926,8 +1924,8 @@ pub(crate) fn keys_tried(len: usize) -> usize {
 /// keys the VID lists now and no other. Keys of another scheme than the
 /// signature's are skipped.
 ///
-/// Keys are tried in order: 64 of them for a message of up to 64 KiB, fewer
-/// for a larger one, and 8 for one of 512 KiB or more.
+/// Keys are tried in order, as many as the size of the message allows: 64 up to
+/// 32 KiB, 4 at 512 KiB, 2 at 1 MiB, and one above that.
 pub fn signing_key_index(wire_bytes: &[u8], keys: &[VerifyingKey<'_>]) -> Option<usize> {
     let decoded = Envelope::decode_full(wire_bytes).ok()?;
     let mut pos = decoded.content_end;
@@ -2299,6 +2297,34 @@ pub fn unpack_trying(
     }
 }
 
+/// [`unpack_trying`] for a sender whose VID lists several signing keys of the
+/// scheme the message is signed under, as it does while it replaces one.
+///
+/// **`sender_signing_keys`**: the keys the VID lists now, in its order, and no
+/// other. The first is tried as [`unpack_trying`] would. Only when the signature
+/// does not verify with it are the others searched ([`signing_key_index`]), and
+/// the message is opened with the one that fits. The error is the one for the
+/// first key when none does.
+pub fn unpack_signed_by_any(
+    wire_bytes: &[u8],
+    decryption_keys: &[DecryptionKey<'_>],
+    sender_signing_keys: &[VerifyingKey<'_>],
+    require_pq: bool,
+) -> Result<(UnpackedMessage, OpenedWith), TspError> {
+    let Some((first, others)) = sender_signing_keys.split_first() else {
+        return Err(TspError::Verification(
+            "the sender lists no signing key of the signature's scheme".into(),
+        ));
+    };
+    match unpack_trying(wire_bytes, decryption_keys, *first, require_pq) {
+        Err(e) if e.is_verification() => match signing_key_index(wire_bytes, others) {
+            Some(index) => unpack_trying(wire_bytes, decryption_keys, others[index], require_pq),
+            None => Err(e),
+        },
+        result => result,
+    }
+}
+
 /// Try `keys` in turn; a failure at the AEAD tag moves to the next one, any other
 /// failure is returned. The last tag failure is returned when none opens it.
 fn try_keys<'k, 'a: 'k>(
@@ -2560,10 +2586,11 @@ mod tests {
     #[test]
     fn the_key_that_signed_is_found_among_as_many_as_the_size_allows() {
         assert_eq!(keys_tried(0), 64);
-        assert_eq!(keys_tried(64 * 1024), 64);
-        assert_eq!(keys_tried(128 * 1024), 32);
-        assert_eq!(keys_tried(512 * 1024), 8);
-        assert_eq!(keys_tried(usize::MAX), 8);
+        assert_eq!(keys_tried(32 * 1024), 64);
+        assert_eq!(keys_tried(512 * 1024), 4);
+        assert_eq!(keys_tried(1024 * 1024), 2);
+        assert_eq!(keys_tried(1024 * 1024 + 1), 1);
+        assert_eq!(keys_tried(usize::MAX), 1);
 
         let signer = crate::vid::PrivateVid::generate("did:example:alice");
         let bob = crate::vid::PrivateVid::generate("did:example:bob");
@@ -2583,16 +2610,13 @@ mod tests {
                 .collect();
             keys.push(signer.verifying_key);
             let keys: Vec<_> = keys.iter().map(VerifyingKey::Ed25519).collect();
-            let start = std::time::Instant::now();
-            let index = signing_key_index(&wire, &keys);
-            println!("{payload} bytes, key {before}: {:?}", start.elapsed());
-            index
+            signing_key_index(&wire, &keys)
         };
         assert_eq!(found(100, 0), Some(0));
         assert_eq!(found(100, 63), Some(63));
         assert_eq!(found(100, 64), None);
-        assert_eq!(found(600 * 1024, 7), Some(7));
-        assert_eq!(found(600 * 1024, 8), None);
+        assert_eq!(found(600 * 1024, 2), Some(2));
+        assert_eq!(found(600 * 1024, 3), None);
         assert_eq!(signing_key_index(b"noise", &[]), None);
     }
     use crate::PrivateVid;

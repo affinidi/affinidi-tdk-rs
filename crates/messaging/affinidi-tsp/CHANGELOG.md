@@ -9,11 +9,13 @@ A message is read whichever of its sender's listed keys signed it
   with the new one until the old one was gone. It now tries the other keys of the same scheme that the
   sender's current document lists under `authentication`, Ed25519 or ML-DSA-65. A key the document no
   longer lists is refused, as before. The same holds for the introduced VID of a referral, and for a
-  routed layer at an intermediary.
-- A message that verifies with the first key costs no more than before. Otherwise each other key is
-  tried once: up to 64 for a message of up to 64 KiB, fewer for a larger one, and 8 from 512 KiB on.
-- **Added:** `direct::signing_key_index`, `vid::ed25519_keys`, `VidKeys::ed25519_keys` and
-  `VidKeys::ml_dsa_65_keys`.
+  routed layer that a `TspAgent` forwards. A mediator that opens messages with `direct::unpack` or
+  `direct::unpack_trying` has to pass the other keys itself.
+- A message that verifies with the first key costs no more than before. Only when it does not are the
+  other keys searched, as many as the size of the message allows: 64 up to 32 KiB, 4 at 512 KiB, 2 at
+  1 MiB, and one above that.
+- **Added:** `direct::unpack_signed_by_any`, `direct::signing_key_index`, `vid::ed25519_keys`, and
+  `ed25519_keys`, `ml_dsa_65_keys` and `verifying_keys` on `VidKeys`.
 - **Added:** `ed25519_keys` on `VidResolver` and `AsyncVidResolver`, and `ml_dsa_65_keys` on the latter,
   with defaults. A resolver of your own accepts only the first key until it implements them.
 - The key index in an Ed25519 signature must still be 0: it is not covered by the signature.

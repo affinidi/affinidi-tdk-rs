@@ -448,9 +448,8 @@ impl VidKeys {
     /// attachment names ([`crate::message::direct::signature_scheme`]).
     /// `None` when the VID publishes no key of that scheme.
     ///
-    /// The message may be signed with a later one, which
-    /// [`crate::message::direct::signing_key_index`] finds in
-    /// [`ed25519_keys`](Self::ed25519_keys) or `ml_dsa_65_keys`.
+    /// The message may be signed with a later one: see
+    /// [`verifying_keys`](Self::verifying_keys).
     pub fn verifying_key(
         &self,
         scheme: crate::message::direct::SignatureScheme,
@@ -462,6 +461,31 @@ impl VidKeys {
             SignatureScheme::MlDsa65 => self.ml_dsa_65.as_deref().map(VerifyingKey::MlDsa65),
             #[allow(unreachable_patterns)]
             _ => None,
+        }
+    }
+
+    /// Every verifying key for `scheme`, in document order, for
+    /// [`crate::message::direct::unpack_signed_by_any`]. Empty when the VID
+    /// publishes no key of that scheme.
+    pub fn verifying_keys(
+        &self,
+        scheme: crate::message::direct::SignatureScheme,
+    ) -> Vec<crate::message::direct::VerifyingKey<'_>> {
+        use crate::message::direct::{SignatureScheme, VerifyingKey};
+        match scheme {
+            SignatureScheme::Ed25519 => self
+                .ed25519_keys
+                .iter()
+                .map(VerifyingKey::Ed25519)
+                .collect(),
+            #[cfg(feature = "pq")]
+            SignatureScheme::MlDsa65 => self
+                .ml_dsa_65_keys
+                .iter()
+                .map(|key| VerifyingKey::MlDsa65(key))
+                .collect(),
+            #[allow(unreachable_patterns)]
+            _ => Vec::new(),
         }
     }
 
@@ -1060,6 +1084,9 @@ mod tests {
         let keys = vid_keys(did, &two).unwrap();
         assert_eq!(keys.ed25519, Some([2; 32]));
         assert_eq!(keys.ed25519_keys, [[2; 32], [1; 32]]);
+        use crate::message::direct::SignatureScheme;
+        assert_eq!(keys.verifying_keys(SignatureScheme::Ed25519).len(), 2);
+        assert!(keys.verifying_keys(SignatureScheme::MlDsa65).is_empty());
         assert_eq!(ed25519_keys(&doc(&[], 0)), [[0; 32]; 0]);
         assert_eq!(ed25519_keys(&doc(&[], 64)), [[1; 32]]);
         assert_eq!(ed25519_keys(&doc(&[], 65)), [[0; 32]; 0], "too many");
