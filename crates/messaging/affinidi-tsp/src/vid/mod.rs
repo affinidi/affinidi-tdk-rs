@@ -21,7 +21,8 @@ use crate::error::TspError;
 pub struct ResolvedVid {
     /// The VID string identifier.
     pub id: String,
-    /// Ed25519 public verification key (32 bytes).
+    /// Ed25519 public verification key (32 bytes): the first, where the VID
+    /// lists several ([`VidResolver::ed25519_keys`](resolver::VidResolver::ed25519_keys)).
     pub signing_key: [u8; 32],
     /// X25519 public encryption key (32 bytes).
     pub encryption_key: [u8; 32],

@@ -549,7 +549,24 @@ impl TspAgent {
         }
         let our_private = self.store.get_private_vid(our_vid)?;
         let prev = self.resolver.resolve(&envelope.sender)?;
-        let unpacked = direct::unpack(wire, &our_private.decryption_key, &prev.signing_key)?;
+        let open = |key: &[u8; 32]| direct::unpack(wire, &our_private.decryption_key, key);
+        let unpacked = match open(&prev.signing_key) {
+            Err(e) if e.is_verification() => {
+                let listed = self.resolver.ed25519_keys(&envelope.sender);
+                let other = receive::other_signing_key(&listed, &prev.signing_key, |others| {
+                    let keys: Vec<_> = others
+                        .iter()
+                        .map(|k| direct::VerifyingKey::Ed25519(k))
+                        .collect();
+                    direct::signing_key_index(wire, &keys)
+                });
+                match other {
+                    Some(key) => open(&key)?,
+                    None => return Err(e),
+                }
+            }
+            result => result?,
+        };
 
         // The message kind lives in the encrypted payload (the cleartext envelope
         // reports a Direct placeholder), so verify it after unpacking.
@@ -2202,6 +2219,165 @@ mod tests {
         .unwrap();
         assert!(matches!(
             bob.receive("did:example:bob", &forged.bytes),
+            Err(TspError::Discarded(_))
+        ));
+    }
+
+    /// A VID that is replacing its Ed25519 key: it lists `keys`, the first of
+    /// which is its `signing_key`.
+    struct Listing {
+        vid: ResolvedVid,
+        keys: std::sync::Mutex<Vec<[u8; 32]>>,
+    }
+
+    impl VidResolver for Listing {
+        fn resolve(&self, vid: &str) -> Result<ResolvedVid, TspError> {
+            if vid != self.vid.id {
+                return Err(TspError::VidNotFound(vid.to_string()));
+            }
+            let signing_key = self.keys.lock().unwrap()[0];
+            Ok(ResolvedVid {
+                signing_key,
+                ..self.vid.clone()
+            })
+        }
+        fn ed25519_keys(&self, _vid: &str) -> Vec<[u8; 32]> {
+            self.keys.lock().unwrap().clone()
+        }
+    }
+
+    /// Alice, her next key, and Bob who resolves her to `old` and `next`.
+    fn replacing() -> (TspAgent, PrivateVid, TspAgent, std::sync::Arc<Listing>) {
+        let old = PrivateVid::generate("did:example:alice");
+        let next = PrivateVid::from_keys(
+            "did:example:alice",
+            PrivateVid::generate("x").signing_key,
+            old.decryption_key,
+        );
+        let bob_vid = PrivateVid::generate("did:example:bob");
+        let listing = std::sync::Arc::new(Listing {
+            vid: old.to_resolved(),
+            keys: std::sync::Mutex::new(vec![old.verifying_key, next.verifying_key]),
+        });
+        let bob = TspAgent::with_did_resolver(Box::new(listing.clone()));
+        let alice = TspAgent::new();
+        alice.add_verified_vid(bob_vid.to_resolved());
+        alice.add_private_vid(next);
+        bob.add_private_vid(bob_vid);
+        for (agent, ours, theirs) in [
+            (&alice, "did:example:alice", "did:example:bob"),
+            (&bob, "did:example:bob", "did:example:alice"),
+        ] {
+            agent
+                .store
+                .set_relationship_state(ours, theirs, RelationshipState::Bidirectional);
+        }
+        (alice, old, bob, listing)
+    }
+
+    #[test]
+    fn a_message_signed_with_the_second_listed_key_is_received() {
+        let (alice, old, bob, listing) = replacing();
+        let receive = |agent: &TspAgent| {
+            let sent = agent
+                .send("did:example:alice", "did:example:bob", b"hi")
+                .unwrap();
+            bob.receive("did:example:bob", &sent.bytes)
+        };
+        assert_eq!(receive(&alice).unwrap().payload, b"hi");
+
+        let with = |vid: PrivateVid| {
+            let agent = TspAgent::new();
+            agent.add_verified_vid(
+                bob.store
+                    .get_private_vid("did:example:bob")
+                    .unwrap()
+                    .to_resolved(),
+            );
+            agent.add_private_vid(vid);
+            agent.store.set_relationship_state(
+                "did:example:alice",
+                "did:example:bob",
+                RelationshipState::Bidirectional,
+            );
+            agent
+        };
+        let before = with(old);
+        receive(&before).expect("the first key counts while it is listed");
+
+        // Retired: only the new key is listed.
+        listing.keys.lock().unwrap().remove(0);
+        receive(&alice).unwrap();
+        assert!(matches!(receive(&before), Err(TspError::Verification(_))));
+        let stranger = with(PrivateVid::generate("did:example:alice"));
+        assert!(matches!(receive(&stranger), Err(TspError::Verification(_))));
+    }
+
+    #[test]
+    fn a_vid_registered_with_its_own_key_keeps_that_key_alone() {
+        let (alice, _, bob, listing) = replacing();
+        let pinned = PrivateVid::generate("did:example:alice");
+        bob.add_verified_vid(pinned.to_resolved());
+        // Inside a relationship a refresh would replace the registered key.
+        bob.store.set_relationship_state(
+            "did:example:bob",
+            "did:example:alice",
+            RelationshipState::None,
+        );
+        let sent = alice
+            .send("did:example:alice", "did:example:bob", b"hi")
+            .unwrap();
+        assert_eq!(listing.keys.lock().unwrap().len(), 2);
+        assert!(matches!(
+            bob.receive("did:example:bob", &sent.bytes),
+            Err(TspError::Verification(_))
+        ));
+    }
+
+    #[test]
+    fn a_routed_layer_signed_with_the_second_listed_key_is_forwarded() {
+        let (alice, _, bob, listing) = replacing();
+        let carol = PrivateVid::generate("did:example:carol");
+        alice.add_verified_vid(carol.to_resolved());
+        let routed = alice
+            .send_routed(
+                "did:example:alice",
+                "did:example:carol",
+                &["did:example:bob"],
+                b"hi",
+            )
+            .unwrap();
+        assert!(matches!(
+            bob.forward_routed("did:example:bob", &routed.bytes),
+            Ok(ForwardOutcome::Deliver { .. })
+        ));
+        listing.keys.lock().unwrap().pop();
+        assert!(matches!(
+            bob.forward_routed("did:example:bob", &routed.bytes),
+            Err(TspError::Verification(_))
+        ));
+    }
+
+    #[test]
+    fn a_referral_signed_with_the_second_listed_key_is_verified() {
+        let (alice, _, bob, listing) = replacing();
+        let next = alice.store.get_private_vid("did:example:alice").unwrap();
+        let dave_vid = PrivateVid::generate("did:example:dave");
+        let bob_vid = bob.store.get_private_vid("did:example:bob").unwrap();
+        bob.add_verified_vid(dave_vid.to_resolved());
+        let invite = direct::pack_referral_invite(
+            &ControlMessage::invite_referral("did:example:alice"),
+            "did:example:dave",
+            "did:example:bob",
+            &dave_vid.signing_key,
+            &next.signing_key,
+            &bob_vid.encryption_key,
+        )
+        .unwrap();
+        bob.receive("did:example:bob", &invite.bytes).unwrap();
+        listing.keys.lock().unwrap().pop();
+        assert!(matches!(
+            bob.receive("did:example:bob", &invite.bytes),
             Err(TspError::Discarded(_))
         ));
     }

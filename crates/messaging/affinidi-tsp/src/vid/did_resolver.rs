@@ -39,11 +39,19 @@ use crate::vid::resolver::VidResolver;
 /// OpenWallet Foundation Labs `tsp` reference resolver.
 pub const TSP_SERVICE_TYPE: &str = "TSPTransport";
 
+/// One resolution: the VID and every Ed25519 key it lists for signing, read
+/// from the same document.
+#[derive(Clone)]
+struct Resolution {
+    vid: ResolvedVid,
+    ed25519_keys: Vec<[u8; 32]>,
+}
+
 /// Resolves DID-based VIDs to their public keys and TSP endpoints by reading
 /// the DID document, with an internal cache.
 pub struct DidVidResolver {
     client: DIDCacheClient,
-    cache: RwLock<HashMap<String, ResolvedVid>>,
+    cache: RwLock<HashMap<String, Resolution>>,
     /// DIDs evicted by `refresh` and not yet re-resolved.
     evicted: RwLock<HashSet<String>>,
     /// DIDs re-resolved by `resolve_did` since `refresh` evicted them.
@@ -73,8 +81,8 @@ impl DidVidResolver {
     /// rather than from either cache, and the next
     /// [`VidResolver::completed_refresh`] returns it.
     pub async fn resolve_did(&self, did: &str) -> Result<ResolvedVid, TspError> {
-        if let Some(cached) = self.cache.read().unwrap().get(did).cloned() {
-            return Ok(cached);
+        if let Some(cached) = self.cache.read().unwrap().get(did) {
+            return Ok(cached.vid.clone());
         }
 
         let after_eviction = self.evicted.read().unwrap().contains(did);
@@ -88,11 +96,12 @@ impl DidVidResolver {
             .await
             .map_err(|e| TspError::DidResolution(format!("could not resolve {did}: {e}")))?;
 
-        let resolved = extract_vid(did, &response.doc)?;
+        let resolution = read(did, &response.doc)?;
+        let resolved = resolution.vid.clone();
         self.cache
             .write()
             .unwrap()
-            .insert(did.to_string(), resolved.clone());
+            .insert(did.to_string(), resolution);
         if after_eviction && self.evicted.write().unwrap().remove(did) {
             self.re_resolved.write().unwrap().insert(did.to_string());
         }
@@ -113,8 +122,17 @@ impl VidResolver for DidVidResolver {
             .read()
             .unwrap()
             .get(vid)
-            .cloned()
+            .map(|resolution| resolution.vid.clone())
             .ok_or_else(|| TspError::VidNotFound(vid.to_string()))
+    }
+
+    fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        self.cache
+            .read()
+            .unwrap()
+            .get(vid)
+            .map(|resolution| resolution.ed25519_keys.clone())
+            .unwrap_or_default()
     }
 
     /// Evict the cached key state and report that it cannot be re-resolved
@@ -146,7 +164,11 @@ impl VidResolver for DidVidResolver {
         if !self.re_resolved.read().unwrap().contains(vid) {
             return None;
         }
-        self.cache.read().unwrap().get(vid).cloned()
+        self.cache
+            .read()
+            .unwrap()
+            .get(vid)
+            .map(|resolution| resolution.vid.clone())
     }
 }
 
@@ -162,7 +184,7 @@ impl VidResolver for DidVidResolver {
 ///
 /// A document that lists more keys than
 /// [`key_limits`](affinidi_did_common::key_limits) allows is an error.
-fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
+fn read(did: &str, doc: &Document) -> Result<Resolution, TspError> {
     let keys =
         DocumentKeys::new(doc).map_err(|e| TspError::DidResolution(format!("{did}: {e}")))?;
     let signing_key =
@@ -178,13 +200,30 @@ fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
         })?;
 
     let services = tsp_endpoints(doc);
-    Ok(ResolvedVid {
-        id: did.to_string(),
-        signing_key,
-        encryption_key,
-        endpoints: services.urls,
-        mediators: services.mediators,
+    Ok(Resolution {
+        vid: ResolvedVid {
+            id: did.to_string(),
+            signing_key,
+            encryption_key,
+            endpoints: services.urls,
+            mediators: services.mediators,
+        },
+        ed25519_keys: ed25519_keys_of(&keys),
     })
+}
+
+/// Every Ed25519 key under `authentication`, in document order, each once.
+fn ed25519_keys_of(keys: &DocumentKeys<'_>) -> Vec<[u8; 32]> {
+    let mut found: Vec<[u8; 32]> = Vec::new();
+    for (_, key) in keys.listed(&keys.document().authentication) {
+        if key.0 == ED25519_PUB
+            && let Ok(key) = <[u8; 32]>::try_from(key.1.as_slice())
+            && !found.contains(&key)
+        {
+            found.push(key);
+        }
+    }
+    found
 }
 
 /// First key in `relationships` that decodes to the given multicodec, as 32 raw bytes.
@@ -249,6 +288,33 @@ mod tests {
     use super::*;
     use crate::vid::PrivateVid;
     use affinidi_encoding::encode_multikey;
+
+    fn extract_vid(did: &str, doc: &Document) -> Result<ResolvedVid, TspError> {
+        read(did, doc).map(|resolution| resolution.vid)
+    }
+
+    #[test]
+    fn every_listed_ed25519_key_is_read_once_and_in_order() {
+        let did = "did:web:keys.example";
+        let id = |n: u8| format!("{did}#k{n}");
+        let method = |n: u8, codec: u64, key: u8| {
+            serde_json::json!({"id": id(n), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": encode_multikey(codec, &[key; 32])})
+        };
+        let doc: Document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            // `k4` is `k2`'s key again, and `k3` is not for authentication.
+            "verificationMethod": [method(1, ED25519_PUB, 1), method(2, ED25519_PUB, 2),
+                method(3, ED25519_PUB, 3), method(4, ED25519_PUB, 2), method(5, X25519_PUB, 5)],
+            "authentication": [id(2), id(1), id(4), id(1)],
+            "assertionMethod": [id(3)],
+            "keyAgreement": [id(5)],
+        }))
+        .unwrap();
+        let resolution = read(did, &doc).unwrap();
+        assert_eq!(resolution.vid.signing_key, [2; 32]);
+        assert_eq!(resolution.ed25519_keys, [[2; 32], [1; 32]]);
+    }
 
     /// Build a DID document JSON for `did` advertising `vid`'s public keys
     /// (as Multikey verification methods) and an optional TSP endpoint.

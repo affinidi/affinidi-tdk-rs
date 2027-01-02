@@ -48,6 +48,19 @@ pub trait VidResolver: Send + Sync {
         let _ = vid;
         None
     }
+
+    /// Every Ed25519 key `vid` lists for signing, in its order and each once,
+    /// from the key state that [`VidResolver::resolve`] returns now.
+    ///
+    /// [`ResolvedVid::signing_key`] is one of them. While a VID replaces a key
+    /// it lists both, and may sign with either; a receiver asks for this when a
+    /// message does not verify with the first. Keys the VID no longer lists
+    /// must not be returned. The default returns none, so that only
+    /// `signing_key` counts.
+    fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        let _ = vid;
+        Vec::new()
+    }
 }
 
 impl<T: VidResolver + ?Sized> VidResolver for std::sync::Arc<T> {
@@ -61,6 +74,10 @@ impl<T: VidResolver + ?Sized> VidResolver for std::sync::Arc<T> {
 
     fn completed_refresh(&self, vid: &str) -> Option<ResolvedVid> {
         (**self).completed_refresh(vid)
+    }
+
+    fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        (**self).ed25519_keys(vid)
     }
 }
 
@@ -157,6 +174,15 @@ impl VidResolver for DelegatingVidResolver {
         }
 
         Err(TspError::VidNotFound(vid.to_string()))
+    }
+
+    // A VID registered here with a key its document does not list keeps that
+    // key alone: see `receive::other_signing_key`.
+    fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        match &self.did_resolver {
+            Some(did_resolver) if is_did(vid) => did_resolver.ed25519_keys(vid),
+            _ => Vec::new(),
+        }
     }
 
     fn refresh(&self, vid: &str) -> Result<ResolvedVid, TspError> {

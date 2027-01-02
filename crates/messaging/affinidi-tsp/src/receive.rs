@@ -25,7 +25,7 @@ use std::future::Future;
 
 use crate::error::TspError;
 use crate::keystate::{KeyStatePolicy, KeyStateTracker, RefreshStatus};
-use crate::message::direct::{self, UnpackedMessage};
+use crate::message::direct::{self, UnpackedMessage, VerifyingKey};
 use crate::message::envelope::Envelope;
 use crate::relationship::RelationshipState;
 use crate::vid::ResolvedVid;
@@ -47,6 +47,18 @@ pub trait AsyncVidResolver: Send + Sync {
     /// [`VidResolver::completed_refresh`]. The default has none.
     fn completed_refresh(&self, _vid: &str) -> impl Future<Output = Option<ResolvedVid>> + Send {
         std::future::ready(None)
+    }
+
+    /// Every Ed25519 key `vid` lists for signing, in its order and each once,
+    /// from the key state the last [`resolve`](Self::resolve) or
+    /// [`refresh`](Self::refresh) of it returned.
+    ///
+    /// Asked for only when a message does not verify with
+    /// [`ResolvedVid::signing_key`], the first of them: a VID that is replacing
+    /// a key lists both. Keys the VID no longer lists must not be returned. The
+    /// default returns none, so that only `signing_key` counts.
+    fn ed25519_keys(&self, _vid: &str) -> impl Future<Output = Vec<[u8; 32]>> + Send {
+        std::future::ready(Vec::new())
     }
 }
 
@@ -75,6 +87,10 @@ impl<R: VidResolver + ?Sized> AsyncVidResolver for SyncVidResolver<'_, R> {
 
     fn completed_refresh(&self, vid: &str) -> impl Future<Output = Option<ResolvedVid>> + Send {
         std::future::ready(self.0.completed_refresh(vid))
+    }
+
+    fn ed25519_keys(&self, vid: &str) -> impl Future<Output = Vec<[u8; 32]>> + Send {
+        std::future::ready(self.0.ed25519_keys(vid))
     }
 }
 
@@ -295,7 +311,7 @@ where
         sender_resolved = confirm_key_state_after_silence(ctx, &sender).await?;
     }
 
-    let unpacked = match direct::unpack(wire, our_decryption_key, &sender_resolved.signing_key) {
+    let unpacked = match open(ctx, &sender_resolved, our_decryption_key, wire).await {
         Ok(unpacked) => unpacked,
         Err(first_error) => {
             if !watching {
@@ -305,7 +321,7 @@ where
                 // Verified against freshly resolved key state, so a failure now
                 // is definitive.
                 Ok(KeyStateRefresh::Fresh(fresh)) => {
-                    direct::unpack(wire, our_decryption_key, &fresh.signing_key)?
+                    open(ctx, &fresh, our_decryption_key, wire).await?
                 }
                 Ok(KeyStateRefresh::RateLimited) => match ctx.key_state.refresh_status(&sender) {
                     // The latest refresh succeeded: the key state we verified
@@ -354,6 +370,51 @@ where
         relationship,
         ids: message_ids(wire),
     })
+}
+
+/// Open `wire` from the sender `resolved` with its first listed key, or else
+/// with the other one that signed it.
+async fn open<R, S>(
+    ctx: &ReceiveContext<'_, R, S>,
+    resolved: &ResolvedVid,
+    our_decryption_key: &[u8; 32],
+    wire: &[u8],
+) -> Result<UnpackedMessage, TspError>
+where
+    R: AsyncVidResolver + ?Sized,
+    S: RelationshipLookup + ?Sized,
+{
+    let with = |signing_key: &[u8; 32]| direct::unpack(wire, our_decryption_key, signing_key);
+    let first = match with(&resolved.signing_key) {
+        Err(e) if e.is_verification() => e,
+        result => return result,
+    };
+    let listed = ctx.resolver.ed25519_keys(&resolved.id).await;
+    match other_signing_key(&listed, &resolved.signing_key, |others| {
+        let keys: Vec<_> = others.iter().map(|k| VerifyingKey::Ed25519(k)).collect();
+        direct::signing_key_index(wire, &keys)
+    }) {
+        Some(key) => with(&key),
+        None => Err(first),
+    }
+}
+
+/// The key of `listed` that `search` finds to have signed, when `first` has
+/// not. `search` gets the other keys and gives a position among them.
+///
+/// Nothing is tried unless `listed` has `first`: then it is the key state
+/// `first` was read from. It is not for a VID registered with a key of its own,
+/// or one whose document changed in between.
+pub(crate) fn other_signing_key(
+    listed: &[[u8; 32]],
+    first: &[u8; 32],
+    search: impl FnOnce(&[&[u8; 32]]) -> Option<usize>,
+) -> Option<[u8; 32]> {
+    if listed.len() < 2 || !listed.contains(first) {
+        return None;
+    }
+    let others: Vec<_> = listed.iter().filter(|key| *key != first).collect();
+    search(&others).map(|index| *others[index])
 }
 
 fn unconfirmed(reason: String) -> TspError {
