@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.63.1] - 2027-01-02
+
+- **Fixed: a TSP message is read whichever of its sender's listed keys signed it** (affinidi-tsp 0.7.9).
+  While a sender replaces its signing key, its DID document lists the old key first and the new one
+  after it. Messages signed with the new one were reported as `KeyNotAvailable` until the old one was
+  gone.
+
 ## [0.63.0] - 2026-12-31
 
 The DID documents of senders are looked up in the background

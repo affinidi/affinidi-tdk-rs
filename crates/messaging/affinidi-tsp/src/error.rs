@@ -124,4 +124,13 @@ impl TspError {
     pub fn is_transient(&self) -> bool {
         matches!(self, TspError::KeyStateUnconfirmed { .. })
     }
+
+    /// Whether a signature, or a digest, did not verify.
+    pub(crate) fn is_verification(&self) -> bool {
+        match self {
+            TspError::Verification(_) => true,
+            TspError::RevisionMismatch { source, .. } => source.is_verification(),
+            _ => false,
+        }
+    }
 }

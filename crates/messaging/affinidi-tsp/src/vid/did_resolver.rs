@@ -423,9 +423,16 @@ pub struct VidKeys {
     pub id: String,
     /// The first Ed25519 key under `authentication`.
     pub ed25519: Option<[u8; 32]>,
+    /// Every Ed25519 key under `authentication`, in document order, each once
+    /// ([`ed25519_keys`]).
+    pub ed25519_keys: Vec<[u8; 32]>,
     /// The first ML-DSA-65 key under `authentication`.
     #[cfg(feature = "pq")]
     pub ml_dsa_65: Option<MlDsa65VerifyingKey>,
+    /// Every ML-DSA-65 key under `authentication`, in document order, each
+    /// once.
+    #[cfg(feature = "pq")]
+    pub ml_dsa_65_keys: Vec<MlDsa65VerifyingKey>,
     /// The key to seal to ([`tsp_encryption_key`] without `require_pq`).
     pub encryption_key: Option<PublishedEncryptionKey>,
     /// The document's effective posture (`vta/dids/_shared/0.5` §21).
@@ -437,9 +444,13 @@ pub struct VidKeys {
 }
 
 impl VidKeys {
-    /// The verifying key for `scheme`, to check a message whose signature
-    /// attachment names it ([`crate::message::direct::signature_scheme`]).
+    /// The first verifying key for `scheme`, the one a message's signature
+    /// attachment names ([`crate::message::direct::signature_scheme`]).
     /// `None` when the VID publishes no key of that scheme.
+    ///
+    /// The message may be signed with a later one, which
+    /// [`crate::message::direct::signing_key_index`] finds in
+    /// [`ed25519_keys`](Self::ed25519_keys) or `ml_dsa_65_keys`.
     pub fn verifying_key(
         &self,
         scheme: crate::message::direct::SignatureScheme,
@@ -475,11 +486,16 @@ impl VidKeys {
 pub fn vid_keys(did: &str, doc: &Document) -> Result<VidKeys, TspError> {
     let services = tsp_endpoints(doc);
     let keys = document_keys(did, doc)?;
+    #[cfg(feature = "pq")]
+    let ml_dsa_65_keys = ml_dsa_65_keys_of(did, &keys)?;
     Ok(VidKeys {
         id: did.to_string(),
         ed25519: first_public_key(&keys, &doc.authentication, ED25519_PUB),
+        ed25519_keys: ed25519_keys_of(&keys),
         #[cfg(feature = "pq")]
-        ml_dsa_65: ml_dsa_65_key(did, &keys)?,
+        ml_dsa_65: ml_dsa_65_keys.first().cloned(),
+        #[cfg(feature = "pq")]
+        ml_dsa_65_keys,
         encryption_key: encryption_key(&keys, false)?,
         posture: affinidi_did_common::posture::crypto_posture_of(&keys).effective,
         endpoints: services.urls,
@@ -487,11 +503,33 @@ pub fn vid_keys(did: &str, doc: &Document) -> Result<VidKeys, TspError> {
     })
 }
 
-/// One resolution: the VID, and with `pq` its ML-DSA-65 key, read from the
-/// same document so that the two are never from different key states.
+/// Every Ed25519 key `doc` lists under `authentication`, in document order,
+/// each once: the keys a message signed with Ed25519 may be checked against
+/// ([`VidResolver::ed25519_keys`]). Empty for a document that lists more keys
+/// than [`key_limits`](affinidi_did_common::key_limits) allows.
+pub fn ed25519_keys(doc: &Document) -> Vec<[u8; 32]> {
+    DocumentKeys::new(doc).map_or_else(|_| Vec::new(), |keys| ed25519_keys_of(&keys))
+}
+
+fn ed25519_keys_of(keys: &DocumentKeys<'_>) -> Vec<[u8; 32]> {
+    let mut found: Vec<[u8; 32]> = Vec::new();
+    for (_, key) in keys.listed(&keys.document().authentication) {
+        if key.0 == ED25519_PUB
+            && let Ok(key) = <[u8; 32]>::try_from(key.1.as_slice())
+            && !found.contains(&key)
+        {
+            found.push(key);
+        }
+    }
+    found
+}
+
+/// One resolution: the VID and its signing keys, read from the same document
+/// so that they are never from different key states.
 #[derive(Clone)]
 struct Resolution {
     vid: ResolvedVid,
+    ed25519_keys: Vec<[u8; 32]>,
     #[cfg(feature = "pq")]
     ml_dsa_65: Option<MlDsa65VerifyingKey>,
 }
@@ -501,8 +539,9 @@ impl Resolution {
         let keys = document_keys(did, doc)?;
         Ok(Self {
             vid: vid_of(did, &keys)?,
+            ed25519_keys: ed25519_keys_of(&keys),
             #[cfg(feature = "pq")]
-            ml_dsa_65: ml_dsa_65_key(did, &keys)?,
+            ml_dsa_65: ml_dsa_65_keys_of(did, &keys)?.into_iter().next(),
         })
     }
 }
@@ -679,6 +718,15 @@ impl VidResolver for DidVidResolver {
             .ok_or_else(|| TspError::VidNotFound(vid.to_string()))
     }
 
+    fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        self.cache
+            .read()
+            .unwrap()
+            .get(vid)
+            .map(|resolution| resolution.ed25519_keys.clone())
+            .unwrap_or_default()
+    }
+
     /// Evict the cached key state and report that it cannot be re-resolved
     /// here.
     ///
@@ -784,43 +832,44 @@ fn publishes_ml_dsa_65(_: &DocumentKeys<'_>) -> bool {
     false
 }
 
-/// The VID's ML-DSA-65 verifying key: the first `authentication` method
-/// that decodes to one (Rev 3 §8.1), or `None`.
+/// The VID's ML-DSA-65 verifying keys: the `authentication` methods that decode
+/// to one (Rev 3 §8.1), in document order, each key once.
 ///
 /// ML-DSA-65 is the only parameter set TSP binds — §8.1 names it, and the
 /// `1AAQ` signature code carries a 3309-byte ML-DSA-65 signature and nothing
 /// else — so ML-DSA-44 and ML-DSA-87 keys are skipped, never read as a TSP
-/// signing key. An ML-DSA-65 key of the wrong length is an error rather than
-/// skipped: the document claims a post-quantum key it does not hold, and
-/// resolving it as though it published none would hide that.
+/// signing key. A first ML-DSA-65 key of the wrong length is an error rather
+/// than skipped: the document claims a post-quantum key it does not hold, and
+/// resolving it as though it published none would hide that. A later one is
+/// skipped.
 #[cfg(feature = "pq")]
-fn ml_dsa_65_key(
+fn ml_dsa_65_keys_of(
     did: &str,
     keys: &DocumentKeys<'_>,
-) -> Result<Option<MlDsa65VerifyingKey>, TspError> {
+) -> Result<Vec<MlDsa65VerifyingKey>, TspError> {
+    let mut found: Vec<MlDsa65VerifyingKey> = Vec::new();
     for (_, key) in keys.listed(&keys.document().authentication) {
         let (codec, bytes) = key.as_ref();
         match *codec {
             ML_DSA_65_PUB => {
-                let len = bytes.len();
-                return bytes
-                    .clone()
-                    .into_boxed_slice()
-                    .try_into()
-                    .map(Some)
-                    .map_err(|_| {
-                        TspError::DidResolution(format!(
-                            "{did}: ML-DSA-65 authentication key is {len} bytes, not {}",
+                match MlDsa65VerifyingKey::try_from(bytes.clone().into_boxed_slice()) {
+                    Ok(key) if !found.contains(&key) => found.push(key),
+                    Err(_) if found.is_empty() => {
+                        return Err(TspError::DidResolution(format!(
+                            "{did}: ML-DSA-65 authentication key is {} bytes, not {}",
+                            bytes.len(),
                             crate::crypto::ml_dsa::PK_LEN
-                        ))
-                    });
+                        )));
+                    }
+                    _ => {}
+                }
             }
             // Not bound by TSP: never a TSP signing key.
             ML_DSA_44_PUB | ML_DSA_87_PUB => {}
             _ => {}
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// First key in `relationships` that decodes to the given multicodec, as 32 raw bytes.
@@ -985,6 +1034,36 @@ mod relay_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_listed_ed25519_key_is_read_once_and_in_order() {
+        let did = "did:web:keys.example";
+        let doc = |authentication: &[u8], others: usize| -> Document {
+            let id = |n: u8| format!("{did}#k{n}");
+            let method = |n: u8, key: u8| {
+                serde_json::json!({"id": id(n), "type": "Multikey", "controller": did,
+                    "publicKeyMultibase": affinidi_encoding::encode_multikey(ED25519_PUB, &[key; 32])})
+            };
+            let mut listed: Vec<_> = authentication.iter().map(|n| id(*n)).collect();
+            listed.extend((0..others).map(|_| id(1)));
+            serde_json::from_value(serde_json::json!({
+                "id": did,
+                // `k4` is `k2`'s key again, and `k3` is listed nowhere.
+                "verificationMethod": [method(1, 1), method(2, 2), method(3, 3), method(4, 2)],
+                "authentication": listed,
+                "assertionMethod": [id(3)],
+            }))
+            .unwrap()
+        };
+        let two = doc(&[2, 1, 4, 1], 0);
+        assert_eq!(ed25519_keys(&two), [[2; 32], [1; 32]]);
+        let keys = vid_keys(did, &two).unwrap();
+        assert_eq!(keys.ed25519, Some([2; 32]));
+        assert_eq!(keys.ed25519_keys, [[2; 32], [1; 32]]);
+        assert_eq!(ed25519_keys(&doc(&[], 0)), [[0; 32]; 0]);
+        assert_eq!(ed25519_keys(&doc(&[], 64)), [[1; 32]]);
+        assert_eq!(ed25519_keys(&doc(&[], 65)), [[0; 32]; 0], "too many");
+    }
     use crate::vid::PrivateVid;
     use affinidi_encoding::encode_multikey;
 
@@ -1651,6 +1730,13 @@ mod tests {
     #[cfg(feature = "pq")]
     mod ml_dsa_65 {
         use super::*;
+
+        fn ml_dsa_65_key(
+            did: &str,
+            keys: &DocumentKeys<'_>,
+        ) -> Result<Option<MlDsa65VerifyingKey>, TspError> {
+            Ok(ml_dsa_65_keys_of(did, keys)?.into_iter().next())
+        }
         use crate::crypto::ml_dsa::{self, PK_LEN, SK_LEN};
         use affinidi_encoding::{ML_DSA_44_PUB, ML_DSA_65_PUB, ML_DSA_87_PUB};
 

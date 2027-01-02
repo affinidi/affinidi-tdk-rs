@@ -1,6 +1,6 @@
 [package]
 name = "affinidi-messaging-sdk"
-version = "0.63.0"
+version = "0.63.1"
 description = "Affinidi Messaging SDK"
 edition.workspace = true
 authors.workspace = true
@@ -72,7 +72,7 @@ trust-tasks-rs = { version = "0.49.0", default-features = false }
 trust-tasks-proof = { version = "0.51.1", default-features = false, features = ["affinidi"] }
 affinidi-time = { version = "0.1", path = "../../core/affinidi-time" }
 ## Optional: Trust Spanning Protocol (activated by the `tsp` feature)
-affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.8", optional = true }
+affinidi-tsp = { path = "../affinidi-tsp", version = "0.7.9", optional = true }
 ## Async trait support for the pluggable TSP `RelationshipStore` (tsp feature only).
 async-trait.workspace = true
 ## Pure-TSP auth handler needs the resolver-cache types named by the

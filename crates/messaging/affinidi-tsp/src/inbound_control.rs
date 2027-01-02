@@ -52,8 +52,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::TspError;
 use crate::keystate::KeyStateTracker;
 use crate::message::control::{ControlMessage, ControlType};
-use crate::message::direct::{PkaeScheme, verify_referral};
-use crate::receive::AsyncVidResolver;
+use crate::message::direct::{PkaeScheme, keys_tried, verify_referral};
+use crate::receive::{AsyncVidResolver, other_signing_key};
 use crate::relationship::{RelationshipEvent, RelationshipState};
 
 /// The two thread digests a relationship is known by (Rev 3 §7.2.1).
@@ -263,13 +263,23 @@ where
         })?;
         // Referrals are packed under HPKE-Base, so that is the digest
         // algorithm the signature covers.
-        verify_referral(
-            PkaeScheme::HpkeBase,
-            control,
-            their_vid,
-            &introduced.signing_key,
-        )
-        .map_err(|e| {
+        let verify =
+            |key: &[u8; 32]| verify_referral(PkaeScheme::HpkeBase, control, their_vid, key);
+        let mut verified = verify(&introduced.signing_key);
+        if verified.as_ref().is_err_and(TspError::is_verification) {
+            let signed: usize = control.route.iter().map(String::len).sum();
+            let listed = ctx.resolver.ed25519_keys(&referral.new_vid).await;
+            let other = other_signing_key(&listed, &introduced.signing_key, |others| {
+                others
+                    .iter()
+                    .take(keys_tried(signed))
+                    .position(|key| verify(key).is_ok())
+            });
+            if other.is_some() {
+                verified = Ok(());
+            }
+        }
+        verified.map_err(|e| {
             discarded(format!(
                 "referral from {their_vid} discarded: {} did not sign the introduction: {e}",
                 referral.new_vid

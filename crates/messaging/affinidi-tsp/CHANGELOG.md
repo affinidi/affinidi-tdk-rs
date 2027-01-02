@@ -1,5 +1,23 @@
 # Affinidi TSP Changelog
 
+## [0.7.9] - 2027-01-02
+
+A message is read whichever of its sender's listed keys signed it
+
+- **Fixed:** while a VID replaces its signing key, its DID document lists the old key and the new one.
+  A receiver checked a signature against the first listed key only, so it refused everything signed
+  with the new one until the old one was gone. It now tries the other keys of the same scheme that the
+  sender's current document lists under `authentication`, Ed25519 or ML-DSA-65. A key the document no
+  longer lists is refused, as before. The same holds for the introduced VID of a referral, and for a
+  routed layer at an intermediary.
+- A message that verifies with the first key costs no more than before. Otherwise each other key is
+  tried once: up to 64 for a message of up to 64 KiB, fewer for a larger one, and 8 from 512 KiB on.
+- **Added:** `direct::signing_key_index`, `vid::ed25519_keys`, `VidKeys::ed25519_keys` and
+  `VidKeys::ml_dsa_65_keys`.
+- **Added:** `ed25519_keys` on `VidResolver` and `AsyncVidResolver`, and `ml_dsa_65_keys` on the latter,
+  with defaults. A resolver of your own accepts only the first key until it implements them.
+- The key index in an Ed25519 signature must still be 0: it is not covered by the signature.
+
 ## [0.7.8] - 2026-12-31
 
 A resolver can look key state up in the background
