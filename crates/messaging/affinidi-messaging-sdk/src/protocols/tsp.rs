@@ -2733,6 +2733,7 @@ impl TspOps<'_> {
             ops: self,
             store,
             failure: std::sync::Mutex::new(None),
+            listed: LastListed::default(),
         };
         let ctx = ControlContext {
             resolver: &sources,
@@ -3507,7 +3508,7 @@ impl TspOps<'_> {
     /// Rev 3 §7.4.2 makes the cached value precisely what may have gone stale,
     /// so the cache entry is evicted before resolving. It is put back for a
     /// while when the host could not be reached, and never taken for a new one.
-    async fn refresh_vid(&self, did: &str) -> Result<affinidi_tsp::ResolvedVid, ATMError> {
+    async fn refresh_vid(&self, did: &str) -> Result<KeyState, ATMError> {
         let inner = &self.atm.inner;
         let document = inner
             .refetches
@@ -3520,16 +3521,13 @@ impl TspOps<'_> {
     /// The key state of `did` for a received message, `later` than the one
     /// held here if asked. A receive loop that must not wait for a look-up
     /// reads within a [`waiting::Reading`], which this follows.
-    async fn received_vid(
-        &self,
-        did: &str,
-        later: bool,
-    ) -> Result<affinidi_tsp::ResolvedVid, ATMError> {
+    async fn received_vid(&self, did: &str, later: bool) -> Result<KeyState, ATMError> {
         if !waiting::is_reading() {
             return if later {
                 self.refresh_vid(did).await
             } else {
-                self.resolve_vid(did).await
+                let resolver = self.atm.inner.tdk_common.did_resolver().clone();
+                key_state(did, resolver).await
             };
         }
         let resolver = self.atm.inner.tdk_common.did_resolver();
@@ -3551,7 +3549,7 @@ impl TspOps<'_> {
         &self,
         did: &str,
         document: affinidi_did_common::Document,
-    ) -> Result<affinidi_tsp::ResolvedVid, ATMError> {
+    ) -> Result<KeyState, ATMError> {
         use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
 
         let failed = |e: String| ATMError::DIDError(format!("couldn't resolve TSP VID {did}: {e}"));
@@ -3570,9 +3568,9 @@ impl TspOps<'_> {
             }
         };
         client.add_did_document(did, document).await;
-        let vid = DidVidResolver::new(client.clone()).resolve_did(did).await;
+        let state = key_state(did, client.clone()).await;
         client.remove(did).await;
-        vid.map_err(|e| failed(e.to_string()))
+        state
     }
 
     /// Open `qb2`, addressed to `profile_did`, through the TSP receive path
@@ -3616,6 +3614,7 @@ impl TspOps<'_> {
         let sources = ReceiveSources {
             ops: self,
             failure: std::sync::Mutex::new(None),
+            listed: LastListed::default(),
         };
         let ctx = affinidi_tsp::receive::ReceiveContext {
             resolver: &sources,
@@ -3738,6 +3737,49 @@ fn receive_error(e: affinidi_tsp::TspError) -> ATMError {
     }
 }
 
+/// A VID and every Ed25519 key it lists for signing, from one document.
+type KeyState = (affinidi_tsp::ResolvedVid, Vec<[u8; 32]>);
+
+async fn key_state(
+    did: &str,
+    client: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+) -> Result<KeyState, ATMError> {
+    let resolver = DidVidResolver::new(client);
+    let vid = resolver
+        .resolve_did(did)
+        .await
+        .map_err(|e| ATMError::DIDError(format!("couldn't resolve TSP VID {did}: {e}")))?;
+    let keys = affinidi_tsp::VidResolver::ed25519_keys(&resolver, did);
+    Ok((vid, keys))
+}
+
+/// The VID last read and the Ed25519 keys it lists.
+#[derive(Default)]
+struct LastListed(std::sync::Mutex<(String, Vec<[u8; 32]>)>);
+
+impl LastListed {
+    fn keep(&self, (vid, keys): KeyState) -> affinidi_tsp::ResolvedVid {
+        *self.lock() = (vid.id.clone(), keys);
+        vid
+    }
+
+    /// The keys of `vid`: none when another VID was read last.
+    fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        let last = self.lock();
+        if last.0 == vid {
+            last.1.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (String, Vec<[u8; 32]>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The SDK's resolver and relationship store, as the shared TSP receive path
 /// ([`affinidi_tsp::receive`]) reads them.
 ///
@@ -3749,6 +3791,7 @@ fn receive_error(e: affinidi_tsp::TspError) -> ATMError {
 struct ReceiveSources<'a, 'b> {
     ops: &'a TspOps<'b>,
     failure: std::sync::Mutex<Option<ATMError>>,
+    listed: LastListed,
 }
 
 impl ReceiveSources<'_, '_> {
@@ -3780,6 +3823,7 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
         self.ops
             .received_vid(vid, false)
             .await
+            .map(|state| self.listed.keep(state))
             .map_err(|e| self.keep(e))
     }
 
@@ -3790,7 +3834,12 @@ impl affinidi_tsp::receive::AsyncVidResolver for ReceiveSources<'_, '_> {
         self.ops
             .received_vid(vid, true)
             .await
+            .map(|state| self.listed.keep(state))
             .map_err(|e| affinidi_tsp::TspError::DidResolution(e.to_string()))
+    }
+
+    async fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        self.listed.ed25519_keys(vid)
     }
 }
 
@@ -3835,6 +3884,7 @@ struct ControlSources<'a, 'b> {
     ops: &'a TspOps<'b>,
     store: &'a Arc<dyn RelationshipStore>,
     failure: std::sync::Mutex<Option<ATMError>>,
+    listed: LastListed,
 }
 
 impl ControlSources<'_, '_> {
@@ -3867,8 +3917,10 @@ impl affinidi_tsp::receive::AsyncVidResolver for ControlSources<'_, '_> {
         let resolver = self.ops.atm.inner.tdk_common.did_resolver();
         match waiting::document(resolver, vid).await {
             Ok(document) => {
-                let vid = self.ops.vid_of(vid, document).await;
-                vid.map_err(|e| refused(e.to_string()))
+                let state = self.ops.vid_of(vid, document).await;
+                state
+                    .map(|state| self.listed.keep(state))
+                    .map_err(|e| refused(e.to_string()))
             }
             Err(e) => {
                 let message = format!("couldn't resolve TSP VID {vid}: {e}");
@@ -3879,6 +3931,10 @@ impl affinidi_tsp::receive::AsyncVidResolver for ControlSources<'_, '_> {
                 })
             }
         }
+    }
+
+    async fn ed25519_keys(&self, vid: &str) -> Vec<[u8; 32]> {
+        self.listed.ed25519_keys(vid)
     }
 
     /// The control core never asks for a refresh.

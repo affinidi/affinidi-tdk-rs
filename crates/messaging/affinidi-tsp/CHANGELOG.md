@@ -1,5 +1,18 @@
 # Affinidi TSP Changelog
 
+## [0.5.2] - 2027-01-02
+
+A message is read whichever of its sender's listed keys signed it
+
+- **Fixed:** while a VID replaces its signing key, its DID document lists the old key and the new one.
+  A receiver checked a signature against the first listed key only, so it refused everything signed
+  with the new one until the old one was gone. When the first does not fit, it now looks among the
+  other Ed25519 keys that the sender's current document lists under `authentication`. A key the
+  document no longer lists is refused, as before. The same holds for the introduced VID of a referral,
+  and for a routed layer that a `TspAgent` forwards.
+- **Added:** `direct::signing_key_index`, and `ed25519_keys` on `VidResolver` and `AsyncVidResolver`,
+  with a default. A resolver of your own accepts only the first key until it implements it.
+
 ## [0.5.1] - 2026-12-31
 
 - **Changed:** A DID document that lists more than 64 keys in one verification relationship, or more
